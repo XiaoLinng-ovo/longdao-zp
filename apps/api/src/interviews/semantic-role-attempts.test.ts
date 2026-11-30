@@ -6,13 +6,13 @@ import { planRoleReview, roleInputFingerprint } from './semantic-role-plan.js'
 
 const turn: SemanticRoleTurn = { id: 'target', text: 'private transcript', speakerId: 'shared', role: 'unknown', confidence: .35, startMs: 0, endMs: 1000 }
 const env = { OPENAI_BASE_URL: 'https://model.invalid/v1', OPENAI_MODEL: 'test-model', OPENAI_API_KEY: 'private-key' }
-function fixture(failInsert = false, failFinish = false) {
+function fixture(failInsert = false, failFinish = false, leaseLost = false) {
   const queries: Array<{ sql: string; values: unknown[] }> = []
   const pool = { async query(sql: string, values: unknown[]) {
     queries.push({ sql, values })
     if (failInsert && sql.startsWith('INSERT')) throw new Error('audit unavailable')
     if (failFinish && sql.includes('duration_ms=$3')) throw new Error('audit unavailable')
-    return { rows: [] }
+    return { rows: [], rowCount: leaseLost && sql.startsWith('INSERT') ? 0 : 1 }
   } }
   const audit = new SemanticRoleAttempts(pool as never).observer({ sessionId: 'session', claim: 'claim', generation: 2 }, {
     snapshot: { turns: [turn], scope: 'live', applicationId: 'app', fingerprint: roleInputFingerprint([turn], 'live') },
@@ -40,6 +40,11 @@ test('each provider request is independently recorded with reported token usage 
 test('failure to persist the request start prevents an untracked paid call', async () => {
   const f = fixture(true); let calls = 0
   await assert.rejects(new SemanticRoleReviewer(async () => { calls++; return response() }).review([turn], env, { timeoutMs: 1000, requestAudit: f.audit }))
+  assert.equal(calls, 0)
+})
+test('a stale queue owner cannot dispatch another paid request', async () => {
+  const f = fixture(false, false, true); let calls = 0
+  await assert.rejects(new SemanticRoleReviewer(async () => { calls++; return response() }).review([turn], env, { timeoutMs: 1000, requestAudit: f.audit }), /ROLE_REVIEW_LEASE_LOST/u)
   assert.equal(calls, 0)
 })
 test('telemetry completion failure cannot turn a successful paid request into a model retry', async () => {
