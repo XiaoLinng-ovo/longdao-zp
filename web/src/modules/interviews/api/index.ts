@@ -301,7 +301,7 @@ export interface LiveInterviewSegment { roleReview?: { method: 'semantic_context
 export interface LiveInterviewSession { completionReview?: CompletionReview; id: string; interviewId: string; status: string; externalStatus: string; startedAt: string; endedAt?: string; createdBy: string; currentQuestion: string; questionSheetGeneration?: { queued: boolean; reason?: string }; summaryGeneration?: { queued: boolean; reason?: string } }
 export interface CompletionReview { phase: 'processing' | 'review_required' | 'ready' | 'completed' | 'failed'; error?: string; unresolvedCount: number; unresolvedIds: string[]; limit: number; versionId?: string }
 export interface LiveInterviewView { session: LiveInterviewSession; segments: LiveInterviewSegment[]; completionReview?: CompletionReview }
-export interface RoleReviewProgress { status: 'pending' | 'processing' | 'completed' | 'failed'; total: number; completed: number; pending: number; failed: number; uncertain: number; retrying: number }
+export interface RoleReviewProgress { status: 'pending' | 'processing' | 'completed' | 'failed'; phase?: 'live' | 'text_processing' | 'final'; refining?: number; total: number; completed: number; pending: number; failed: number; uncertain: number; retrying: number }
 export interface LiveInterviewTranscription extends LiveInterviewView { pendingCount: number; retryingCount: number; roleReviewProgress?: RoleReviewProgress | null }
 export async function retryRoleReview(sessionId: string): Promise<RoleReviewProgress | null> {
   return (await apiClient.postJson<RoleReviewProgress | null>('/interview-live-sessions/' + sessionId + '/role-review-retry', {})).data

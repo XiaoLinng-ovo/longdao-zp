@@ -602,6 +602,11 @@
       "version": "0120",
       "name": "0120_interview_role_review_observability.sql",
       "sha256": "1dafbee973acaabe2372541530c6e49c3061ada8a5b354398bda76c0c9b7bad3"
+    },
+    {
+      "version": "0121",
+      "name": "0121_incremental_interview_role_review.sql",
+      "sha256": "8541c0242c1b950fa610f8be89840c3ba4901433606b382f6ded164e52f3bb70"
     }
   ],
   "public": [
@@ -737,7 +742,7 @@
       "detail": {
         "kind": "f",
         "binary": null,
-        "source": "\nDECLARE target_id uuid;\nBEGIN\n IF current_setting('app.semantic_role_publish',true)='on' THEN RETURN NULL; END IF;\n IF TG_TABLE_NAME='interview_live_sessions' THEN\n  IF NEW.corrected_transcript_version_id IS NOT DISTINCT FROM OLD.corrected_transcript_version_id THEN RETURN NULL; END IF;\n  target_id:=NEW.id;\n ELSE\n  IF TG_OP='UPDATE' AND ROW(NEW.text,NEW.speaker_id,NEW.start_ms,NEW.end_ms,NEW.audio_source,NEW.speaker_confirmed)\n    IS NOT DISTINCT FROM ROW(OLD.text,OLD.speaker_id,OLD.start_ms,OLD.end_ms,OLD.audio_source,OLD.speaker_confirmed)\n    AND NOT (NEW.speaker_confirmed AND NEW.role IS DISTINCT FROM OLD.role) THEN RETURN NULL; END IF;\n  IF TG_OP='DELETE' THEN target_id:=OLD.session_id; ELSE target_id:=NEW.session_id; END IF;\n END IF;\n EXECUTE format('INSERT INTO %I.interview_role_review_jobs(session_id) VALUES($1)\n  ON CONFLICT(session_id) DO UPDATE SET status=CASE WHEN interview_role_review_jobs.status=''processing'' THEN ''processing'' ELSE ''pending'' END,\n   generation=interview_role_review_jobs.generation+1,\n   available_at=now()+interval ''1 second'',updated_at=now()',TG_TABLE_SCHEMA) USING target_id;\n RETURN NULL;\nEND;\n",
+        "source": "\nDECLARE target_id uuid; appended boolean := false;\nBEGIN\n IF current_setting('app.semantic_role_publish',true)='on' THEN RETURN NULL; END IF;\n IF TG_TABLE_NAME='interview_live_sessions' THEN\n  IF NEW.corrected_transcript_version_id IS NOT DISTINCT FROM OLD.corrected_transcript_version_id THEN RETURN NULL; END IF;\n  target_id:=NEW.id;\n ELSE\n  IF TG_OP='UPDATE' AND ROW(NEW.text,NEW.speaker_id,NEW.start_ms,NEW.end_ms,NEW.audio_source,NEW.speaker_confirmed)\n    IS NOT DISTINCT FROM ROW(OLD.text,OLD.speaker_id,OLD.start_ms,OLD.end_ms,OLD.audio_source,OLD.speaker_confirmed)\n    AND NOT (NEW.speaker_confirmed AND NEW.role IS DISTINCT FROM OLD.role) THEN RETURN NULL; END IF;\n  IF TG_OP='DELETE' THEN target_id:=OLD.session_id; ELSE target_id:=NEW.session_id; END IF;\n  appended:=TG_OP='INSERT';\n END IF;\n EXECUTE format('INSERT INTO %I.interview_role_review_jobs(session_id) VALUES($1)\n  ON CONFLICT(session_id) DO UPDATE SET status=CASE WHEN interview_role_review_jobs.status=''processing'' THEN ''processing'' ELSE ''pending'' END,\n   generation=interview_role_review_jobs.generation+CASE WHEN $2 THEN 0 ELSE 1 END,\n   available_at=CASE WHEN interview_role_review_jobs.status IN (''pending'',''processing'') THEN least(interview_role_review_jobs.available_at,now()+interval ''1 second'') ELSE now()+interval ''1 second'' END,\n   updated_at=now()',TG_TABLE_SCHEMA) USING target_id,appended;\n RETURN NULL;\nEND;\n",
         "strict": false,
         "returns": "trigger",
         "defaults": null,
@@ -1173,7 +1178,7 @@
       "detail": {
         "kind": "f",
         "binary": null,
-        "source": "\nBEGIN\n IF TG_OP='INSERT' THEN\n  NEW.first_enqueued_at:=clock_timestamp(); NEW.cycle_enqueued_at:=NEW.first_enqueued_at;\n ELSIF NEW.generation IS DISTINCT FROM OLD.generation THEN\n  NEW.first_enqueued_at:=OLD.first_enqueued_at;\n  NEW.cycle_enqueued_at:=clock_timestamp(); NEW.finished_at:=NULL;\n ELSE\n  NEW.first_enqueued_at:=OLD.first_enqueued_at; NEW.cycle_enqueued_at:=OLD.cycle_enqueued_at;\n  NEW.finished_at:=OLD.finished_at;\n END IF;\n IF NEW.status IN ('completed','failed') THEN\n  NEW.finished_at:=coalesce(NEW.finished_at,clock_timestamp());\n ELSE NEW.finished_at:=NULL;\n END IF;\n RETURN NEW;\nEND;\n",
+        "source": "\nBEGIN\n IF TG_OP='INSERT' THEN\n  NEW.first_enqueued_at:=clock_timestamp(); NEW.cycle_enqueued_at:=NEW.first_enqueued_at;\n ELSIF NEW.generation IS DISTINCT FROM OLD.generation OR\n   (OLD.status IN ('completed','failed') AND NEW.status IN ('pending','processing')) THEN\n  NEW.first_enqueued_at:=OLD.first_enqueued_at;\n  NEW.cycle_enqueued_at:=clock_timestamp(); NEW.finished_at:=NULL;\n ELSE\n  NEW.first_enqueued_at:=OLD.first_enqueued_at; NEW.cycle_enqueued_at:=OLD.cycle_enqueued_at;\n  NEW.finished_at:=OLD.finished_at;\n END IF;\n IF NEW.status IN ('completed','failed') THEN\n  NEW.finished_at:=coalesce(NEW.finished_at,clock_timestamp());\n ELSE NEW.finished_at:=NULL;\n END IF;\n RETURN NEW;\nEND;\n",
         "strict": false,
         "returns": "trigger",
         "defaults": null,
@@ -11639,6 +11644,15 @@
             "generated": ""
           },
           {
+            "name": "plan",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
             "name": "results",
             "type": "jsonb",
             "default": "'[]'::jsonb",
@@ -11709,6 +11723,14 @@
         "policies": [],
         "triggers": [],
         "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((plan IS NULL) OR (jsonb_typeof(plan) = 'object'::text)))",
+            "no_inherit": false
+          },
           {
             "type": "c",
             "deferred": false,
@@ -31135,6 +31157,15 @@
             "generated": ""
           },
           {
+            "name": "plan",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
             "name": "results",
             "type": "jsonb",
             "default": "'[]'::jsonb",
@@ -31205,6 +31236,14 @@
         "policies": [],
         "triggers": [],
         "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((plan IS NULL) OR (jsonb_typeof(plan) = 'object'::text)))",
+            "no_inherit": false
+          },
           {
             "type": "c",
             "deferred": false,

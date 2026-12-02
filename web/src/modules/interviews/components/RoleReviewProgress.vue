@@ -7,10 +7,11 @@ defineEmits<{ retry: [] }>()
 
 <template>
   <div class="role-review-progress" role="status" aria-label="角色识别进度">
-    <span class="progress-title">角色识别</span>
-    <span>已处理 {{ progress.completed }}/{{ progress.total }} 段</span>
+    <span class="progress-title">{{ progress.phase === 'live' ? '实时角色识别' : progress.phase === 'final' ? '最终角色识别' : progress.phase === 'text_processing' ? '最终文本整理' : '角色识别' }}</span>
+    <span v-if="progress.phase !== 'text_processing'">已处理 {{ progress.completed }}/{{ progress.total }} 段</span>
     <span v-if="progress.pending">待处理 {{ progress.pending }} 段</span>
     <span v-if="progress.retrying">等待重试 {{ progress.retrying }} 段</span>
+    <span v-if="progress.refining">尾部补判 {{ progress.refining }} 段</span>
     <span v-if="progress.uncertain">角色不确定 {{ progress.uncertain }} 段</span>
     <span v-if="progress.failed" class="progress-failed">失败 {{ progress.failed }} 段</span>
     <span v-if="!progress.total && (progress.status === 'pending' || progress.status === 'processing')">排队中</span>

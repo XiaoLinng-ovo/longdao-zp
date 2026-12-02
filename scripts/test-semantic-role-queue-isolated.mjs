@@ -205,6 +205,10 @@ try {
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM pg_trigger WHERE tgrelid=($1||'.interview_role_review_jobs')::regclass AND tgname='track_interview_role_review_timing'",[schema])).rows[0].n,1)
   assert.ok((await pool.query('SELECT to_regclass($1) AS name',[existingSchema+'.interview_role_review_attempts'])).rows[0].name)
   checks.push('migration 0120 upgrades existing and new tenant audit tables and timing triggers; manual retries clear stale completion time')
+  for (const name of ['public', existingSchema, schema]) {
+    assert.equal((await pool.query("SELECT data_type FROM information_schema.columns WHERE table_schema=$1 AND table_name='interview_role_review_batches' AND column_name='plan'", [name])).rows[0]?.data_type, 'jsonb')
+  }
+  checks.push('migration 0121 persists frozen plans in public, existing and new enterprise schemas')
   const { roleReviewDiagnostics } = await load('interviews/semantic-role-diagnostics')
   const reader = await pool.connect()
   try {

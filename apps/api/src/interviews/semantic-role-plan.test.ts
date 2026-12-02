@@ -25,7 +25,8 @@ test('manual changes invalidate dependent evidence, never appear among recogniti
   const turns = input(20), original = planRoleReview(turns, 'canonical', 'm')
   turns[0] = { ...turns[0]!, speakerConfirmed: true, role: 'interviewer', confidence: 1 }
   const changed = planRoleReview(turns, 'canonical', 'm')
-  assert.ok(changed.every((batch, i) => batch.key !== original[i]!.key))
+  assert.notEqual(changed[0]!.key, original[0]!.key)
+  assert.equal(changed[2]!.key, original[2]!.key)
   assert.ok(changed.every(batch => !batch.turns.some(turn => turn.id === '0')))
   assert.notEqual(changed[0]!.key, planRoleReview(turns, 'live', 'm')[0]!.key)
 })

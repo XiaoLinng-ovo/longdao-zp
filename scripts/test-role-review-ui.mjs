@@ -15,7 +15,7 @@ const server=await createServer({root:join(root,'web'),server:{host:'127.0.0.1',
  load(id){if(id===resolved)return `
   import {createApp,ref,h} from 'vue';
   import Progress from '/src/modules/interviews/components/RoleReviewProgress.vue';
-  const progress=ref({status:'failed',total:120,completed:86,pending:30,failed:4,uncertain:6,retrying:8});
+  const progress=ref({phase:'final',refining:2,status:'failed',total:120,completed:86,pending:30,failed:4,uncertain:6,retrying:8});
   createApp({setup(){return ()=>h('main',[h('h1','面试转写'),h(Progress,{progress:progress.value,retrying:false,onRetry(){progress.value={...progress.value,status:'pending',failed:0,pending:34,retrying:12}}}),h('p','原始转写内容')])}}).mount('#app');
  `},configureServer(s){s.middlewares.use('/__role-review',(_req,res)=>{
   res.setHeader('Content-Type','text/html;charset=utf-8');res.end('<!doctype html><html lang="zh"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;font-family:Arial,sans-serif;background:#fff;color:#0f172a}main{max-width:1100px;margin:0 auto;padding:20px}h1{font-size:20px}p{font-size:14px}</style><div id="app"></div><script type="module" src="/@id/__x00__'+virtual+'"></script></html>')
@@ -34,6 +34,8 @@ try{
   try { await page.getByRole('button',{name:'重试失败片段'}).waitFor({timeout:15000}) }
   catch(error){await page.screenshot({path:join(output,'error.png')});console.error((await page.locator('body').innerText()).slice(0,2000));throw error}
   assert.equal(await page.locator('vite-error-overlay').count(),0)
+  await page.getByText('最终角色识别',{exact:true}).waitFor()
+  await page.getByText('尾部补判 2 段',{exact:true}).waitFor()
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false)
   await page.screenshot({path:join(output,'role-review-'+width+'.png')})
   const boxes=await page.locator('.role-review-progress > *').evaluateAll(nodes=>nodes.map(node=>{const r=node.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom}}))

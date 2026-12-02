@@ -77,7 +77,7 @@ function chronological<T extends SemanticRoleTurn>(turns: T[]): T[] {
 }
 export function semanticRoleLocked(turn: SemanticRoleTurn): boolean {
   return turn.role !== 'unknown' && (turn.speakerConfirmed === true
-    || turn.confidence === 1 && (/(?:^|:)single$|^manual_/u.test(turn.speakerId)
+    || !turn.roleReview && turn.confidence === 1 && (/(?:^|:)single$|^manual_/u.test(turn.speakerId)
       || turn.reasons?.includes('confirmed_speaker_continuity') === true))
 }
 export function semanticRoleResolved(turn: Pick<SemanticRoleTurn, 'role' | 'roleReview' | 'confidence'>): boolean {

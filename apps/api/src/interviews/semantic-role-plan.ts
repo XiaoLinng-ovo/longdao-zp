@@ -8,7 +8,7 @@ export interface RoleReviewBatch {
 }
 
 // Automatic conclusions must not become their own evidence or change cache keys.
-function evidence(turn: SemanticRoleTurn): SemanticRoleTurn {
+export function roleEvidence(turn: SemanticRoleTurn): SemanticRoleTurn {
   const trusted = semanticRoleLocked(turn)
   return { id: turn.id, text: turn.text, speakerId: turn.speakerId, startMs: turn.startMs, endMs: turn.endMs,
     role: trusted ? turn.role : 'unknown', confidence: trusted ? 1 : .35,
@@ -28,7 +28,7 @@ function bounded(turns: SemanticRoleTurn[], seen: Set<string>, budget: { remaini
 }
 
 export function planRoleReview(turns: SemanticRoleTurn[], scope: 'live' | 'canonical', modelKey: string): RoleReviewBatch[] {
-  const ordered = [...turns].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.id.localeCompare(b.id)).map(evidence)
+  const ordered = [...turns].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.id.localeCompare(b.id)).map(roleEvidence)
   const batches: RoleReviewBatch[] = []
   for (let offset = 0; offset < ordered.length;) {
     let end = offset, chars = 0
@@ -40,11 +40,8 @@ export function planRoleReview(turns: SemanticRoleTurn[], scope: 'live' | 'canon
     const targets = ordered.slice(offset, end).filter(turn => !semanticRoleLocked(turn))
     if (targets.length) {
       const seen = new Set(targets.map(turn => turn.id)), budget = { remaining: 12_000 }
-      const anchors = bounded(ordered.filter(semanticRoleLocked).slice(-12), seen, budget)
-      const opening = bounded(ordered.slice(0, 8), seen, budget)
       const before = bounded(ordered.slice(Math.max(0, offset - 8), offset).reverse(), seen, budget).reverse()
-      const after = bounded(ordered.slice(end, end + 4), seen, budget)
-      const context = { opening, anchors, before, after }
+      const context = { opening: [], anchors: [], before, after: [] }
       const key = createHash('sha256').update(JSON.stringify([scope, modelKey, SEMANTIC_ROLE_PROMPT_VERSION, targets, context])).digest('hex')
       batches.push({ key, turns: targets, context })
     }
@@ -54,7 +51,7 @@ export function planRoleReview(turns: SemanticRoleTurn[], scope: 'live' | 'canon
 }
 
 export function roleInputFingerprint(turns: SemanticRoleTurn[], scope: 'live' | 'canonical'): string {
-  return createHash('sha256').update(JSON.stringify([scope, turns.map(evidence)])).digest('hex')
+  return createHash('sha256').update(JSON.stringify([scope, turns.map(roleEvidence)])).digest('hex')
 }
 
 export function roleSubrequestContext(batch: RoleReviewBatch, targets: SemanticRoleTurn[]): RoleReviewBatch['context'] {

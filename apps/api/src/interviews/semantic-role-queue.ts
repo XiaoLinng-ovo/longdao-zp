@@ -3,7 +3,8 @@ import { roleReviewOrganizations } from './semantic-role-flags.js'
 import type { Pool, PoolClient } from 'pg'
 import { correctedContentFingerprint, transcriptRoleReviewWarning, type CorrectedTranscriptTurn } from './transcript-postprocessing.js'
 import { loadRoleManifest } from './completion-review.js'
-import { planRoleReview, roleInputFingerprint, type RoleReviewBatch } from './semantic-role-plan.js'
+import { roleInputFingerprint, type RoleReviewBatch } from './semantic-role-plan.js'
+import { frozenRoleBatchValid, reconcileRoleBatches, type StoredRoleBatch, type FrozenRoleBatch } from './semantic-role-incremental.js'
 import { semanticRoleLocked, queueSemanticRoles, type SemanticRoleTurn } from './semantic-role-review.js'
 
 type Db = Pick<Pool, 'query'> | PoolClient
@@ -11,26 +12,32 @@ export interface RoleQueueClaim { sessionId: string; claim: string; generation: 
 export interface RoleSnapshot {
   turns: SemanticRoleTurn[]; scope: 'live' | 'canonical'; fingerprint: string; applicationId: string
   version?: Record<string, any>
+  flush?: boolean; queuedAt?: Record<string, number>
 }
-interface BatchRow { batch_key: string; status: string; target_ids: string[]; attempts: number; results: SemanticRoleTurn[]; available_at: string }
+type BatchRow = StoredRoleBatch
 export interface RoleQueueProgress {
   status: 'pending' | 'processing' | 'completed' | 'failed'; total: number; completed: number
   pending: number; failed: number; uncertain: number; retrying: number
+  phase?: 'live' | 'text_processing' | 'final'; refining?: number
 }
-export interface PreparedRoleBatch { snapshot: RoleSnapshot; batch?: RoleReviewBatch | undefined; attempts: number; previousResults?: SemanticRoleTurn[] }
+export interface PreparedRoleBatch { snapshot: RoleSnapshot; batch?: RoleReviewBatch | undefined; attempts: number; previousResults?: SemanticRoleTurn[]; waitUntil?: number; modelKey?: string }
 
 async function snapshot(db: Db, sessionId: string): Promise<RoleSnapshot> {
   const session = (await db.query('SELECT s.*,i.application_id FROM interview_live_sessions s JOIN interviews i ON i.id=s.interview_id WHERE s.id=$1::uuid', [sessionId])).rows[0]
   if (!session) throw new Error('LIVE_SESSION_NOT_FOUND')
   const version = session.corrected_transcript_version_id ? (await db.query('SELECT * FROM interview_transcript_versions WHERE id=$1::uuid AND session_id=$2::uuid', [session.corrected_transcript_version_id, sessionId])).rows[0] : undefined
   const scope = version ? 'canonical' : 'live'
-  const turns: SemanticRoleTurn[] = version ? version.turns : (await db.query('SELECT * FROM interview_live_segments WHERE session_id=$1::uuid ORDER BY start_ms,end_ms,id', [sessionId])).rows.map(row => ({
+  const segments = version ? [] : (await db.query('SELECT * FROM interview_live_segments WHERE session_id=$1::uuid ORDER BY start_ms,end_ms,id', [sessionId])).rows
+  const turns: SemanticRoleTurn[] = version ? version.turns : segments.map(row => ({
     id: String(row.id), text: String(row.text), speakerId: String(row.speaker_id), role: row.role,
     confidence: Number(row.role_confidence), startMs: Number(row.start_ms), endMs: Number(row.end_ms),
     speakerConfirmed: row.speaker_confirmed === true, ...(row.audio_source ? { audioSource: row.audio_source } : {}),
     ...(row.role_review ? { roleReview: row.role_review } : {}),
   }))
-  return { turns, scope, fingerprint: roleInputFingerprint(turns, scope), applicationId: String(session.application_id), ...(version ? { version } : {}) }
+  return { turns, scope, fingerprint: roleInputFingerprint(turns, scope), applicationId: String(session.application_id),
+    flush: !!session.ended_at || scope === 'canonical',
+    queuedAt: Object.fromEntries(segments.map(row => [String(row.id), new Date(row.created_at ?? 0).getTime()])),
+    ...(version ? { version } : {}) }
 }
 
 export class SemanticRoleQueue {
@@ -77,16 +84,22 @@ export class SemanticRoleQueue {
         await client.query('COMMIT'); return null
       }
       const current = await snapshot(client, job.sessionId)
-      if (current.fingerprint !== input.fingerprint) {
+      if (current.applicationId !== input.applicationId) {
         await this.release(client, job); await client.query('COMMIT'); return null
       }
-      const plan = planRoleReview(current.turns, current.scope, modelKey)
+      const stored = (await client.query<BatchRow>('SELECT * FROM interview_role_review_batches WHERE session_id=$1::uuid', [job.sessionId])).rows
+      const incremental = reconcileRoleBatches(current.turns, current.scope, modelKey, stored,
+        { flush: current.flush === true, now: Date.now(), ...(current.queuedAt ? { queuedAt: current.queuedAt } : {}) })
+      const plan = incremental.rows.map(row => row.plan!)
       await client.query('UPDATE interview_role_review_batches SET active=false WHERE session_id=$1::uuid AND active AND NOT (batch_key=ANY($2::text[]))', [job.sessionId, plan.map(batch => batch.key)])
       if (plan.length) await client.query(
-        `INSERT INTO interview_role_review_batches(session_id,batch_key,target_ids)
-         SELECT $1::uuid,b->>'key',b->'ids' FROM jsonb_array_elements($2::jsonb) b
-         ON CONFLICT(session_id,batch_key) DO UPDATE SET active=true WHERE NOT interview_role_review_batches.active`,
-        [job.sessionId, JSON.stringify(plan.map(batch => ({ key: batch.key, ids: batch.turns.map(turn => turn.id) })))])
+        `INSERT INTO interview_role_review_batches(session_id,batch_key,target_ids,plan,status,attempts,results,available_at)
+         SELECT $1::uuid,b->>'batch_key',b->'target_ids',b->'plan',b->>'status',(b->>'attempts')::int,b->'results',
+           CASE WHEN b->>'status'='pending' AND (b->>'attempts')::int=0 THEN now() ELSE (b->>'available_at')::timestamptz END
+         FROM jsonb_array_elements($2::jsonb) b
+         ON CONFLICT(session_id,batch_key) DO UPDATE SET active=true,plan=EXCLUDED.plan
+         WHERE NOT interview_role_review_batches.active OR interview_role_review_batches.plan IS NULL`,
+        [job.sessionId, JSON.stringify(incremental.rows)])
       // Crashes also consume an attempt; repeatedly expiring leases cannot bypass the cap.
       await client.query(
         `UPDATE interview_role_review_batches b SET status='failed',error_code='interrupted',
@@ -99,11 +112,12 @@ export class SemanticRoleQueue {
          WHERE session_id=$1::uuid AND active AND status IN ('pending','retry_wait') AND attempts>=3`, [job.sessionId])
       await client.query('UPDATE interview_role_review_jobs SET total_count=$4,confirmed_count=$5 WHERE session_id=$1::uuid AND claim=$2::uuid AND generation=$3',
         [job.sessionId, job.claim, job.generation, current.turns.length, current.turns.filter(semanticRoleLocked).length])
-      const rows = await client.query<BatchRow>("SELECT * FROM interview_role_review_batches WHERE session_id=$1::uuid AND active AND status IN ('pending','retry_wait') AND available_at<=now() ORDER BY available_at,batch_key LIMIT 1", [job.sessionId])
+      const rows = await client.query<BatchRow>("SELECT * FROM interview_role_review_batches WHERE session_id=$1::uuid AND active AND status IN ('pending','retry_wait') AND available_at<=now() ORDER BY (plan->'turns'->0->>'startMs')::bigint,available_at,batch_key LIMIT 1", [job.sessionId])
       const selected = rows.rows[0]
       if (selected) await client.query('UPDATE interview_role_review_batches SET attempts=attempts+1,updated_at=now() WHERE session_id=$1::uuid AND batch_key=$2', [job.sessionId, selected.batch_key])
       await client.query('COMMIT')
-      return { snapshot: current, batch: selected ? plan.find(batch => batch.key === selected.batch_key) : undefined, attempts: selected ? Number(selected.attempts) + 1 : 0,
+      return { snapshot: current, modelKey, batch: selected ? plan.find(batch => batch.key === selected.batch_key) : undefined, attempts: selected ? Number(selected.attempts) + 1 : 0,
+        ...(incremental.waitUntil !== undefined ? { waitUntil: incremental.waitUntil } : {}),
         ...(selected ? { previousResults: selected.results } : {}) }
     } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
   }
@@ -143,6 +157,11 @@ export class SemanticRoleQueue {
         await client.query("UPDATE interview_role_review_jobs SET status='pending',claim=NULL,available_at=now(),updated_at=now() WHERE session_id=$1::uuid AND claim=$2::uuid AND status='processing'", [job.sessionId, job.claim])
         await client.query('COMMIT'); return
       }
+      const current = await snapshot(client, job.sessionId)
+      if (current.scope !== prepared.snapshot.scope || batch && 'scope' in batch && !frozenRoleBatchValid(batch as FrozenRoleBatch, current.turns, current.scope)) {
+        if (batch) await client.query('UPDATE interview_role_review_batches SET active=false WHERE session_id=$1::uuid AND batch_key=$2', [job.sessionId, batch.key])
+        await this.release(client, job); await client.query('COMMIT'); return
+      }
       if (batch && results) {
         const failed = results.some(turn => turn.roleReview?.failure)
         await client.query(
@@ -151,12 +170,17 @@ export class SemanticRoleQueue {
           [job.sessionId, batch.key, failed ? retryDelayMs !== undefined ? 'retry_wait' : 'failed' : 'succeeded',
             JSON.stringify(results), results.find(turn => turn.roleReview?.failure)?.roleReview?.failure ?? null, retryDelayMs ?? 0, durationMs ?? null])
       }
-      const current = await snapshot(client, job.sessionId)
-      if (current.fingerprint !== prepared.snapshot.fingerprint) {
+      // Stopping capture may race a live model request. Cache it, but do not invalidate the final text job by rewriting raw rows.
+      if (current.scope === 'live' && current.flush) {
         await this.release(client, job); await client.query('COMMIT'); return
       }
-      const rows = (await client.query<BatchRow>('SELECT * FROM interview_role_review_batches WHERE session_id=$1::uuid AND active', [job.sessionId])).rows
-      const decisions = new Map(rows.flatMap(row => row.results.filter(turn => turn.roleReview).map(turn => [turn.id, { ...turn,
+      const historical = (await client.query<BatchRow>('SELECT * FROM interview_role_review_batches WHERE session_id=$1::uuid', [job.sessionId])).rows
+      const active = historical.filter(row => row.active)
+      const rows = active.filter(row => !row.plan || frozenRoleBatchValid(row.plan, current.turns, current.scope))
+      const invalid = active.filter(row => !rows.includes(row))
+      if (invalid.length) await client.query('UPDATE interview_role_review_batches SET active=false WHERE session_id=$1::uuid AND batch_key=ANY($2::text[])', [job.sessionId, invalid.map(row => row.batch_key)])
+      rows.sort((a, b) => (a.plan?.round ?? 0) - (b.plan?.round ?? 0))
+      const decisions = new Map(rows.flatMap(row => row.results.filter(turn => turn.roleReview && !(row.plan?.round === 1 && turn.roleReview.failure)).map(turn => [turn.id, { ...turn,
         roleReview: { ...turn.roleReview!, executionStatus: !turn.roleReview!.failure ? 'succeeded' as const : row.status === 'retry_wait' ? 'retry_wait' as const : 'failed' as const },
       }] as const)))
       const turns = current.turns.map(turn => {
@@ -175,13 +199,20 @@ export class SemanticRoleQueue {
             [job.sessionId, turn.id, turn.role, turn.confidence, JSON.stringify(turn.roleReview)])
         }
       }
+      await client.query('UPDATE interview_role_review_jobs SET total_count=$4,confirmed_count=$5 WHERE session_id=$1::uuid AND claim=$2::uuid AND generation=$3',
+        [job.sessionId, job.claim, job.generation, current.turns.length, current.turns.filter(semanticRoleLocked).length])
+      const covered = new Set(rows.filter(row => row.plan?.round !== 1).flatMap(row => row.target_ids))
+      const unplanned = current.turns.some(turn => !semanticRoleLocked(turn) && !covered.has(turn.id))
+      const followup = reconcileRoleBatches(current.turns, current.scope, prepared.modelKey ?? '', [...rows, ...historical.filter(row => !row.active)],
+        { flush: current.flush === true, now: Date.now(), ...(current.queuedAt ? { queuedAt: current.queuedAt } : {}) })
+      const needsFollowup = followup.rows.some(row => row.plan?.round === 1 && !rows.some(previous => previous.batch_key === row.batch_key))
       const waiting = rows.filter(row => row.status === 'pending' || row.status === 'retry_wait')
-      if (waiting.length) {
-        const next = Math.min(...waiting.map(row => new Date(row.available_at).getTime()))
+      if (waiting.length || unplanned || invalid.length || needsFollowup || prepared.waitUntil !== undefined) {
+        const next = waiting.length ? Math.min(...waiting.map(row => new Date(row.available_at).getTime())) : prepared.waitUntil ?? Date.now()
         await this.release(client, job, Math.max(0, next - Date.now()))
       } else {
         await client.query("UPDATE interview_role_review_jobs SET status=$4,claim=NULL,updated_at=now() WHERE session_id=$1::uuid AND claim=$2::uuid AND generation=$3",
-          [job.sessionId, job.claim, job.generation, rows.some(row => row.status === 'failed') ? 'failed' : 'completed'])
+          [job.sessionId, job.claim, job.generation, rows.some(row => row.status === 'failed' && row.plan?.round !== 1) ? 'failed' : 'completed'])
       }
       await client.query('COMMIT')
     } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
@@ -204,19 +235,26 @@ export class SemanticRoleQueue {
 
   async progress(sessionId: string): Promise<RoleQueueProgress | null> {
     const result = await this.pool.query(
-      `SELECT j.status,j.total_count,j.confirmed_count,
-        coalesce(sum((SELECT count(*) FROM jsonb_array_elements(b.results) r WHERE r->'roleReview' IS NOT NULL AND NOT (r->'roleReview' ? 'failure'))),0) AS done,
-        coalesce(sum((SELECT count(*) FROM jsonb_array_elements(b.results) r WHERE r->'roleReview' ? 'failure')) FILTER(WHERE b.status='failed'),0) AS failed,
-        coalesce(sum((SELECT count(*) FROM jsonb_array_elements(b.results) r WHERE r->'roleReview' ? 'failure')) FILTER(WHERE b.status='retry_wait'),0) AS retrying,
-        (SELECT count(*) FROM interview_role_review_batches u,jsonb_array_elements(u.results) r
-          WHERE u.session_id=j.session_id AND u.active AND r->>'role'='unknown'
-            AND r->'roleReview' IS NOT NULL AND NOT (r->'roleReview' ? 'failure')) AS uncertain
-       FROM interview_role_review_jobs j LEFT JOIN interview_role_review_batches b ON b.session_id=j.session_id AND b.active
-       WHERE j.session_id=$1::uuid GROUP BY j.session_id`, [sessionId])
+      `WITH decisions AS (
+        SELECT DISTINCT ON (r->>'id') r,b.status
+        FROM interview_role_review_batches b CROSS JOIN LATERAL jsonb_array_elements(b.results) r
+        WHERE b.session_id=$1::uuid AND b.active AND r->'roleReview' IS NOT NULL
+        ORDER BY r->>'id',NOT (r->'roleReview' ? 'failure') DESC,coalesce((b.plan->>'round')::int,0) DESC,b.updated_at DESC
+       ) SELECT j.status,j.total_count,j.confirmed_count,
+        (SELECT count(*) FROM decisions WHERE NOT (r->'roleReview' ? 'failure')) AS done,
+        (SELECT count(*) FROM decisions WHERE r->'roleReview' ? 'failure' AND status='failed') AS failed,
+        (SELECT count(*) FROM decisions WHERE r->'roleReview' ? 'failure' AND status='retry_wait') AS retrying,
+        (SELECT count(*) FROM decisions WHERE r->>'role'='unknown' AND NOT (r->'roleReview' ? 'failure')) AS uncertain,
+        (SELECT coalesce(sum(jsonb_array_length(b.target_ids)),0) FROM interview_role_review_batches b
+          WHERE b.session_id=j.session_id AND b.active AND b.plan->>'round'='1' AND b.status IN ('pending','retry_wait')) AS refining,
+        CASE WHEN s.ended_at IS NULL THEN 'live' WHEN s.corrected_transcript_version_id IS NULL
+          OR EXISTS(SELECT 1 FROM interview_transcript_postprocess_jobs p WHERE p.session_id=s.id AND p.status<>'completed')
+          THEN 'text_processing' ELSE 'final' END AS phase
+       FROM interview_role_review_jobs j JOIN interview_live_sessions s ON s.id=j.session_id WHERE j.session_id=$1::uuid`, [sessionId])
     const row = result.rows[0]
     if (!row) return null
     const completed = Number(row.done) + Number(row.confirmed_count), failed = Number(row.failed)
-    return { status: row.status, total: Number(row.total_count), completed, failed,
+    return { status: row.status, phase: row.phase, refining: Number(row.refining), total: Number(row.total_count), completed, failed,
       pending: Math.max(0, Number(row.total_count) - completed - failed), uncertain: Number(row.uncertain), retrying: Number(row.retrying) }
   }
 

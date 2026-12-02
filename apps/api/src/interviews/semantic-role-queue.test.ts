@@ -18,9 +18,9 @@ test('a long interview registers all checkpoints in one bulk insert without rewr
   await queue.prepare(job, await queue.load(job), 'model')
   const inserts = calls.filter(call => call.sql.includes('INSERT INTO interview_role_review_batches'))
   assert.equal(inserts.length, 1)
-  const plan = JSON.parse(String(inserts[0]!.values[1])) as Array<{ key: string; ids: string[] }>
+  const plan = JSON.parse(String(inserts[0]!.values[1])) as Array<{ batch_key: string; target_ids: string[] }>
   assert.equal(plan.length, 150)
-  assert.equal(new Set(plan.flatMap(batch => batch.ids)).size, 1200)
+  assert.equal(new Set(plan.flatMap(batch => batch.target_ids)).size, 1200)
   assert.ok(inserts[0]!.sql.includes('WHERE NOT interview_role_review_batches.active'))
   const deactivate = calls.find(call => call.sql.includes('SET active=false'))!
   assert.ok(deactivate.sql.includes('NOT (batch_key=ANY($2::text[]))'))
