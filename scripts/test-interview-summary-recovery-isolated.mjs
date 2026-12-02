@@ -1,0 +1,260 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+import { mkdir, readdir, copyFile } from 'node:fs/promises'
+import { pathToFileURL } from 'node:url'
+import { projectRoot, startIsolatedPostgres } from './isolated-environment.mjs'
+
+assert.ok(process.argv[2], 'Explicit isolated PostgreSQL binaries required; no business database fallback')
+const instance = await startIsolatedPostgres(process.argv[2])
+const require = createRequire(join(projectRoot, 'apps/api/package.json'))
+const { Pool } = require('pg')
+const admin = new Pool(instance.connection)
+let pool
+const checks = []
+try {
+  assert.equal((await admin.query('SHOW cluster_name')).rows[0].cluster_name, instance.cluster)
+  await admin.query('CREATE DATABASE "' + instance.database + '"')
+  pool = new Pool({ ...instance.connection, database: instance.database, max: 10 })
+  const load = name => import(pathToFileURL(join(projectRoot, 'apps/api/dist/src', name + '.js')).href)
+  const { runMigrations } = await load('db/migrations')
+  const migrationRoot = join(projectRoot, 'db/migrations'), beforeRecovery = join(instance.directory, 'before-recovery-migrations')
+  await mkdir(beforeRecovery)
+  for (const file of await readdir(migrationRoot)) {
+    if (file.endsWith('.sql') && file < '0116') await copyFile(join(migrationRoot, file), join(beforeRecovery, file))
+  }
+  await runMigrations(pool, beforeRecovery)
+  const existingOrg = randomUUID()
+  await pool.query("INSERT INTO organizations(id,name,kind,service_status) VALUES($1,'existing-before-recovery','test','enabled')", [existingOrg])
+  const existingSchema = (await pool.query('SELECT public.initialize_organization_schema($1) AS schema', [existingOrg])).rows[0].schema
+  await runMigrations(pool, migrationRoot)
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema=$1 AND table_name='interview_live_sessions' AND column_name='summary_checkpoints'", [existingSchema])).rows[0].n, 1)
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM pg_trigger WHERE tgrelid=($1||'.interview_live_sessions')::regclass AND tgname='reset_interview_summary_recovery'", [existingSchema])).rows[0].n, 1)
+  for (const column of ['summary_priority','summary_preanalysis','summary_preanalysis_claim','summary_preanalysis_available_at','summary_stage_state','summary_preanalysis_state','summary_started_at','summary_finished_at']) {
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema=$1 AND table_name='interview_live_sessions' AND column_name=$2",[existingSchema,column])).rows[0].n,1)
+  }
+  checks.push('migrations 0116 through 0118 upgrade an existing organization schema created through 0115')
+  const { InterviewSummaryRepository } = await load('interviews/interview-summary-repository')
+  const { LiveInterviewSessionRepository } = await load('interviews/live-session-repository')
+  const { createUnscoredSummary } = await load('interviews/interview-summary')
+  const repository = new InterviewSummaryRepository(pool), sessions = new LiveInterviewSessionRepository(pool)
+  const f = Object.fromEntries(['org', 'user', 'candidate', 'job', 'app'].map(key => [key, randomUUID()]))
+  await pool.query("INSERT INTO organizations(id,name,kind,service_status) VALUES($1,'isolated-summary','test','enabled')", [f.org])
+  await pool.query("INSERT INTO users(id,email,display_name) VALUES($1,$2,'isolated-summary')", [f.user, f.user + '@example.invalid'])
+  await pool.query('INSERT INTO organization_members(organization_id,user_id) VALUES($1,$2)', [f.org, f.user])
+  await pool.query("INSERT INTO candidates(id,organization_id,candidate_no,name) VALUES($1,$2,$3,'isolated')", [f.candidate, f.org, f.candidate])
+  await pool.query("INSERT INTO jobs(id,organization_id,job_no,title,headcount) VALUES($1,$2,$3,'isolated',1)", [f.job, f.org, f.job])
+  await pool.query("INSERT INTO applications(id,organization_id,application_no,candidate_id,job_id,status) VALUES($1,$2,$3,$4,$5,'interviewing')", [f.app, f.org, f.app, f.candidate, f.job])
+  const interviews = [], ids = []
+  for (let i = 0; i < 3; i++) {
+    const id = randomUUID(); interviews.push(id)
+    await pool.query("INSERT INTO interviews(id,organization_id,application_id,interview_no,round,stage,type,title,participants,status) VALUES($1,$2,$3,$4,1,'initial','technical','isolated','[]','scheduled')", [id, f.org, f.app, id])
+    const session = await sessions.create(id, f.user); ids.push(session.id)
+    await pool.query("UPDATE interview_live_sessions SET organization_id=$2,status='completed',ended_at=now(),summary_status='pending',summary_revision=summary_revision+1 WHERE id=$1", [session.id, f.org])
+    await pool.query("UPDATE interview_live_sessions SET summary_queued_at=now()+($2::int * interval '1 second') WHERE id=$1", [session.id, i])
+  }
+  await pool.query("UPDATE interview_transcript_postprocess_jobs SET status='completed',claim=NULL WHERE session_id=ANY($1::uuid[])", [ids])
+  await pool.query("UPDATE interview_audio_transcription_jobs SET status='completed',claim=NULL WHERE session_id=ANY($1::uuid[])", [ids])
+  const claims = (await Promise.all(Array.from({ length: 8 }, () => repository.claim()))).filter(Boolean)
+  assert.equal(claims.length, 1); const first = claims[0]
+  assert.equal(first.sessionId, ids[0]); assert.equal(first.attempts, 1)
+  assert.equal(await repository.claim(), null)
+  checks.push('8 concurrent workers claim exactly one FIFO task for an organization')
+  const { summaryStages }=await load('interviews/interview-summary-stages')
+  const firstStages=summaryStages(pool,first.sessionId,first.claim,first.revision)
+  const firstToken=await firstStages.begin('persisted','dimensions',123)
+  await firstStages.finish('persisted',firstToken,{status:'failed',durationMs:10,errorCode:'MODEL_REQUEST_FAILED'})
+  const busyToken=await firstStages.begin('busy','classification',100)
+  await firstStages.finish('busy',busyToken,{status:'busy',durationMs:1,errorCode:'AI_CHANNEL_BUSY'})
+  assert.equal((await pool.query('SELECT summary_stage_state FROM interview_live_sessions WHERE id=$1',[first.sessionId])).rows[0].summary_stage_state.busy.attempts,0)
+  await repository.writeCheckpoint(first, 'phase', { validated: true })
+  assert.equal(await repository.heartbeat(first), true)
+  assert.equal(await repository.retry(first), true)
+  assert.equal(await repository.claim(), null)
+  assert.equal((await repository.latest(interviews[0])).phase, 'retry_wait')
+  await pool.query("UPDATE interview_live_sessions SET summary_available_at=now()-interval '1 second' WHERE id=$1", [ids[0]])
+  const resumed = await repository.claim()
+  const resumedStages=summaryStages(pool,resumed.sessionId,resumed.claim,resumed.revision)
+  for(let i=0;i<2;i++) {
+    const token=await resumedStages.begin('persisted','dimensions',123)
+    await resumedStages.finish('persisted',token,{status:'failed',durationMs:20,errorCode:'MODEL_RESPONSE_INVALID'})
+  }
+  await assert.rejects(resumedStages.begin('persisted','dimensions',123),{code:'SUMMARY_STAGE_EXHAUSTED'})
+  await assert.rejects(firstStages.begin('stale','dimensions',123),{code:'SUMMARY_LEASE_LOST'})
+  for(let i=0;i<3;i++) await resumedStages.begin('crash','findings',42)
+  await assert.rejects(resumedStages.begin('crash','findings',42),{code:'SUMMARY_STAGE_EXHAUSTED'})
+  await resumedStages.cacheHit('cached','classification','stable')
+  const persisted=(await pool.query('SELECT summary_stage_state FROM interview_live_sessions WHERE id=$1',[resumed.sessionId])).rows[0].summary_stage_state
+  assert.equal(persisted.persisted.attempts,3);assert.equal(persisted.persisted.failures,3);assert.equal(persisted.persisted.totalDurationMs,50)
+  assert.equal(persisted.cached.cacheHits,1)
+  await pool.query(`UPDATE interview_live_sessions SET summary_stage_state=summary_stage_state ||
+   (SELECT jsonb_object_agg('capped-'||n,jsonb_build_object('attempts',3)) FROM generate_series(1,252) n) WHERE id=$1`,[resumed.sessionId])
+  await assert.rejects(resumedStages.begin('over-cap','dimensions',1),{code:'SUMMARY_STAGE_EXHAUSTED'})
+  await resumedStages.cacheHit('over-cap','classification','stable')
+  assert.equal(Object.keys((await pool.query('SELECT summary_stage_state FROM interview_live_sessions WHERE id=$1',[resumed.sessionId])).rows[0].summary_stage_state).length,256)
+  checks.push('stage budgets survive claim changes, busy refunds dispatch, stale claims fenced, metrics persisted')
+  assert.equal(resumed.sessionId, ids[0]); assert.equal(resumed.attempts, 2)
+  assert.deepEqual(await repository.readCheckpoint(resumed, 'phase'), { validated: true })
+  checks.push('retry backoff preserves FIFO ordering and validated checkpoints')
+  await pool.query("UPDATE interview_live_sessions SET summary_heartbeat_at=now()-interval '3 minutes' WHERE id=$1", [ids[0]])
+  const recovered = await repository.claim()
+  assert.equal(recovered.sessionId, ids[0]); assert.equal(recovered.attempts, 3)
+  assert.equal(await repository.heartbeat(resumed), false)
+  assert.equal(await repository.save(resumed, createUnscoredSummary([]), null), false)
+  await assert.rejects(repository.writeCheckpoint(resumed, 'late', {}), { code: 'SUMMARY_LEASE_LOST' })
+  checks.push('expired lease is reclaimed and fenced old workers cannot publish or checkpoint')
+  await pool.query("UPDATE interview_live_sessions SET summary_heartbeat_at=now()-interval '3 minutes' WHERE id=$1", [ids[0]])
+  const second = await repository.claim()
+  assert.equal(second.sessionId, ids[1])
+  assert.equal((await repository.latest(interviews[0])).status, 'failed')
+  await repository.defer(second)
+  const deferred = (await pool.query('SELECT * FROM interview_live_sessions WHERE id=$1', [ids[1]])).rows[0]
+  assert.equal(deferred.summary_attempts, 0); assert.equal(deferred.summary_error_code, 'AI_CHANNEL_BUSY')
+  assert.equal(await repository.claim(), null)
+  await pool.query("UPDATE interview_live_sessions SET summary_available_at=now()-interval '1 second' WHERE id=$1", [ids[1]])
+  const secondAgain = await repository.claim()
+  assert.equal(secondAgain.sessionId, ids[1]); await repository.save(secondAgain, createUnscoredSummary([]), null)
+  const third = await repository.claim(); assert.equal(third.sessionId, ids[2])
+  await repository.save(third, createUnscoredSummary([]), null)
+  checks.push('exhausted leases terminate; channel busy spends no attempt; later interviews continue in order')
+  const requeued = await repository.request(interviews[0], f.user)
+  const repeated = await repository.request(interviews[0], f.user)
+  assert.equal(requeued.revision, repeated.revision)
+  const reset = (await pool.query('SELECT * FROM interview_live_sessions WHERE id=$1', [ids[0]])).rows[0]
+  assert.equal(reset.summary_attempts, 0); assert.deepEqual(reset.summary_checkpoints, {})
+  assert.equal(reset.summary_status, 'pending');assert.deepEqual(reset.summary_stage_state,{})
+  checks.push('historical failed scoring can be requeued idempotently with a clean revision')
+  const { BillingStore } = await import(pathToFileURL(join(projectRoot, 'packages/enterprise-ai/billing.js')).href)
+  const store = new BillingStore(pool)
+  const billingInput = { organizationId: f.org, operation: 'interview_summary', key: 'summary:isolated:recovery', fingerprint: { revision: 1 }, retryUncertainAnalysis: true }
+  await assert.rejects(store.execute(billingInput, async () => { throw new TypeError('synthetic disconnected provider') }))
+  const result = { score: 82 }
+  assert.deepEqual(await store.execute(billingInput, async () => result), result)
+  assert.deepEqual(await store.execute(billingInput, async () => { throw new Error('must replay') }), result)
+  const tasks = (await pool.query('SELECT attempt,state,units::text FROM billing_tasks WHERE organization_id=$1 AND request_key=$2 ORDER BY attempt', [f.org, billingInput.key])).rows
+  assert.deepEqual(tasks.map(row => [row.attempt, row.state, row.units]), [[1, 'uncertain', '0'], [2, 'settled', '0']])
+  checks.push('zero-unit analysis recovery retains uncertain audit rows and settled results replay without inference')
+  const { InterviewSummaryRecovery } = await load('interviews/interview-summary-recovery')
+  let configurationAvailable=true
+  const checkConfiguration=async()=>({available:configurationAvailable,code:configurationAvailable?'CONFIGURED':'AI_NOT_CONFIGURED',message:'synthetic configuration diagnostic',checkedAt:new Date().toISOString(),remoteVerified:false})
+  const recovery = new InterviewSummaryRecovery(pool,checkConfiguration)
+  await pool.query("UPDATE interview_live_sessions SET summary_status='failed',summary_claim=NULL WHERE id=ANY($1::uuid[])", [ids])
+  const preview = await recovery.preview(f.org, f.user)
+  assert.equal(preview.items.length, 3)
+  assert.equal((await pool.query('SELECT summary_status FROM interview_live_sessions WHERE id=$1',[ids[0]])).rows[0].summary_status,'failed')
+  assert.deepEqual(await recovery.list(randomUUID()), [])
+  await assert.rejects(recovery.transition(randomUUID(), f.user, preview.id, 'confirm'), {code:'NOT_FOUND'})
+  configurationAvailable=false
+  await assert.rejects(recovery.transition(f.org, f.user, preview.id, 'confirm'),{code:'AI_NOT_CONFIGURED'})
+  configurationAvailable=true
+  await recovery.transition(f.org, f.user, preview.id, 'confirm')
+  await recovery.transition(f.org, f.user, preview.id, 'confirm')
+  await recovery.processPending()
+  let batch=(await recovery.list(f.org))[0]
+  assert.equal(batch.items.filter(i=>i.state==='queued').length,1)
+  const queued=batch.items.find(i=>i.state==='queued')
+  assert.equal((await pool.query('SELECT summary_priority FROM interview_live_sessions WHERE id=$1',[queued.sessionId])).rows[0].summary_priority,10)
+  await recovery.transition(f.org,f.user,preview.id,'pause')
+  await pool.query("UPDATE interview_live_sessions SET summary_status='ready' WHERE id=$1",[queued.sessionId])
+  await recovery.processPending()
+  batch=(await recovery.list(f.org))[0]
+  assert.equal(batch.state,'paused');assert.equal(batch.items.filter(i=>i.state==='waiting').length,2)
+  const waiting=batch.items.find(i=>i.state==='waiting')
+  await pool.query('UPDATE interview_live_sessions SET summary_revision=summary_revision+1 WHERE id=$1',[waiting.sessionId])
+  await recovery.transition(f.org,f.user,preview.id,'resume')
+  await recovery.processPending()
+  batch=(await recovery.list(f.org))[0]
+  assert.equal(batch.items.find(i=>i.sessionId===waiting.sessionId).state,'skipped')
+  await recovery.processPending()
+  batch=(await recovery.list(f.org))[0]
+  const last=batch.items.find(i=>i.state==='queued')
+  await pool.query("UPDATE interview_live_sessions SET summary_status='failed' WHERE id=$1",[last.sessionId])
+  await recovery.processPending()
+  batch=(await recovery.list(f.org))[0]
+  assert.equal(batch.state,'completed');assert.equal(batch.items.filter(i=>i.state==='failed').length,1)
+  assert.deepEqual(batch.audit.filter(a=>a.action!=='progress').map(a=>a.action),['preview','confirm','pause','resume'])
+  assert.ok(batch.audit.some(a=>a.action==='progress'))
+  checks.push('batch preview is inert, tenant access scoped, confirmation idempotent, pause/resume and revision conflicts audited')
+  await pool.query("UPDATE interview_live_sessions SET summary_status='failed',summary_error_code=CASE WHEN id=$2::uuid THEN 'MODEL_REQUEST_FAILED' ELSE 'MODEL_RESPONSE_INVALID' END,ended_at='2026-11-15T12:00:00+08:00' WHERE id=ANY($1::uuid[])",[ids,ids[0]])
+  const filtered=await recovery.preview(f.org,f.user,{from:'2026-11-15T00:00:00+08:00',to:'2026-11-16T00:00:00+08:00',failure:'connection'})
+  assert.deepEqual(filtered.items.map(item=>item.sessionId),[ids[0]])
+  assert.equal((await recovery.list(f.org)).find(item=>item.id===filtered.id).filters.failure,'connection')
+  assert.equal((await recovery.preview(f.org,f.user,{to:'2026-11-15T00:00:00+08:00'})).items.length,0)
+  await recovery.transition(f.org,f.user,filtered.id,'confirm')
+  configurationAvailable=false
+  await recovery.processPending()
+  const paused=(await recovery.list(f.org)).find(item=>item.id===filtered.id)
+  assert.equal(paused.state,'paused');assert.equal(paused.items[0].state,'waiting')
+  assert.ok(paused.audit.some(item=>item.action==='configuration_paused'))
+  configurationAvailable=true
+  const {summaryDiagnostics}=await load('interviews/interview-summary-diagnostics')
+  const diagnostics=await summaryDiagnostics(pool,f.org)
+  assert.equal(diagnostics.configuration.remoteVerified,false)
+  assert.equal(JSON.stringify(diagnostics).includes('api_key'),false)
+  assert.equal((await summaryDiagnostics(pool,randomUUID())).sessions.length,0)
+  checks.push('date and failure filters persist, unavailable config blocks confirm and pauses dispatch, diagnostics tenant scoped')
+  // New foreground work must overtake historical work without breaking FIFO within a priority.
+  await pool.query("UPDATE interview_live_sessions SET summary_status='ready' WHERE id=ANY($1::uuid[])",[ids])
+  await recovery.preview(f.org,f.user)
+  await pool.query("UPDATE interview_live_sessions SET summary_status='pending',summary_priority=10,summary_queued_at=now()-interval '1 hour',summary_attempts=0 WHERE id=$1",[ids[0]])
+  await pool.query("UPDATE interview_live_sessions SET summary_status='pending',summary_priority=0,summary_queued_at=now(),summary_attempts=0 WHERE id=$1",[ids[1]])
+  const foreground=await repository.claim();assert.equal(foreground.sessionId,ids[1])
+  await repository.save(foreground,createUnscoredSummary([]),null)
+  checks.push('new interview scoring overtakes historical low-priority work')
+  const liveInterview=randomUUID()
+  await pool.query("INSERT INTO interviews(id,organization_id,application_id,interview_no,round,stage,type,title,participants,status) VALUES($1,$2,$3,$4,1,'initial','technical','synthetic-live','[]','scheduled')",[liveInterview,f.org,f.app,liveInterview])
+  const live=await sessions.create(liveInterview,f.user)
+  await pool.query('UPDATE interview_live_sessions SET organization_id=$2 WHERE id=$1',[live.id,f.org])
+  for(let i=0;i<13;i++) await sessions.addSegment(live.id,{speakerId:'synthetic',role:i%2?'candidate':'interviewer',confidence:.95,text:'合成稳定发言记录'+i,startMs:i*10000,endMs:i*10000+1000})
+  const provisionalClaim=randomUUID()
+  await pool.query('UPDATE interview_live_sessions SET summary_preanalysis_claim=$2 WHERE id=$1',[live.id,provisionalClaim])
+  const provisionalStages=summaryStages(pool,live.id,provisionalClaim)
+  const provisionalToken=await provisionalStages.begin('evidence','provisional_evidence',100)
+  await provisionalStages.finish('evidence',provisionalToken,{status:'failed',durationMs:5,errorCode:'MODEL_RESPONSE_INVALID'})
+  const completedToken=await provisionalStages.begin('completed','classification',100)
+  await provisionalStages.finish('completed',completedToken,{status:'ready',durationMs:5,outputChars:10})
+  await assert.rejects(provisionalStages.begin('completed','classification',100),{code:'SUMMARY_PREANALYSIS_COMPLETED'})
+  await pool.query('UPDATE interview_live_sessions SET summary_preanalysis_claim=NULL WHERE id=$1',[live.id])
+  await assert.rejects(provisionalStages.begin('evidence','provisional_evidence',100),{code:'SUMMARY_LEASE_LOST'})
+  assert.equal((await pool.query('SELECT summary_preanalysis_state FROM interview_live_sessions WHERE id=$1',[live.id])).rows[0].summary_preanalysis_state.evidence.attempts,1)
+  const { InterviewSummaryPreanalysisService }=await load('interviews/interview-summary-preanalysis')
+  let preanalysisFetches=0
+  process.env.INTERVIEW_SUMMARY_OPTIMIZATION_ORGS=f.org
+  assert.equal(await new InterviewSummaryPreanalysisService(pool,async()=>{preanalysisFetches++;throw Error('must not dispatch')}).processPending(),false)
+  assert.equal(preanalysisFetches,0)
+  const liveState=(await pool.query('SELECT summary_status,summary_report,summary_preanalysis_claim FROM interview_live_sessions WHERE id=$1',[live.id])).rows[0]
+  assert.equal(liveState.summary_status,'none');assert.equal(liveState.summary_report,null);assert.equal(liveState.summary_preanalysis_claim,null)
+  checks.push('eligible live preanalysis yields to pending final scoring and never publishes a provisional score')
+  const blockingKey='summary:'+ids[2]+':'+(await pool.query('SELECT summary_revision FROM interview_live_sessions WHERE id=$1',[ids[2]])).rows[0].summary_revision
+  await store.reserve({organizationId:f.org,operation:'interview_summary',key:blockingKey,fingerprint:{blocked:true}})
+  await pool.query("UPDATE interview_live_sessions SET summary_status='failed' WHERE id=$1",[ids[2]])
+  const blockedPreview=await recovery.preview(f.org,f.user)
+  assert.equal(blockedPreview.items.find(i=>i.sessionId===ids[2]).reason,'BILLING_RECONCILIATION_REQUIRED')
+  checks.push('historical batches skip unresolved billing ownership rather than bypassing it with a new revision')
+  const { classificationCache }=await load('interviews/interview-summary-preanalysis')
+  const cache=classificationCache(pool,ids[0])
+  await cache.write('stable',{turnKinds:'aa'})
+  assert.deepEqual(await cache.read('stable'),{turnKinds:'aa'})
+  await assert.rejects(classificationCache(pool,ids[0],randomUUID()).write('stale',{}),{code:'SUMMARY_LEASE_LOST'})
+  for(let i=0;i<130;i++) await cache.write('block-'+i,{turnKinds:'a'})
+  assert.equal(Object.keys((await pool.query('SELECT summary_preanalysis FROM interview_live_sessions WHERE id=$1',[ids[0]])).rows[0].summary_preanalysis).length,128)
+  checks.push('classification cache is bounded and provisional ownership fences old workers')
+  const schema = (await pool.query('SELECT public.initialize_organization_schema($1) AS schema', [f.org])).rows[0].schema
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema=$1 AND table_name='interview_live_sessions' AND column_name='summary_checkpoints'", [schema])).rows[0].n, 1)
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM pg_trigger WHERE tgrelid=($1||'.interview_live_sessions')::regclass AND tgname='reset_interview_summary_recovery'", [schema])).rows[0].n, 1)
+  for(const column of ['summary_priority','summary_preanalysis','summary_preanalysis_claim','summary_preanalysis_available_at','summary_stage_state','summary_preanalysis_state','summary_started_at','summary_finished_at']) {
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema=$1 AND table_name='interview_live_sessions' AND column_name=$2",[schema,column])).rows[0].n,1)
+  }
+  const tenantPool=new Pool({...instance.connection,database:instance.database,max:1,options:'-c search_path='+schema+',public'})
+  try {
+    assert.equal(await new InterviewSummaryRecovery(tenantPool).processPending(),false)
+  } finally {await tenantPool.end()}
+  checks.push('new organizations inherit optimization fields and tenant-scoped workers do not touch public session batches')
+  console.log(JSON.stringify({ passed: true, checks, cluster: instance.cluster }, null, 2))
+} finally {
+  await pool?.end()
+  await admin.query('DROP DATABASE IF EXISTS "' + instance.database + '" WITH (FORCE)')
+  await admin.end()
+  await instance.stop()
+}
