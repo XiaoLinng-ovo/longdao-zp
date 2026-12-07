@@ -5,6 +5,27 @@ import { RecruitingService } from './service.js'
 import { isLocalOfferEligible } from './offer-eligibility.js'
 
 describe('Offer final interview eligibility', () => {
+  it('ignores closed historical offers but blocks every active or accepted offer', () => {
+    const state = createSeedState()
+    const application = state.applications[1]!
+    application.status = 'offer_approval'
+    const timestamp = application.appliedAt
+    state.interviews.push({ id: 'final-history', code: 'INT-HISTORY', applicationId: application.id, round: 2, type: 'other', title: 'Final', status: 'completed', participants: [], createdAt: timestamp, updatedAt: timestamp })
+    state.workflowEvents.push({ id: 'pass-history', subjectType: 'interview', subjectId: 'final-history', action: 'conclude', actorId: 'actor', createdAt: timestamp, metadata: { outcome: 'offer' } })
+    const historical = { id: 'closed-offer', code: 'OFF-HISTORY', applicationId: application.id, status: 'cancelled' as const, approval: { status: 'pending' as const, approver: 'test' }, version: 1, createdAt: timestamp, updatedAt: timestamp }
+    state.offers = ['declined', 'expired', 'cancelled'].map((status, index) => ({ ...historical, id: 'history-' + index, status: status as 'declined' | 'expired' | 'cancelled' }))
+    expectEligible(true)
+    for (const status of ['draft', 'pending_approval', 'approved', 'sent', 'accepted'] as const) {
+      state.offers.push({ ...historical, id: 'active', status })
+      expectEligible(false)
+      state.offers.pop()
+    }
+    function expectEligible(value: boolean) { assert.equal(isLocalOfferEligible(application, state), value) }
+    for (const status of ['offer_declined', 'offer_expired', 'rejected', 'offer_accepted', 'onboarding_archived'] as const) {
+      application.status = status
+      expectEligible(false)
+    }
+  })
   it('does not infer a pass from status, completed feedback or an initial interview', async () => {
     process.env.NODE_ENV = 'test'
     const store = new LocalRecruitingStore()

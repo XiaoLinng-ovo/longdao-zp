@@ -1,8 +1,36 @@
 // @vitest-environment jsdom
 import { describe, it, expect } from 'vitest'
-import { bindOfferContent, synchronizeOfferContent, resolvedOfferContent } from './offerContent'
+import { bindOfferContent, customOfferVariableNames, synchronizeOfferContent, resolvedOfferContent } from './offerContent'
+import { offerTemplateFieldValues } from './templateFields'
 
 describe('Offer reference synchronization', () => {
+  it('discovers custom placeholders once and keeps their fields after values are rendered', () => {
+    const template = '<h1>录用通知书</h1><p>{{candidateName}} {{候选人姓名}} {{报到时间}} {{联系方式}} {{ 联系方式 }} {{招聘联系人}}</p>'
+    expect(customOfferVariableNames(template)).toEqual(['联系方式', '招聘联系人'])
+    const values = offerTemplateFieldValues({ customFields: { 联系方式: '0571-12345678', 招聘联系人: '李老师' } })
+    const bound = bindOfferContent(template, values)
+    expect(customOfferVariableNames(bound)).toEqual(['联系方式', '招聘联系人'])
+    const html = resolvedOfferContent('<p>电话：{{联系方式}}</p>', values)
+    expect(html).toContain('0571-12345678')
+    expect(html).not.toContain('{{联系方式}}')
+  })
+  it('escapes custom values without treating them as HTML or changing manually edited references', () => {
+    const values = offerTemplateFieldValues({ customFields: { 联系方式: '<script>alert(1)</script>' } })
+    expect(resolvedOfferContent('<p>{{联系方式}}</p>', values)).not.toContain('<script>')
+    expect(resolvedOfferContent('<p>{{联系方式}}</p>', values)).toContain('&lt;script&gt;')
+    expect(customOfferVariableNames('<p>{{constructor}} {{__proto__}} {{baseSalary}}</p>')).toEqual([])
+  })
+  it('preserves reference typography on the reference span when resolving outgoing content', () => {
+    const html = '<p>薪资：<span data-offer-variable="baseSalary" data-offer-original="8000" style="font-family: SimSun; font-size: 14pt; color: blue">8000</span> 元/月</p>'
+    const rendered = resolvedOfferContent(html, { baseSalary: '9000' })
+    const doc = new DOMParser().parseFromString(rendered, 'text/html')
+    const reference = doc.querySelector('u')!
+    expect(reference.textContent).toBe('9000')
+    expect(reference.style.fontFamily).toBe('SimSun')
+    expect(reference.style.fontSize).toBe('14pt')
+    expect(reference.style.color).toBe('blue')
+    expect(rendered).not.toContain('data-offer-variable')
+  })
   it('underlines every reference in outgoing HTML while keeping bold, line breaks and ordinary prose', () => {
     const values = { candidateName: '马良泽', jobTitle: '工程师', supervisorName: '刘凌', supervisorTitle: '负责人', startDate: '2026-11-12', reportingTime: '12:44', reportingLocation: '杭州', probationDuration: '1', probationSalaryMonths: '1', formalSalaryStartMonth: '2', probationSalary: '4000', baseSalary: '8000', payday: '15', invoiceTitle: '123', taxNumber: '123456', benefits: '五险一金', materials: '1. 身份证；\n2. 工资卡；' }
     const template = Object.keys(values).map(key => '<p><strong>{{' + key + '}}</strong></p>').join('') + '<p>普通正文</p>'

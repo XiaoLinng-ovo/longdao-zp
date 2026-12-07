@@ -1,0 +1,19 @@
+{
+  "name": "@smartrecruit-pro/channel-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated recruitment channel runtime preflight; platform actions remain disabled",
+  "scripts": {
+    "login:manual": "node src/manual-login.mjs",
+    "preflight": "node src/preflight.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@smartrecruit-pro/contracts": "workspace:*",
+    "playwright": "1.65.2"
+  },
+  "engines": {
+    "node": ">=20.16.0 <21 || >=22.3.0"
+  }
+}

@@ -6,6 +6,7 @@ import { authSession, logoutCurrentUser } from '../modules/auth/session'
 import { runtimeFeatures } from '../shared/config/runtime-features'
 
 const expectedRoutes = [
+  { path: '/channel-connections', title: '招聘渠道', navLabel: '招聘渠道', icon: '⇄' },
   {
     path: '/',
     title: '招聘工作台',

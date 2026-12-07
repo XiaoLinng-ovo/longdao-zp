@@ -607,6 +607,31 @@
       "version": "0121",
       "name": "0121_incremental_interview_role_review.sql",
       "sha256": "8541c0242c1b950fa610f8be89840c3ba4901433606b382f6ded164e52f3bb70"
+    },
+    {
+      "version": "0122",
+      "name": "0122_channel_automation_foundation.sql",
+      "sha256": "670a168f628a9576de00e44a5a2dc4677268caf60da56790ce230d75c15fde41"
+    },
+    {
+      "version": "0123",
+      "name": "0123_channel_login_pilot.sql",
+      "sha256": "dc4ff0cc74a6ee6fe7f4cefd5a9f026a6476ce7f6fefb7d3151fa71e34314de5"
+    },
+    {
+      "version": "0124",
+      "name": "0124_channel_job_bindings.sql",
+      "sha256": "3fa1e83d281e150c2c90395f9351e658acfeb1f55347967230d026ca794955bd"
+    },
+    {
+      "version": "0125",
+      "name": "0125_channel_publication_drafts.sql",
+      "sha256": "2b998045696c223ac33469acfdc47b2eb55eece0569fb9c2e736f8d188ccf9de"
+    },
+    {
+      "version": "0126",
+      "name": "0126_channel_publication_executions.sql",
+      "sha256": "a9adf6556f333d6eb02f118a07ef250211db8444cb1fd3515c376b764d90b282"
     }
   ],
   "public": [
@@ -852,7 +877,7 @@
       "detail": {
         "kind": "f",
         "binary": null,
-        "source": "\r\nDECLARE\r\n  business_tables constant text[] := ARRAY[\r\n    'ai_resume_scoring_skill_jobs', 'analysis_results', 'analysis_tasks', 'applications',\r\n    'approval_instances', 'approval_records', 'approval_steps', 'audit_logs', 'candidates',\r\n    'channel_resume_events', 'channel_sync_runs', 'department_approval_policies',\r\n    'enterprise_ai_settings', 'external_entity_mappings', 'external_event_receipts',\r\n    'idempotency_records', 'interview_audio_recordings', 'interview_audio_transcription_jobs',\r\n    'interview_feedback', 'interview_live_analyses', 'interview_live_question_events',\r\n    'interview_live_segments', 'interview_live_sessions', 'interview_question_preparations',\r\n    'interview_question_sheets', 'interview_questions', 'interview_resume_question_sets',\r\n    'interview_summary_versions', 'interview_role_review_attempts', 'interview_role_review_jobs', 'interview_role_review_batches', 'interview_stage_reviews', 'interview_transcript_postprocess_jobs', 'interview_transcript_versions',\r\n    'interviews', 'job_channel_publications', 'job_description_versions', 'job_spec_versions', 'jobs',\r\n    'offer_templates', 'offer_versions', 'offers', 'onboarding_integrations', 'onboarding_materials',\r\n    'onboarding_records', 'onboarding_reminders', 'onboarding_tasks', 'outbox_events',\r\n    'recruitment_requests', 'resume_import_batches', 'resume_import_items', 'resumes',\r\n    'workflow_events'\r\n  ];\r\n  target_table text;\r\n  schema_name text;\r\n  current_status text;\r\n  organization_status text;\r\n  expected_count bigint;\r\n  copied_count bigint;\r\n  constraint_row record;\r\n  trigger_row record;\r\n  source_expression text;\r\n  previous_search_path text := current_setting('search_path');\r\nBEGIN\r\n  SELECT status INTO organization_status\r\n    FROM public.organizations\r\n   WHERE id = p_organization_id;\r\n\r\n  IF NOT FOUND THEN\r\n    RAISE EXCEPTION 'ORGANIZATION_NOT_FOUND';\r\n  END IF;\r\n\r\n  schema_name := public.organization_schema_name(p_organization_id);\r\n  PERFORM pg_advisory_xact_lock(hashtext('organization-schema:' || p_organization_id::text));\r\n\r\n  SELECT status INTO current_status\r\n    FROM public.organization_schemas\r\n   WHERE organization_id = p_organization_id\r\n   FOR UPDATE;\r\n\r\n  IF current_status = 'ready' AND organization_status <> 'archived'\r\n     AND to_regnamespace(schema_name) IS NOT NULL THEN\r\n    RETURN schema_name;\r\n  END IF;\r\n\r\n  IF current_status = 'disabled' AND organization_status = 'archived'\r\n     AND to_regnamespace(schema_name) IS NOT NULL THEN\r\n    RETURN schema_name;\r\n  END IF;\r\n\r\n  INSERT INTO public.organization_schemas (organization_id, schema_name, status)\r\n  VALUES (p_organization_id, schema_name, 'initializing')\r\n  ON CONFLICT (organization_id) DO UPDATE\r\n    SET schema_name = EXCLUDED.schema_name,\r\n        status = 'initializing',\r\n        error_message = NULL,\r\n        updated_at = now();\r\n\r\n  -- 重试失败或结构不完整的初始化时，只允许删除确定性企业 Schema。\r\n  IF NOT schema_name ~ '^company_[0-9a-f]{32}$' THEN\r\n    RAISE EXCEPTION 'INVALID_ORGANIZATION_SCHEMA_NAME';\r\n  END IF;\r\n  IF to_regnamespace(schema_name) IS NOT NULL THEN\r\n    RAISE EXCEPTION 'ORGANIZATION_SCHEMA_ALREADY_EXISTS: %', schema_name;\r\n  END IF;\r\n  EXECUTE format('CREATE SCHEMA %I', schema_name);\r\n\r\n  FOREACH target_table IN ARRAY business_tables LOOP\r\n    EXECUTE format(\r\n      'CREATE TABLE %I.%I (LIKE public.%I INCLUDING ALL)',\r\n      schema_name, target_table, target_table\r\n    );\r\n\r\n    CASE target_table\r\n      WHEN 'external_entity_mappings', 'external_event_receipts' THEN\r\n        -- 这两张表没有可靠的企业外键，历史公共数据无法判定归属，新企业从空表开始。\r\n        source_expression := 'SELECT * FROM public.' || quote_ident(target_table) || ' WHERE false';\r\n      WHEN 'ai_resume_scoring_skill_jobs' THEN\r\n        source_expression := 'SELECT s.* FROM public.ai_resume_scoring_skill_jobs s '\r\n          || 'JOIN public.jobs j ON j.id = s.job_id WHERE j.organization_id = $1';\r\n      WHEN 'department_approval_policies' THEN\r\n        source_expression := 'SELECT p.* FROM public.department_approval_policies p '\r\n          || 'JOIN public.departments d ON d.id = p.department_id WHERE d.organization_id = $1';\r\n      WHEN 'interview_audio_recordings' THEN\r\n        source_expression := 'SELECT a.* FROM public.interview_audio_recordings a '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = a.session_id WHERE s.organization_id = $1';\r\n      WHEN 'interview_audio_transcription_jobs' THEN\r\n        source_expression := 'SELECT a.* FROM public.interview_audio_transcription_jobs a '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = a.session_id WHERE s.organization_id = $1';\r\n      WHEN 'interview_question_preparations' THEN\r\n        source_expression := 'SELECT p.* FROM public.interview_question_preparations p '\r\n          || 'JOIN public.interviews i ON i.id = p.interview_id WHERE i.organization_id = $1';\r\n      WHEN 'interview_transcript_versions' THEN\r\n        source_expression := 'SELECT v.* FROM public.interview_transcript_versions v '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = v.session_id WHERE s.organization_id = $1';\r\n      WHEN 'interview_role_review_attempts', 'interview_role_review_jobs', 'interview_role_review_batches' THEN\n    source_expression := format('SELECT q.* FROM public.%I q JOIN public.interview_live_sessions s ON s.id=q.session_id WHERE s.organization_id=$1',target_table);\n   WHEN 'interview_transcript_postprocess_jobs' THEN\r\n        source_expression := 'SELECT j.* FROM public.interview_transcript_postprocess_jobs j '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = j.session_id WHERE s.organization_id = $1';\r\n      ELSE\r\n        IF EXISTS (\r\n          SELECT 1 FROM pg_attribute\r\n           WHERE attrelid = format('public.%I', target_table)::regclass\r\n             AND attname = 'organization_id'\r\n             AND NOT attisdropped\r\n        ) THEN\r\n          source_expression := 'SELECT * FROM public.' || quote_ident(target_table) || ' WHERE organization_id = $1';\r\n        ELSE\r\n          RAISE EXCEPTION 'BUSINESS_TABLE_OWNERSHIP_UNKNOWN: %', target_table;\r\n        END IF;\r\n    END CASE;\r\n\r\n    EXECUTE format(\r\n      'INSERT INTO %I.%I OVERRIDING SYSTEM VALUE %s',\r\n      schema_name, target_table, source_expression\r\n    ) USING p_organization_id;\r\n    GET DIAGNOSTICS copied_count = ROW_COUNT;\r\n    EXECUTE format('SELECT count(*) FROM %I.%I', schema_name, target_table)\r\n      INTO expected_count;\r\n    IF copied_count <> expected_count THEN\r\n      RAISE EXCEPTION 'ORGANIZATION_SCHEMA_COPY_COUNT_MISMATCH: % (% <> %)',\r\n        target_table, copied_count, expected_count;\r\n    END IF;\r\n\r\n    IF EXISTS (\r\n      SELECT 1 FROM pg_attribute\r\n       WHERE attrelid = format('public.%I', target_table)::regclass\r\n         AND attname = 'organization_id'\r\n         AND NOT attisdropped\r\n    ) THEN\r\n      EXECUTE format(\r\n        'SELECT count(*) FROM %I.%I WHERE organization_id IS DISTINCT FROM $1',\r\n        schema_name, target_table\r\n      ) INTO expected_count USING p_organization_id;\r\n      IF expected_count <> 0 THEN\r\n        RAISE EXCEPTION 'ORGANIZATION_SCHEMA_TENANT_MISMATCH: %', target_table;\r\n      END IF;\r\n      EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN organization_id SET DEFAULT %L::uuid',\r\n        schema_name,target_table,p_organization_id);\r\n      EXECUTE format('ALTER TABLE %I.%I ADD CONSTRAINT tenant_ownership_check CHECK (organization_id=%L::uuid)',\r\n        schema_name,target_table,p_organization_id);\r\n    END IF;\r\n  END LOOP;\r\n\r\n  -- 外键定义来自控制面，但业务目标必须解析到企业 Schema，公共控制目标解析到 public。\r\n  PERFORM set_config('search_path', format('%I,public', schema_name), true);\r\n  FOR constraint_row IN\r\n    SELECT source_table.relname AS source_table,\r\n           target_table.relname AS target_table,\r\n           con.conname,\r\n           CASE WHEN target_namespace.nspname = 'public'\r\n                  AND target_table.relname = ANY (business_tables)\r\n                THEN replace(\r\n                  pg_get_constraintdef(con.oid),\r\n                  format('REFERENCES public.%I', target_table.relname),\r\n                  format('REFERENCES %I', target_table.relname)\r\n                )\r\n                ELSE pg_get_constraintdef(con.oid)\r\n           END AS definition\r\n      FROM pg_constraint con\r\n      JOIN pg_class source_table ON source_table.oid = con.conrelid\r\n      JOIN pg_namespace source_namespace ON source_namespace.oid = source_table.relnamespace\r\n      JOIN pg_class target_table ON target_table.oid = con.confrelid\r\n      JOIN pg_namespace target_namespace ON target_namespace.oid = target_table.relnamespace\r\n     WHERE con.contype = 'f'\r\n       AND source_namespace.nspname = 'public'\r\n       AND source_table.relname = ANY (business_tables)\r\n     ORDER BY source_table.relname, con.conname\r\n  LOOP\r\n    EXECUTE format(\r\n      'ALTER TABLE %I.%I ADD CONSTRAINT %I %s',\r\n      schema_name, constraint_row.source_table, constraint_row.conname, constraint_row.definition\r\n    );\r\n  END LOOP;\r\n\r\n  -- LIKE INCLUDING ALL 不复制用户触发器；公共函数仍通过 public 搜索路径解析。\r\n  FOR trigger_row IN\r\n    SELECT table_class.relname AS table_name,\r\n           replace(\r\n             pg_get_triggerdef(trigger.oid, true),\r\n             ' ON public.' || quote_ident(table_class.relname),\r\n             ' ON ' || quote_ident(table_class.relname)\r\n           ) AS definition\r\n      FROM pg_trigger trigger\r\n      JOIN pg_class table_class ON table_class.oid = trigger.tgrelid\r\n      JOIN pg_namespace table_namespace ON table_namespace.oid = table_class.relnamespace\r\n     WHERE NOT trigger.tgisinternal\r\n       AND table_namespace.nspname = 'public'\r\n       AND table_class.relname = ANY (business_tables)\r\n     ORDER BY table_class.relname, trigger.tgname\r\n  LOOP\r\n    EXECUTE trigger_row.definition;\r\n  END LOOP;\r\n\r\n  PERFORM set_config('search_path', previous_search_path, true);\r\n\r\n  UPDATE public.organization_schemas\r\n     SET status = CASE WHEN organization_status = 'archived' THEN 'disabled' ELSE 'ready' END,\r\n         error_message = NULL,\r\n         initialized_at = now(),\r\n         updated_at = now()\r\n   WHERE organization_id = p_organization_id;\r\n\r\n  RETURN schema_name;\r\nEXCEPTION WHEN OTHERS THEN\r\n  -- 调用方可把失败状态记录到独立事务；表、注册和 DDL 本身必须整体回滚。\r\n  RAISE;\r\nEND;\r\n",
+        "source": "\r\nDECLARE\r\n  business_tables constant text[] := ARRAY[\r\n    'ai_resume_scoring_skill_jobs', 'analysis_results', 'analysis_tasks', 'applications',\r\n    'approval_instances', 'approval_records', 'approval_steps', 'audit_logs', 'candidates',\r\n    'channel_browser_connections', 'channel_batch_runs', 'channel_batch_accounts', 'channel_job_bindings', 'channel_publication_drafts', 'channel_publication_executions', 'channel_resume_events', 'channel_sync_runs', 'department_approval_policies',\r\n    'enterprise_ai_settings', 'external_entity_mappings', 'external_event_receipts',\r\n    'idempotency_records', 'interview_audio_recordings', 'interview_audio_transcription_jobs',\r\n    'interview_feedback', 'interview_live_analyses', 'interview_live_question_events',\r\n    'interview_live_segments', 'interview_live_sessions', 'interview_question_preparations',\r\n    'interview_question_sheets', 'interview_questions', 'interview_resume_question_sets',\r\n    'interview_summary_versions', 'interview_role_review_attempts', 'interview_role_review_jobs', 'interview_role_review_batches', 'interview_stage_reviews', 'interview_transcript_postprocess_jobs', 'interview_transcript_versions',\r\n    'interviews', 'job_channel_publications', 'job_description_versions', 'job_spec_versions', 'jobs',\r\n    'offer_templates', 'offer_versions', 'offers', 'onboarding_integrations', 'onboarding_materials',\r\n    'onboarding_records', 'onboarding_reminders', 'onboarding_tasks', 'outbox_events',\r\n    'recruitment_requests', 'resume_import_batches', 'resume_import_items', 'resumes',\r\n    'workflow_events'\r\n  ];\r\n  target_table text;\r\n  schema_name text;\r\n  current_status text;\r\n  organization_status text;\r\n  expected_count bigint;\r\n  copied_count bigint;\r\n  constraint_row record;\r\n  trigger_row record;\r\n  source_expression text;\r\n  previous_search_path text := current_setting('search_path');\r\nBEGIN\r\n  SELECT status INTO organization_status\r\n    FROM public.organizations\r\n   WHERE id = p_organization_id;\r\n\r\n  IF NOT FOUND THEN\r\n    RAISE EXCEPTION 'ORGANIZATION_NOT_FOUND';\r\n  END IF;\r\n\r\n  schema_name := public.organization_schema_name(p_organization_id);\r\n  PERFORM pg_advisory_xact_lock(hashtext('organization-schema:' || p_organization_id::text));\r\n\r\n  SELECT status INTO current_status\r\n    FROM public.organization_schemas\r\n   WHERE organization_id = p_organization_id\r\n   FOR UPDATE;\r\n\r\n  IF current_status = 'ready' AND organization_status <> 'archived'\r\n     AND to_regnamespace(schema_name) IS NOT NULL THEN\r\n    RETURN schema_name;\r\n  END IF;\r\n\r\n  IF current_status = 'disabled' AND organization_status = 'archived'\r\n     AND to_regnamespace(schema_name) IS NOT NULL THEN\r\n    RETURN schema_name;\r\n  END IF;\r\n\r\n  INSERT INTO public.organization_schemas (organization_id, schema_name, status)\r\n  VALUES (p_organization_id, schema_name, 'initializing')\r\n  ON CONFLICT (organization_id) DO UPDATE\r\n    SET schema_name = EXCLUDED.schema_name,\r\n        status = 'initializing',\r\n        error_message = NULL,\r\n        updated_at = now();\r\n\r\n  -- 重试失败或结构不完整的初始化时，只允许删除确定性企业 Schema。\r\n  IF NOT schema_name ~ '^company_[0-9a-f]{32}$' THEN\r\n    RAISE EXCEPTION 'INVALID_ORGANIZATION_SCHEMA_NAME';\r\n  END IF;\r\n  IF to_regnamespace(schema_name) IS NOT NULL THEN\r\n    RAISE EXCEPTION 'ORGANIZATION_SCHEMA_ALREADY_EXISTS: %', schema_name;\r\n  END IF;\r\n  EXECUTE format('CREATE SCHEMA %I', schema_name);\r\n\r\n  FOREACH target_table IN ARRAY business_tables LOOP\r\n    EXECUTE format(\r\n      'CREATE TABLE %I.%I (LIKE public.%I INCLUDING ALL)',\r\n      schema_name, target_table, target_table\r\n    );\r\n\r\n    CASE target_table\r\n      WHEN 'external_entity_mappings', 'external_event_receipts' THEN\r\n        -- 这两张表没有可靠的企业外键，历史公共数据无法判定归属，新企业从空表开始。\r\n        source_expression := 'SELECT * FROM public.' || quote_ident(target_table) || ' WHERE false';\r\n      WHEN 'ai_resume_scoring_skill_jobs' THEN\r\n        source_expression := 'SELECT s.* FROM public.ai_resume_scoring_skill_jobs s '\r\n          || 'JOIN public.jobs j ON j.id = s.job_id WHERE j.organization_id = $1';\r\n      WHEN 'department_approval_policies' THEN\r\n        source_expression := 'SELECT p.* FROM public.department_approval_policies p '\r\n          || 'JOIN public.departments d ON d.id = p.department_id WHERE d.organization_id = $1';\r\n      WHEN 'interview_audio_recordings' THEN\r\n        source_expression := 'SELECT a.* FROM public.interview_audio_recordings a '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = a.session_id WHERE s.organization_id = $1';\r\n      WHEN 'interview_audio_transcription_jobs' THEN\r\n        source_expression := 'SELECT a.* FROM public.interview_audio_transcription_jobs a '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = a.session_id WHERE s.organization_id = $1';\r\n      WHEN 'interview_question_preparations' THEN\r\n        source_expression := 'SELECT p.* FROM public.interview_question_preparations p '\r\n          || 'JOIN public.interviews i ON i.id = p.interview_id WHERE i.organization_id = $1';\r\n      WHEN 'interview_transcript_versions' THEN\r\n        source_expression := 'SELECT v.* FROM public.interview_transcript_versions v '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = v.session_id WHERE s.organization_id = $1';\r\n      WHEN 'interview_role_review_attempts', 'interview_role_review_jobs', 'interview_role_review_batches' THEN\n    source_expression := format('SELECT q.* FROM public.%I q JOIN public.interview_live_sessions s ON s.id=q.session_id WHERE s.organization_id=$1',target_table);\n   WHEN 'interview_transcript_postprocess_jobs' THEN\r\n        source_expression := 'SELECT j.* FROM public.interview_transcript_postprocess_jobs j '\r\n          || 'JOIN public.interview_live_sessions s ON s.id = j.session_id WHERE s.organization_id = $1';\r\n      ELSE\r\n        IF EXISTS (\r\n          SELECT 1 FROM pg_attribute\r\n           WHERE attrelid = format('public.%I', target_table)::regclass\r\n             AND attname = 'organization_id'\r\n             AND NOT attisdropped\r\n        ) THEN\r\n          source_expression := 'SELECT * FROM public.' || quote_ident(target_table) || ' WHERE organization_id = $1';\r\n        ELSE\r\n          RAISE EXCEPTION 'BUSINESS_TABLE_OWNERSHIP_UNKNOWN: %', target_table;\r\n        END IF;\r\n    END CASE;\r\n\r\n    EXECUTE format(\r\n      'INSERT INTO %I.%I OVERRIDING SYSTEM VALUE %s',\r\n      schema_name, target_table, source_expression\r\n    ) USING p_organization_id;\r\n    GET DIAGNOSTICS copied_count = ROW_COUNT;\r\n    EXECUTE format('SELECT count(*) FROM %I.%I', schema_name, target_table)\r\n      INTO expected_count;\r\n    IF copied_count <> expected_count THEN\r\n      RAISE EXCEPTION 'ORGANIZATION_SCHEMA_COPY_COUNT_MISMATCH: % (% <> %)',\r\n        target_table, copied_count, expected_count;\r\n    END IF;\r\n\r\n    IF EXISTS (\r\n      SELECT 1 FROM pg_attribute\r\n       WHERE attrelid = format('public.%I', target_table)::regclass\r\n         AND attname = 'organization_id'\r\n         AND NOT attisdropped\r\n    ) THEN\r\n      EXECUTE format(\r\n        'SELECT count(*) FROM %I.%I WHERE organization_id IS DISTINCT FROM $1',\r\n        schema_name, target_table\r\n      ) INTO expected_count USING p_organization_id;\r\n      IF expected_count <> 0 THEN\r\n        RAISE EXCEPTION 'ORGANIZATION_SCHEMA_TENANT_MISMATCH: %', target_table;\r\n      END IF;\r\n      EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN organization_id SET DEFAULT %L::uuid',\r\n        schema_name,target_table,p_organization_id);\r\n      EXECUTE format('ALTER TABLE %I.%I ADD CONSTRAINT tenant_ownership_check CHECK (organization_id=%L::uuid)',\r\n        schema_name,target_table,p_organization_id);\r\n    END IF;\r\n  END LOOP;\r\n\r\n  -- 外键定义来自控制面，但业务目标必须解析到企业 Schema，公共控制目标解析到 public。\r\n  PERFORM set_config('search_path', format('%I,public', schema_name), true);\r\n  FOR constraint_row IN\r\n    SELECT source_table.relname AS source_table,\r\n           target_table.relname AS target_table,\r\n           con.conname,\r\n           CASE WHEN target_namespace.nspname = 'public'\r\n                  AND target_table.relname = ANY (business_tables)\r\n                THEN replace(\r\n                  pg_get_constraintdef(con.oid),\r\n                  format('REFERENCES public.%I', target_table.relname),\r\n                  format('REFERENCES %I', target_table.relname)\r\n                )\r\n                ELSE pg_get_constraintdef(con.oid)\r\n           END AS definition\r\n      FROM pg_constraint con\r\n      JOIN pg_class source_table ON source_table.oid = con.conrelid\r\n      JOIN pg_namespace source_namespace ON source_namespace.oid = source_table.relnamespace\r\n      JOIN pg_class target_table ON target_table.oid = con.confrelid\r\n      JOIN pg_namespace target_namespace ON target_namespace.oid = target_table.relnamespace\r\n     WHERE con.contype = 'f'\r\n       AND source_namespace.nspname = 'public'\r\n       AND source_table.relname = ANY (business_tables)\r\n     ORDER BY source_table.relname, con.conname\r\n  LOOP\r\n    EXECUTE format(\r\n      'ALTER TABLE %I.%I ADD CONSTRAINT %I %s',\r\n      schema_name, constraint_row.source_table, constraint_row.conname, constraint_row.definition\r\n    );\r\n  END LOOP;\r\n\r\n  -- LIKE INCLUDING ALL 不复制用户触发器；公共函数仍通过 public 搜索路径解析。\r\n  FOR trigger_row IN\r\n    SELECT table_class.relname AS table_name,\r\n           replace(\r\n             pg_get_triggerdef(trigger.oid, true),\r\n             ' ON public.' || quote_ident(table_class.relname),\r\n             ' ON ' || quote_ident(table_class.relname)\r\n           ) AS definition\r\n      FROM pg_trigger trigger\r\n      JOIN pg_class table_class ON table_class.oid = trigger.tgrelid\r\n      JOIN pg_namespace table_namespace ON table_namespace.oid = table_class.relnamespace\r\n     WHERE NOT trigger.tgisinternal\r\n       AND table_namespace.nspname = 'public'\r\n       AND table_class.relname = ANY (business_tables)\r\n     ORDER BY table_class.relname, trigger.tgname\r\n  LOOP\r\n    EXECUTE trigger_row.definition;\r\n  END LOOP;\r\n\r\n  PERFORM set_config('search_path', previous_search_path, true);\r\n\r\n  UPDATE public.organization_schemas\r\n     SET status = CASE WHEN organization_status = 'archived' THEN 'disabled' ELSE 'ready' END,\r\n         error_message = NULL,\r\n         initialized_at = now(),\r\n         updated_at = now()\r\n   WHERE organization_id = p_organization_id;\r\n\r\n  RETURN schema_name;\r\nEXCEPTION WHEN OTHERS THEN\r\n  -- 调用方可把失败状态记录到独立事务；表、注册和 DDL 本身必须整体回滚。\r\n  RAISE;\r\nEND;\r\n",
         "strict": false,
         "returns": "text",
         "defaults": null,
@@ -978,7 +1003,7 @@
       "detail": {
         "kind": "f",
         "binary": null,
-        "source": " SELECT ARRAY[\n    'ai_resume_scoring_skill_jobs', 'analysis_results', 'analysis_tasks', 'applications',\n    'approval_instances', 'approval_records', 'approval_steps', 'audit_logs', 'candidates',\n    'channel_resume_events', 'channel_sync_runs', 'department_approval_policies',\n    'enterprise_ai_settings', 'external_entity_mappings', 'external_event_receipts',\n    'idempotency_records', 'interview_audio_recordings', 'interview_audio_transcription_jobs',\n    'interview_feedback', 'interview_live_analyses', 'interview_live_question_events',\n    'interview_live_segments', 'interview_live_sessions', 'interview_question_preparations',\n    'interview_question_sheets', 'interview_questions', 'interview_resume_question_sets',\n    'interview_role_review_attempts', 'interview_role_review_jobs', 'interview_role_review_batches', 'interview_stage_reviews', 'interview_transcript_postprocess_jobs', 'interview_transcript_versions',\n    'interviews', 'job_channel_publications', 'job_description_versions', 'job_spec_versions', 'jobs',\n    'offer_templates', 'offer_versions', 'offers', 'onboarding_integrations', 'onboarding_materials',\n    'onboarding_records', 'onboarding_reminders', 'onboarding_tasks', 'outbox_events',\n    'recruitment_requests', 'resume_import_batches', 'resume_import_items', 'resumes',\n    'workflow_events'\n  ] ",
+        "source": " SELECT ARRAY[\n    'ai_resume_scoring_skill_jobs', 'analysis_results', 'analysis_tasks', 'applications',\n    'approval_instances', 'approval_records', 'approval_steps', 'audit_logs', 'candidates',\n    'channel_browser_connections', 'channel_batch_runs', 'channel_batch_accounts', 'channel_job_bindings', 'channel_publication_drafts', 'channel_publication_executions', 'channel_resume_events', 'channel_sync_runs', 'department_approval_policies',\n    'enterprise_ai_settings', 'external_entity_mappings', 'external_event_receipts',\n    'idempotency_records', 'interview_audio_recordings', 'interview_audio_transcription_jobs',\n    'interview_feedback', 'interview_live_analyses', 'interview_live_question_events',\n    'interview_live_segments', 'interview_live_sessions', 'interview_question_preparations',\n    'interview_question_sheets', 'interview_questions', 'interview_resume_question_sets',\n    'interview_role_review_attempts', 'interview_role_review_jobs', 'interview_role_review_batches', 'interview_stage_reviews', 'interview_transcript_postprocess_jobs', 'interview_transcript_versions',\n    'interviews', 'job_channel_publications', 'job_description_versions', 'job_spec_versions', 'jobs',\n    'offer_templates', 'offer_versions', 'offers', 'onboarding_integrations', 'onboarding_materials',\n    'onboarding_records', 'onboarding_reminders', 'onboarding_tasks', 'outbox_events',\n    'recruitment_requests', 'resume_import_batches', 'resume_import_items', 'resumes',\n    'workflow_events'\n  ] ",
         "strict": false,
         "returns": "text[]",
         "defaults": null,
@@ -5640,6 +5665,678 @@
     },
     {
       "kind": "relation",
+      "name": "channel_batch_accounts",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "batch_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "connection_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "connection_revision",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "cursor",
+            "type": "jsonb",
+            "default": "'{}'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "owner_user_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "status",
+            "type": "text",
+            "default": "'queued'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, status, created_at, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, batch_id, connection_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((connection_revision > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(cursor) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((status = ANY (ARRAY['queued'::text, 'processing'::text, 'completed'::text, 'login_required'::text, 'needs_attention'::text, 'deferred'::text, 'cancelled'::text, 'recovery_required'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, batch_id) REFERENCES channel_batch_runs(organization_id, id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, connection_id, owner_user_id) REFERENCES channel_browser_connections(organization_id, id, owner_user_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, batch_id, connection_id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "channel_batch_runs",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "business_date",
+            "type": "date",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "cutoff_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "dispatch_until",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "phase",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "starts_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "timezone",
+            "type": "text",
+            "default": "'Asia/Shanghai'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, business_date, phase)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((cutoff_at = starts_at))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((dispatch_until > starts_at))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((phase = ANY (ARRAY['request_resume'::text, 'collect_resume'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((timezone = 'Asia/Shanghai'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, business_date, phase)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "channel_browser_connections",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "automation_enabled",
+            "type": "boolean",
+            "default": "false",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "credential_envelope",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "credential_revision",
+            "type": "integer",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "label",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "last_verified_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "owner_user_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "provider",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "revision",
+            "type": "integer",
+            "default": "1",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "status",
+            "type": "text",
+            "default": "'login_required'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, owner_user_id, created_at, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, id, owner_user_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((credential_envelope IS NULL) OR (jsonb_typeof(credential_envelope) = 'object'::text)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((length(btrim(label)) >= 1) AND (length(btrim(label)) <= 80)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((credential_revision >= 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((provider = ANY (ARRAY['boss'::text, 'liepin'::text, '51job'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((revision > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((status = ANY (ARRAY['login_required'::text, 'ready_idle'::text, 'running'::text, 'needs_verification'::text, 'disabled'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, owner_user_id) REFERENCES organization_members(organization_id, user_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (owner_user_id) REFERENCES users(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, id, owner_user_id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
       "name": "channel_connections",
       "detail": {
         "kind": "r",
@@ -5771,6 +6468,970 @@
             "validated": true,
             "deferrable": false,
             "definition": "PRIMARY KEY (provider)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "channel_job_bindings",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "connection_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "external_job_id",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "filter_policy",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "job_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "owner_user_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, owner_user_id, job_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, connection_id, external_job_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((((length(external_job_id) >= 1) AND (length(external_job_id) <= 256)) AND (external_job_id = btrim(external_job_id))))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(filter_policy) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE RESTRICT",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, connection_id, owner_user_id) REFERENCES channel_browser_connections(organization_id, id, owner_user_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (owner_user_id) REFERENCES users(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, connection_id, external_job_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "channel_login_runtime_claims",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "connection_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "connection_revision",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "expires_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "owner_user_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "runtime_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "session_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "slot",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "state",
+            "type": "text",
+            "default": "'active'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (runtime_id, session_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, connection_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (session_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (slot)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((slot >= 1) AND (slot <= 8)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((connection_revision > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((state = ANY (ARRAY['active'::text, 'recovery_required'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, owner_user_id) REFERENCES organization_members(organization_id, user_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (owner_user_id) REFERENCES users(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (slot)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, connection_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (session_id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "channel_publication_drafts",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "connection_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "content",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "job_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "owner_user_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "revision",
+            "type": "integer",
+            "default": "1",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "source_hash",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, owner_user_id, job_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, owner_user_id, connection_id, job_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(content) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((revision > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((source_hash ~ '^[a-f0-9]{64}$'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, connection_id, owner_user_id) REFERENCES channel_browser_connections(organization_id, id, owner_user_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (owner_user_id) REFERENCES users(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, owner_user_id, connection_id, job_id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "channel_publication_executions",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "confirmation_digest",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "confirmation_expires_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "connection_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "draft_revision",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "job_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "owner_user_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "reason",
+            "type": "text",
+            "default": "''::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "revision",
+            "type": "integer",
+            "default": "1",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "session_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "snapshot",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "source_hash",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "state",
+            "type": "text",
+            "default": "'opening'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, owner_user_id, job_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, connection_id, job_id) WHERE (state <> ALL (ARRAY['failed'::text, 'cancelled'::text]))",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((confirmation_digest IS NULL) OR (confirmation_digest ~ '^[a-f0-9]{64}$'::text)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((snapshot IS NULL) OR (jsonb_typeof(snapshot) = 'object'::text)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((draft_revision > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((length(reason) <= 1000))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((revision > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((source_hash ~ '^[a-f0-9]{64}$'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((state = ANY (ARRAY['opening'::text, 'waiting_login'::text, 'needs_attention'::text, 'awaiting_confirmation'::text, 'submitting'::text, 'submitted'::text, 'pending_review'::text, 'published'::text, 'unknown'::text, 'failed'::text, 'cancelled'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, connection_id, owner_user_id) REFERENCES channel_browser_connections(organization_id, id, owner_user_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (owner_user_id) REFERENCES users(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, id)",
             "no_inherit": true
           }
         ],
@@ -26581,6 +28242,1468 @@
             "validated": true,
             "deferrable": false,
             "definition": "UNIQUE (candidate_no)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "channel_batch_accounts",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "batch_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "connection_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "connection_revision",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "cursor",
+            "type": "jsonb",
+            "default": "'{}'::jsonb",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": "'__organization__'::uuid",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "owner_user_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "status",
+            "type": "text",
+            "default": "'queued'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, status, created_at, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, batch_id, connection_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((connection_revision > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(cursor) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((organization_id = '__organization__'::uuid))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((status = ANY (ARRAY['queued'::text, 'processing'::text, 'completed'::text, 'login_required'::text, 'needs_attention'::text, 'deferred'::text, 'cancelled'::text, 'recovery_required'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, batch_id) REFERENCES __company__.channel_batch_runs(organization_id, id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, connection_id, owner_user_id) REFERENCES __company__.channel_browser_connections(organization_id, id, owner_user_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, batch_id, connection_id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "channel_batch_runs",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "business_date",
+            "type": "date",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "cutoff_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "dispatch_until",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": "'__organization__'::uuid",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "phase",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "starts_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "timezone",
+            "type": "text",
+            "default": "'Asia/Shanghai'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, business_date, phase)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((cutoff_at = starts_at))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((dispatch_until > starts_at))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((organization_id = '__organization__'::uuid))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((phase = ANY (ARRAY['request_resume'::text, 'collect_resume'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((timezone = 'Asia/Shanghai'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, business_date, phase)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "channel_browser_connections",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "automation_enabled",
+            "type": "boolean",
+            "default": "false",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "credential_envelope",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "credential_revision",
+            "type": "integer",
+            "default": "0",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "label",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "last_verified_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": "'__organization__'::uuid",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "owner_user_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "provider",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "revision",
+            "type": "integer",
+            "default": "1",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "status",
+            "type": "text",
+            "default": "'login_required'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, owner_user_id, created_at, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, id, owner_user_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((credential_envelope IS NULL) OR (jsonb_typeof(credential_envelope) = 'object'::text)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((length(btrim(label)) >= 1) AND (length(btrim(label)) <= 80)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((credential_revision >= 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((organization_id = '__organization__'::uuid))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((provider = ANY (ARRAY['boss'::text, 'liepin'::text, '51job'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((revision > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((status = ANY (ARRAY['login_required'::text, 'ready_idle'::text, 'running'::text, 'needs_verification'::text, 'disabled'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, owner_user_id) REFERENCES organization_members(organization_id, user_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (owner_user_id) REFERENCES users(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, id, owner_user_id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "channel_job_bindings",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "connection_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "external_job_id",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "filter_policy",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "job_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": "'__organization__'::uuid",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "owner_user_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, owner_user_id, job_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, connection_id, external_job_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((((length(external_job_id) >= 1) AND (length(external_job_id) <= 256)) AND (external_job_id = btrim(external_job_id))))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(filter_policy) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((organization_id = '__organization__'::uuid))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (job_id) REFERENCES __company__.jobs(id) ON DELETE RESTRICT",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, connection_id, owner_user_id) REFERENCES __company__.channel_browser_connections(organization_id, id, owner_user_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (owner_user_id) REFERENCES users(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, connection_id, external_job_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "channel_publication_drafts",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "connection_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "content",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "job_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": "'__organization__'::uuid",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "owner_user_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "revision",
+            "type": "integer",
+            "default": "1",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "source_hash",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, owner_user_id, job_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, owner_user_id, connection_id, job_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((jsonb_typeof(content) = 'object'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((organization_id = '__organization__'::uuid))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((revision > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((source_hash ~ '^[a-f0-9]{64}$'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (job_id) REFERENCES __company__.jobs(id) ON DELETE CASCADE",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, connection_id, owner_user_id) REFERENCES __company__.channel_browser_connections(organization_id, id, owner_user_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (owner_user_id) REFERENCES users(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, owner_user_id, connection_id, job_id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "channel_publication_executions",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "confirmation_digest",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "confirmation_expires_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "connection_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "created_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "draft_revision",
+            "type": "integer",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "id",
+            "type": "uuid",
+            "default": "gen_random_uuid()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "job_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": "'__organization__'::uuid",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "owner_user_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "reason",
+            "type": "text",
+            "default": "''::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "revision",
+            "type": "integer",
+            "default": "1",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "session_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "snapshot",
+            "type": "jsonb",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "source_hash",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "state",
+            "type": "text",
+            "default": "'opening'::text",
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "updated_at",
+            "type": "timestamp with time zone",
+            "default": "now()",
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": false,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, owner_user_id, job_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, connection_id, job_id) WHERE (state <> ALL (ARRAY['failed'::text, 'cancelled'::text]))",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((confirmation_digest IS NULL) OR (confirmation_digest ~ '^[a-f0-9]{64}$'::text)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK (((snapshot IS NULL) OR (jsonb_typeof(snapshot) = 'object'::text)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((draft_revision > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((length(reason) <= 1000))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((organization_id = '__organization__'::uuid))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((revision > 0))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((source_hash ~ '^[a-f0-9]{64}$'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((state = ANY (ARRAY['opening'::text, 'waiting_login'::text, 'needs_attention'::text, 'awaiting_confirmation'::text, 'submitting'::text, 'submitted'::text, 'pending_review'::text, 'published'::text, 'unknown'::text, 'failed'::text, 'cancelled'::text])))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (job_id) REFERENCES __company__.jobs(id) ON DELETE CASCADE",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id) REFERENCES organizations(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, connection_id, owner_user_id) REFERENCES __company__.channel_browser_connections(organization_id, id, owner_user_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (owner_user_id) REFERENCES users(id)",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (organization_id, id)",
             "no_inherit": true
           }
         ],

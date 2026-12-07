@@ -183,6 +183,8 @@ export function createIdempotencyMiddleware(options: IdempotencyOptions = {}): M
     if (!enabled || !IDEMPOTENT_METHODS.has(method)) return next();
     if (context.req.headers['idempotency-key'] === undefined) return next();
     if (IDEMPOTENCY_EXEMPT_PREFIXES.some((prefix) => context.url.pathname.startsWith(prefix))) return next();
+    // Login frames and typed credentials must not be cached/replayed as generic writes.
+    if (/^\/api\/v1\/channel-connections\/[^/]+\/login(?:\/|$)/.test(context.url.pathname)) return next();
     // AI generation owns a durable task ledger. Always reach its current resource/role guards
     // and fingerprint validation rather than returning a generic cached response first.
     if (process.env.NODE_ENV !== 'test' && /^\/api\/v1\/jobs\/[^/]+\/(?:spec|jd)\/generate$/.test(context.url.pathname)) return next();

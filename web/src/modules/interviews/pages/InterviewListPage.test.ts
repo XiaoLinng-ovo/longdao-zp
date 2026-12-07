@@ -99,6 +99,8 @@ describe('InterviewListPage', () => {
     mockedLoadInterviews.mockResolvedValue([])
     await mountPage()
     expect(root!.textContent).not.toContain('历史评分补跑')
+    expect(root!.querySelector('.interview-toolbar')?.textContent).not.toContain('面试中心')
+    expect(root!.querySelector('.page-header h2')).toBeNull()
     expect(button('安排面试')).toBeTruthy()
   })
   it('restores every selected interviewer and saves distinct scorer assignments with one lead', async () => {
@@ -294,7 +296,7 @@ describe('InterviewListPage', () => {
     app.mount(root)
     await flush()
 
-    expect(root.querySelector('.page-header h2')?.textContent).toBe('面试中心')
+    expect(root.querySelector('.page-header h2')).toBeNull()
     expect(root.querySelector('.page-header p')).toBeNull()
     const arrangeButton = [...root.querySelectorAll('button')].find((button) => button.textContent === '安排面试')
     expect(arrangeButton).toBeTruthy()

@@ -3,7 +3,7 @@ import type { ApplicationRecord, RecruitingStoreState } from './types.js'
 // Completion is not a pass: an explicit human decision is required.
 export const OFFER_ELIGIBILITY_SQL = `a.status IN ('interviewing', 'offer_approval', 'offer_cancelled')
   AND NOT EXISTS (SELECT 1 FROM offers o
-    WHERE o.application_id = a.id AND o.organization_id = a.organization_id AND o.status <> 'cancelled')
+    WHERE o.application_id = a.id AND o.organization_id = a.organization_id AND o.status NOT IN ('cancelled', 'declined', 'expired'))
   AND (a.status <> 'offer_cancelled' OR EXISTS (
     SELECT 1 FROM offers cancelled_offer
     JOIN workflow_events e ON e.subject_type = 'offer' AND e.subject_id = cancelled_offer.id
@@ -44,7 +44,7 @@ export function isLocalOfferEligible(application: ApplicationRecord, state: Recr
     || (latestOfferEvent?.action === 'cancel' && latestOfferEvent.toStatus === 'cancelled')
 
   return ['interviewing', 'offer_approval', 'offer_cancelled'].includes(application.status)
-    && !offers.some(offer => offer.status !== 'cancelled')
+    && !offers.some(offer => !['cancelled', 'declined', 'expired'].includes(offer.status))
     && cancelledApplicationIsCurrent
     && state.interviews.some(interview => interview.applicationId === application.id
       && interview.round === 2 && interview.status === 'completed'

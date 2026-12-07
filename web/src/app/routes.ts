@@ -69,6 +69,18 @@ export const appRoutes: AppRouteRecord[] = [
     },
   },
   {
+    path: '/jobs/:id/channel-publication',
+    name: 'channel-publication',
+    component: () => import('../modules/channels/pages/ChannelPublicationPage.vue'),
+    meta: { title: '渠道岗位发布', navLabel: '渠道岗位发布', icon: '②', group: '岗位招聘', crumb: '岗位招聘 / 渠道岗位发布', hideInNav: true },
+  },
+  {
+    path: '/channel-connections',
+    name: 'channel-connections',
+    component: () => import('../modules/channels/pages/ChannelConnectionsPage.vue'),
+    meta: { title: '招聘渠道', navLabel: '招聘渠道', icon: '⇄', group: '岗位招聘', crumb: '岗位招聘 / 招聘渠道' },
+  },
+  {
     path: '/candidates',
     name: 'candidates',
     component: () => import('../modules/candidates/pages/CandidateListPage.vue'),

@@ -11,6 +11,28 @@ const location = 'a'.repeat(64)
 const migrationsDirectory = fileURLToPath(new URL('../../db/migrations/', import.meta.url))
 const contract = JSON.parse(await readFile(new URL('./structure-contract.json', import.meta.url), 'utf8'))
 
+test('binding ID check tolerates only the audited dump/restore AND flattening', () => {
+  for (const schema of ['public', '__company__']) {
+    const expected = (schema === 'public' ? contract.public : contract.company).filter(row => row.kind === 'relation' && row.name === 'channel_job_bindings')
+    const actual = structuredClone(expected)
+    const check = actual[0].detail.constraints.find(item => item.type === 'c' && item.definition.includes('length(external_job_id)'))
+    const restored = 'CHECK (((length(external_job_id) >= 1) AND (length(external_job_id) <= 256) AND (external_job_id = btrim(external_job_id))))'
+    check.definition = restored
+    compareStructure(actual, expected, schema)
+    for (const changed of [restored.replace('<= 256', '<= 257'), restored.replace('>= 1', '>= 0'),
+      restored.replace(' AND ', ' OR '), restored.replace('btrim(external_job_id)', 'external_job_id')]) {
+      check.definition = changed
+      assert.throws(() => compareStructure(actual, expected, schema), /channel_job_bindings/)
+    }
+    check.definition = restored; check.validated = false
+    assert.throws(() => compareStructure(actual, expected, schema), /channel_job_bindings/)
+    const otherExpected = structuredClone(expected), otherActual = structuredClone(actual)
+    otherExpected[0].name = otherActual[0].name = 'unreviewed_table'
+    otherActual[0].detail.constraints.find(item => item.type === 'c' && item.definition.includes('length(external_job_id)')).validated = true
+    assert.throws(() => compareStructure(otherActual, otherExpected, schema), /unreviewed_table/)
+  }
+})
+
 test('compatibility tolerates audited line endings and constraint ordering, not changed definitions', () => {
   const before = contract.public.filter(row => ['set_updated_at()', 'organization_schemas', 'guard_object_reference()'].includes(row.name))
   const actual = structuredClone(before)

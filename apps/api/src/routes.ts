@@ -26,6 +26,13 @@ import { NormalizedRecruitingRepository, RepositoryNotFoundError } from './recru
 import { AdminService, AdminConflictError, AdminNotFoundError, AdminValidationError, type AiPromptSkillTarget } from './admin/service.js';
 import { ChannelSettingsValidationError } from './integrations/channels/settings.js';
 import type { ChannelProvider } from './integrations/channels/types.js';
+import { ChannelFoundationStore } from './integrations/channels/automation/foundation-store.js';
+import { ChannelPublicationStore } from './integrations/channels/automation/publication-store.js';
+import { handleChannelPublicationRequest } from './integrations/channels/automation/publication-routes.js';
+import { ChannelPublicationExecutionStore } from './integrations/channels/automation/publication-execution-store.js';
+import { ChannelPublicationExecutionService } from './integrations/channels/automation/publication-execution-service.js';
+import { handleChannelConnectionRequest } from './integrations/channels/automation/connection-routes.js';
+import { createConfiguredChannelLogin } from './integrations/channels/automation/login-service.js';
 import type { Pool } from 'pg';
 import { MemoryResumeImportStore, PostgresResumeImportStore, ResumeImportError, ResumeImportService } from './recruiting/resume-import.js';
 import type { AuthService } from './auth/auth-service.js';
@@ -126,6 +133,11 @@ const dingTalkJobSync = new DingTalkJobSyncService(
   { platformBaseUrl: process.env.PLATFORM_BASE_URL || 'http://127.0.0.1:5174' },
 );
 const usePostgres = process.env.NODE_ENV !== 'test';
+const channelManagementEnabled = usePostgres && process.env.CHANNEL_CONNECTION_MANAGEMENT === 'on';
+const channelLogin = createConfiguredChannelLogin(pool, channelManagementEnabled);
+const publicationFlag = process.env.CHANNEL_PUBLICATION_ENABLED ?? 'off';
+if (!['on', 'off'].includes(publicationFlag)) throw new Error('CHANNEL_PUBLICATION_CONFIGURATION_INVALID');
+if (publicationFlag === 'on' && !channelLogin?.publication) throw new Error('CHANNEL_PUBLICATION_DESKTOP_REQUIRED');
 const emailDeliveries = usePostgres ? new OfferEmailDeliveryStore(pool) : undefined;
 const AUTH_COOKIE = 'smartrecruit_session';
 const SESSION_COOKIE_MAX_AGE = 60 * 60 * 12;
@@ -737,6 +749,7 @@ const routeMiddleware: Middleware = async (context, next) => {
   }
 
   const protectedPaths = [
+    '/api/v1/channel-connections',
     '/api/v1/trial-usage',
     '/api/v1/departments',
     '/api/v1/recruitment-requests',
@@ -789,6 +802,13 @@ const routeMiddleware: Middleware = async (context, next) => {
     const tenantSkills = () => adminService.forOrganization(auth.user.workspaceId);
     const requireAiAdmin = () => enterpriseAi.assertAdmin(auth.user.workspaceId, auth.user.id);
     const tenantAiEnv = () => enterpriseAi.runtimeEnv(auth.user.workspaceId);
+    if (path === '/api/v1/channel-connections' || path.startsWith('/api/v1/channel-connections/')) {
+      requireRole(auth, ENTERPRISE_USER_ROLES);
+      await handleChannelConnectionRequest(context,
+        (organizationId, ownerUserId) => new ChannelFoundationStore(pool, organizationId, ownerUserId),
+        channelManagementEnabled, channelLogin, publicationFlag === 'on');
+      return;
+    }
     const isWorkspaceAdmin = async () => {
       if (!usePostgres) return auth.user.role === 'admin'
       const result = await pool.query("SELECT 1 FROM public.organization_members WHERE organization_id=$1 AND user_id=$2 AND is_active AND role IN ('owner','admin')", [auth.user.workspaceId,auth.user.id])
@@ -2012,6 +2032,17 @@ const routeMiddleware: Middleware = async (context, next) => {
     if (jobMatch) {
       const id = jobMatch[1]!; const suffix = jobMatch[2] ?? '';
       const job = await recruiting.getJob(id); assertDepartmentScope(auth, job.departmentId);
+      if (suffix === 'channel-publications' || suffix === 'channel-publications/submit'
+        || /^channel-publications\/executions(?:\/[a-f0-9-]{36}(?:\/(?:prepare|confirm|close))?)?$/.test(suffix)) {
+        requireRole(auth, JOB_WRITE_ROLES);
+        await handleChannelPublicationRequest(context, job,
+          (organizationId, ownerUserId) => new ChannelPublicationStore(pool, organizationId, ownerUserId),
+          usePostgres && channelManagementEnabled, publicationFlag === 'on' && channelLogin
+            ? new ChannelPublicationExecutionService({ organizationId: auth.user.workspaceId!, ownerUserId: auth.user.id, provider: 'boss' },
+              new ChannelPublicationExecutionStore(pool, auth.user.workspaceId!, auth.user.id),
+              new ChannelPublicationStore(pool, auth.user.workspaceId!, auth.user.id), channelLogin) : undefined);
+        return;
+      }
       if (!suffix && method === 'GET') { setVersionEtag(context, job.version); sendSuccess(context, job); return; }
       if (suffix === 'related-records' && method === 'GET') { requireRole(auth, JOB_WRITE_ROLES); sendList(context, await recruiting.listJobRelatedRecords(id)); return; }
       if (!suffix && method === 'DELETE') { requireRole(auth, JOB_WRITE_ROLES); await recruiting.deleteJob(id, auth.user.id); sendSuccess(context, { deleted: true }); return; }
@@ -2116,7 +2147,7 @@ const routeMiddleware: Middleware = async (context, next) => {
 };
 
 return { middleware: routeMiddleware, close: async () => {
-  const work = await Promise.allSettled([fullAudioTranscription.close(), fullInterviewAudio.close(), persistentFullAudio?.close(),
+  const work = await Promise.allSettled([channelLogin?.close(), fullAudioTranscription.close(), fullInterviewAudio.close(), persistentFullAudio?.close(),
     questionPreparations.close(), questionSheets.close(), interviewSummaries.close()]);
   const resources = await Promise.allSettled([rawInterviewStorage.close?.(), recruitingService.close()]);
   const errors = [...work, ...resources].filter(result => result.status === 'rejected').map(result => result.reason);

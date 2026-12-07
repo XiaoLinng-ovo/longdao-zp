@@ -12,6 +12,7 @@ import { loadDepartments, type ApiDepartment } from '../../requisitions/api'
 import PageHeader from '../../../shared/components/PageHeader.vue'
 import PageFeedback from '../../../shared/components/workflow/PageFeedback.vue'
 import StatusTag from '../../../shared/components/StatusTag.vue'
+import { Send } from '@lucide/vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -380,6 +381,7 @@ onMounted(async () => {
       <button class="btn btn-ghost" type="button" @click="router.back">返回列表</button>
       <button class="btn btn-ghost" type="button" @click="refresh">刷新</button>
       <button v-if="job" class="btn btn-primary" type="button" :disabled="acting" @click="openEditForm">编辑基础信息</button>
+      <button v-if="job" class="btn btn-ghost" type="button" :disabled="acting" @click="router.push(`/jobs/${encodeURIComponent(job.id)}/channel-publication`)"><Send :size="15" />渠道发布</button>
     </div>
   </PageHeader>
 

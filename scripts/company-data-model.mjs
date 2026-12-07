@@ -45,10 +45,16 @@ export async function legacyBaseline(client, organizationId, tables) {
 export async function legacyBaselineMatches(client, organizationId, tables, expected) {
   const current = await legacyBaseline(client, organizationId, tables)
   if (sameSnapshot(current, expected)) return true
+  const emptyAdditions = new Set(['interview_role_review_jobs', 'interview_role_review_batches', 'interview_role_review_attempts',
+    'channel_browser_connections', 'channel_batch_runs', 'channel_batch_accounts', 'channel_job_bindings', 'channel_publication_drafts', 'channel_publication_executions'])
+  const expectedTables = new Set(expected.map(entry => entry.table))
+  const newTables = current.filter(entry => !expectedTables.has(entry.table))
+  if (newTables.some(entry => !emptyAdditions.has(entry.table) || entry.rows !== '0'
+    || entry.sha256 !== 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')) return false
   // Only documented default-false additions may be projected out of older receipts.
   // Nondefault values and every pre-existing field remain part of the fingerprint.
   const additions = { enterprise_ai_settings: 'self_service_enabled', interview_live_sessions: 'summary_stale' }
-  const compatible = [...current]
+  const compatible = current.filter(entry => expectedTables.has(entry.table))
   for (const [table, column] of Object.entries(additions)) {
     const index = compatible.findIndex(entry => entry.table === table)
     if (index < 0) continue

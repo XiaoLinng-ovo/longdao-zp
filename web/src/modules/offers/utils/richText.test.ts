@@ -2,6 +2,15 @@
 import { describe, expect, it } from 'vitest'
 import { hasVisibleRichText, markdownToRichHtml, normalizeRichHtml, normalizeReportingLocationTemplate, pinCandidateGreeting, pinOfferEmailContent, renderHtmlTemplate, renderOfferInvoiceFields, renderReportingLocation } from './richText'
 
+it('preserves supported typography in escaped legacy HTML without allowing arbitrary styles', () => {
+  const normalized = normalizeRichHtml('&lt;p&gt;&lt;span style="font-family:SimSun;font-size:14pt;color:#ff0000;position:fixed" onclick="alert(1)"&gt;正文&lt;/span&gt;&lt;/p&gt;')
+  expect(normalized).toContain('font-family: SimSun')
+  expect(normalized).toContain('font-size: 14pt')
+  expect(normalized).toContain('color: rgb(255, 0, 0)')
+  expect(normalized).not.toContain('position')
+  expect(normalized).not.toContain('onclick')
+})
+
 it('renders invoice fields safely without consuming other template variables', () => {
   expect(renderOfferInvoiceFields('<p>{{ 发票抬头 }} / {{invoiceTitle}} / {{企业税号}} / {{taxNumber}} / {{candidateName}}</p>', {
     invoiceTitle: '测试<公司>&', taxNumber: 'TEST9133',
@@ -43,14 +52,25 @@ describe('Offer rich text', () => {
     expect(normalizeRichHtml('普通正文')).toBe('<p>普通正文</p>')
   })
 
-  it('pins the candidate greeting to the top without duplicating it', () => {
+  it('marks the candidate greeting without changing the template block order', () => {
     const pinned = pinCandidateGreeting('<h1>Offer 录用通知</h1><p>正文</p><p>{{候选人姓名}}：</p>')
-    expect(pinned.indexOf('{{候选人姓名}}')).toBeLessThan(pinned.indexOf('Offer 录用通知'))
+    expect(pinned).toBe('<h1>Offer 录用通知</h1><p>正文</p><p data-offer-role="candidate-greeting">{{候选人姓名}}：</p>')
     expect(pinned.match(/\{\{候选人姓名\}\}/gu)).toHaveLength(1)
   })
 
   it('adds a candidate greeting when the template has no candidate variable', () => {
     expect(pinCandidateGreeting('<p>正文</p>')).toMatch(/^<p data-offer-role="candidate-greeting">\{\{candidateName\}\}，您好：<\/p><p>正文<\/p>$/u)
+  })
+
+  it('keeps the title first when adding a missing candidate greeting', () => {
+    expect(pinCandidateGreeting('<h1>录用通知书</h1><p>正文</p>')).toBe('<h1>录用通知书</h1><p data-offer-role="candidate-greeting">{{candidateName}}，您好：</p><p>正文</p>')
+  })
+
+  it('preserves greeting-first templates and is stable across repeated processing', () => {
+    const content = '<p>{{candidateName}}，您好：</p><h1>录用通知书</h1><p>正文</p>'
+    const marked = pinOfferEmailContent(content)
+    expect(marked).toBe('<p data-offer-role="candidate-greeting">{{candidateName}}，您好：</p><h1>录用通知书</h1><p>正文</p>')
+    expect(pinOfferEmailContent(marked)).toBe(marked)
   })
 
   it('keeps the onboarding-material section in the template order', () => {
@@ -65,7 +85,7 @@ describe('Offer rich text', () => {
       '<p>薪酬正文。</p>',
     ].join(''))
 
-    expect(pinned.indexOf('{{候选人姓名}}')).toBeLessThan(pinned.indexOf('录用通知书'))
+    expect(pinned.indexOf('录用通知书')).toBeLessThan(pinned.indexOf('{{候选人姓名}}'))
     expect(pinned.indexOf('录用通知书')).toBeLessThan(pinned.indexOf('一、办理入职手续需提供的材料'))
     expect(pinned.indexOf('{{入职材料}}')).toBeLessThan(pinned.indexOf('请确保所提供资料真实'))
     expect(pinned.indexOf('录用正文介绍')).toBeLessThan(pinned.indexOf('一、办理入职手续需提供的材料'))
@@ -91,6 +111,7 @@ describe('Offer rich text', () => {
     const pinned = pinOfferEmailContent('<h1>录用通知书</h1><p>张明，您好：</p><p>正文。</p>', '张明')
     expect(pinned.match(/张明，您好：/gu)).toHaveLength(1)
     expect(pinned).not.toContain('{{candidateName}}')
+    expect(pinned.indexOf('录用通知书')).toBeLessThan(pinned.indexOf('张明，您好：'))
   })
 
   it('fills variables as escaped text while preserving template markup', () => {

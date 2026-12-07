@@ -5,6 +5,7 @@
 !apps/*/package.json
 !apps/*/tsconfig*.json
 !apps/*/src/**
+!apps/channel-desktop-agent/seccomp-browser.json
 !apps/worker/scripts/**
 !packages/*/package.json
 !packages/*/tsconfig*.json
@@ -24,6 +25,7 @@
 !scripts/serve-web-production.mjs
 !scripts/runtime-config.mjs
 !scripts/container-backend.mjs
+!scripts/check-channel-runtime.mjs
 **/.env*
 **/*.env*
 **/.npmrc

@@ -1,0 +1,47 @@
+import type { LoginChild } from './login-child.js'
+import { ChannelLoginError } from './login-store.js'
+
+const unavailable = () => new ChannelLoginError(503, 'CHANNEL_DESKTOP_UNAVAILABLE', '登录执行器暂不可用，请关闭后重试')
+const MAX_RESPONSE = 8 * 1024 * 1024
+
+export async function desktopRpc(endpoint: URL, token: string, body: unknown, timeout = 65_000): Promise<unknown> {
+  const response = await fetch(new URL('/v1/rpc', endpoint), {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeout),
+    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })
+  if (!response.ok || !response.body) { await response.body?.cancel(); throw unavailable() }
+  const reader = response.body.getReader(), parts: Uint8Array[] = []
+  let bytes = 0
+  try {
+    for (;;) {
+      const part = await reader.read()
+      if (part.done) break
+      bytes += part.value.byteLength
+      if (bytes > MAX_RESPONSE) throw unavailable()
+      parts.push(part.value)
+    }
+    const result = JSON.parse(Buffer.concat(parts).toString('utf8')) as { ok?: boolean; value?: unknown }
+    if (result.ok !== true) throw unavailable()
+    return result.value
+  } finally { await reader.cancel().catch(() => undefined); reader.releaseLock() }
+}
+
+// No action is retried: a lost response does not prove that a platform click did not happen.
+export function remoteLoginChild(endpoint: URL, token: string): LoginChild {
+  let binding: unknown, abandoned = false
+  return {
+    async request(method, data = {}) {
+      if (!binding && !abandoned && method === 'stop') return { closed: true }
+      if (abandoned || (method !== 'init' && !binding) || (method === 'init' && binding)) throw unavailable()
+      if (method === 'init') binding = data.binding
+      try { return await desktopRpc(endpoint, token, { method, binding, data }, method === 'publication' ? 95_000 : 65_000) }
+      catch { throw unavailable() }
+    },
+    abandon() {
+      if (abandoned) return
+      abandoned = true
+      // Also release a retained post-stop result; an uncertain stop never becomes confirmed here.
+      if (binding) void desktopRpc(endpoint, token, { method: 'release', binding, data: {} }, 35_000).catch(() => undefined)
+    },
+  }
+}

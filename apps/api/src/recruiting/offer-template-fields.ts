@@ -1,4 +1,4 @@
-import { offerSalaryTiming } from '@smartrecruit-pro/contracts'
+import { normalizeOfferCustomFields, offerSalaryTiming } from '@smartrecruit-pro/contracts'
 export { offerSalaryTiming, probationDurationMonths } from '@smartrecruit-pro/contracts'
 
 export interface OfferTemplateFields {
@@ -9,6 +9,7 @@ export interface OfferTemplateFields {
   probationSalaryMonths?: string
   formalSalaryStartMonth?: string
   payday?: string
+  customFields?: Record<string, string>
 }
 
 const definitions = {
@@ -27,14 +28,19 @@ export function normalizeOfferTemplateFields(value: unknown): OfferTemplateField
   if (!value || typeof value !== 'object' || Array.isArray(value)) invalid('Offer 模板填写项格式无效')
   const result: OfferTemplateFields = {}
   for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (key === 'customFields') {
+      try { result.customFields = normalizeOfferCustomFields(raw) }
+      catch (error) { invalid((error as Error).message) }
+      continue
+    }
     if (!Object.hasOwn(definitions, key)) invalid(`不支持的 Offer 模板填写项：${key}`)
-    const definition = definitions[key as keyof OfferTemplateFields]
+    const definition = definitions[key as keyof typeof definitions]
     if (typeof raw !== 'string') invalid(`${definition.label}必须为文本`)
     const text = (raw as string).trim()
     if (text.length > definition.maxLength) invalid(`${definition.label}长度不能超过${definition.maxLength}个字符`)
     if (text && key === 'reportingTime' && !/^(?:\d{4}-\d{2}-\d{2}(?:T(?:[01]\d|2[0-3]):[0-5]\d)?|(?:[01]\d|2[0-3]):[0-5]\d)$/u.test(text)) invalid('报到日期或时间格式无效')
     if (text && 'min' in definition && (!/^\d+$/u.test(text) || Number(text) < definition.min || Number(text) > definition.max)) invalid(`${definition.label}应为${definition.min}至${definition.max}之间的整数`)
-    result[key as keyof OfferTemplateFields] = text
+    result[key as keyof typeof definitions] = text
   }
   return result
 }
@@ -47,12 +53,12 @@ export function offerTemplateFieldValues(fields: OfferTemplateFields = {}): Reco
     : /^\d{4}-\d{2}-\d{2}$/u.test(reportingTime)
       ? [reportingTime, '']
       : ['', reportingTime]
-  return Object.fromEntries(Object.entries(definitions).flatMap(([key, definition]) => {
+  return { ...fields.customFields, ...Object.fromEntries(Object.entries(definitions).flatMap(([key, definition]) => {
     const value = key === 'reportingTime'
       ? reportingClock ?? ''
       : key === 'probationSalaryMonths' || key === 'formalSalaryStartMonth'
         ? timing[key]
-        : fields[key as keyof OfferTemplateFields] ?? ''
+        : fields[key as keyof typeof definitions] ?? ''
     return [[key, value], [definition.label, value]]
-  }).concat([['reportingDate', reportingDate ?? ''], ['报到日期', reportingDate ?? ''], ['转正后薪资生效月份', timing.formalSalaryStartMonth]]))
+  }).concat([['reportingDate', reportingDate ?? ''], ['报到日期', reportingDate ?? ''], ['转正后薪资生效月份', timing.formalSalaryStartMonth]])) }
 }

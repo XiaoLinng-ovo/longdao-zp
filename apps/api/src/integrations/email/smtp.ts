@@ -1,6 +1,8 @@
 import { readEnvValues, resolveEnvFilePath, writeEnvFile } from '../../admin/env-file.js'
 import nodemailer from 'nodemailer'
 import sanitizeHtml from 'sanitize-html'
+import postcss from 'postcss'
+import { OFFER_FONT_FAMILIES, OFFER_FONT_SIZES, OFFER_TEXT_COLORS } from '@smartrecruit-pro/contracts'
 
 export const SMTP_ENV_KEYS = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURE', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM'] as const
 export type SmtpEnvKey = typeof SMTP_ENV_KEYS[number]
@@ -135,15 +137,39 @@ const EMAIL_TAG_STYLES = {
   hr: 'margin:28px 0;border:0;border-top:1px solid #dfe5ec;',
 } as const
 
+const OFFER_ALLOWED_TEXT_STYLES: Record<string, RegExp[]> = {
+  'font-family': OFFER_FONT_FAMILIES.map(font => new RegExp('^["\']?' + font.value + '["\']?$', 'iu')),
+  'font-size': OFFER_FONT_SIZES.map(size => new RegExp('^' + String(size).replace('.', '\\.') + 'pt$', 'u')),
+  color: OFFER_TEXT_COLORS.flatMap(({ value }) => {
+    const channels = value.slice(1).match(/.{2}/gu)!.map(part => parseInt(part, 16))
+    return [new RegExp('^' + value + '$', 'iu'), new RegExp('^rgb\\(\\s*' + channels.join('\\s*,\\s*') + '\\s*\\)$', 'iu')]
+  }),
+}
+
+function offerTextStyle(style = ''): string {
+  if (!style.trim()) return ''
+  try {
+    const root = postcss.parse('span {' + style + '}')
+    const rule = root.first
+    if (root.nodes.length !== 1 || rule?.type !== 'rule' || rule.selector !== 'span') return ''
+    return rule.nodes.flatMap(node => {
+      if (node.type !== 'decl' || node.important) return []
+      const property = node.prop.toLowerCase()
+      return OFFER_ALLOWED_TEXT_STYLES[property]?.some(pattern => pattern.test(node.value))
+        ? [property + ':' + node.value + ';'] : []
+    }).join('')
+  } catch { return '' }
+}
+
 /** Removes unsafe markup and applies email-client-safe inline styles. */
 export function sanitizeRichEmailHtml(html: string): string {
   const transform = (tagName: keyof typeof EMAIL_TAG_STYLES) => (_tagName: string, attribs: Record<string, string>) => ({
     tagName,
-    attribs: { ...attribs, style: EMAIL_ROLE_STYLES[attribs['data-offer-role'] ?? ''] ?? EMAIL_TAG_STYLES[tagName] },
+    attribs: { ...attribs, style: (EMAIL_ROLE_STYLES[attribs['data-offer-role'] ?? ''] ?? EMAIL_TAG_STYLES[tagName]) + offerTextStyle(attribs.style) },
   })
   return sanitizeHtml(html, {
-    allowedTags: ['p', 'h1', 'h2', 'h3', 'strong', 'em', 'u', 'ul', 'ol', 'li', 'br', 'blockquote', 'a', 'code', 'pre', 'hr'],
-    allowedAttributes: { a: ['href', 'title'], '*': ['style', 'data-offer-role'] },
+    allowedTags: ['p', 'h1', 'h2', 'h3', 'strong', 'em', 'u', 'span', 'ul', 'ol', 'li', 'br', 'blockquote', 'a', 'code', 'pre', 'hr'],
+    allowedAttributes: { a: ['href', 'title', 'style'], ol: ['start', 'style', 'data-offer-role'], '*': ['style', 'data-offer-role'] },
     allowedSchemes: ['http', 'https', 'mailto'],
     disallowedTagsMode: 'discard',
     transformTags: {
@@ -154,10 +180,11 @@ export function sanitizeRichEmailHtml(html: string): string {
       // Reference spans can come directly from the editor, not only from the
       // frontend's resolved HTML. Persist emphasis in email-client-safe markup.
       span: (_tagName, attribs) => attribs['data-offer-variable']
-        ? { tagName: 'u', attribs: { style: EMAIL_TAG_STYLES.u } }
-        : { tagName: 'span', attribs: {} },
+        ? { tagName: 'u', attribs: { style: EMAIL_TAG_STYLES.u + offerTextStyle(attribs.style) } }
+        : { tagName: 'span', attribs: { style: offerTextStyle(attribs.style) } },
       a: (_tagName, attribs) => ({ tagName: 'a', attribs: { ...attribs, style: 'color:#2563eb;text-decoration:underline;' } }),
     },
+    exclusiveFilter: frame => frame.tag === 'span' && !frame.attribs.style ? 'excludeTag' : false,
   }).trim()
 }
 

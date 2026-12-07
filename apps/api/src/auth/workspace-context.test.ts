@@ -76,7 +76,7 @@ test('workspace context is checked before replay; missing/stale headers cannot e
   assert.equal((await changedRole.json()).error.code, 'IDEMPOTENCY_KEY_REUSED')
 })
 test('all live/file/report/template APIs fail closed without an active workspace; bearer cannot select tenant via header', async () => {
-  for (const path of ['/api/v1/interview-live-sessions/id/end', '/api/v1/resumes/id/download', '/api/v1/reports/funnel', '/api/v1/interviewer-options', '/api/v1/offer-templates']) {
+  for (const path of ['/api/v1/channel-connections', '/api/v1/channel-connections/id/disable', '/api/v1/interview-live-sessions/id/end', '/api/v1/resumes/id/download', '/api/v1/reports/funnel', '/api/v1/interviewer-options', '/api/v1/offer-templates']) {
     assert.equal(isWorkspaceScopedPath(path), true)
     workspace = undefined
     const empty = await request({ authorization: 'Bearer test' }, path)
@@ -95,4 +95,17 @@ test('explicit workspace-selection endpoints do not require the old workspace or
   assert.equal((await request(headers, path)).status, 200)
   assert.equal((await request(headers, path)).headers.get('idempotency-replay'), null)
   assert.equal(executions, count + 2)
+})
+
+test('private login commands and frames never enter generic idempotency response storage', async () => {
+  workspace = companyA; role = 'recruiter'
+  const headers = { 'x-workspace-id': companyA, 'idempotency-key': 'private-login-0001' }
+  for (const path of ['/api/v1/channel-connections/id/login', '/api/v1/channel-connections/id/login/session/action']) {
+    const count = executions
+    const first = await request(headers, path)
+    const second = await request(headers, path)
+    assert.equal(first.status, 200); assert.equal(second.status, 200)
+    assert.equal(second.headers.get('idempotency-replay'), null)
+    assert.equal(executions, count + 2)
+  }
 })

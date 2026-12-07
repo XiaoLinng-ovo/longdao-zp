@@ -59,6 +59,80 @@ beforeEach(() => {
 afterEach(() => { app?.unmount(); root?.remove() })
 
 describe('Offer email composition', () => {
+  it('fills previously unresolved custom fields directly in the send window and previews the saved version', async () => {
+    const detail = await getOffer('offer-1')
+    const version = { ...detail.version!, content: '<h1>录用通知书</h1><p>联系电话：{{联系方式}}</p>' }
+    vi.mocked(getOffer).mockResolvedValue({ ...detail, version })
+    vi.mocked(updateOffer).mockImplementation(async (_id, input) => {
+      const next = { ...version, ...input, id: 'version-2', version: 2 }
+      const updated = { ...detail.offer, currentVersionId: next.id, version: 2 }
+      vi.mocked(getOffer).mockResolvedValue({ offer: updated, version: next } as never)
+      return updated
+    })
+    vi.mocked(previewOfferEmail).mockImplementation(async (_id, input) => ({ to: input.to!, subject: input.subject, html: input.html!, versionId: input.versionId! }))
+    await mountDetail(); await click('发送 Offer')
+    await inputByLabel('联系方式', '0571-87654321')
+    expect(root.querySelector('#offer-email-editor')?.textContent).toContain('0571-87654321')
+    await click('预览邮件')
+    expect(updateOffer).toHaveBeenCalledWith('offer-1', expect.objectContaining({ templateFields: expect.objectContaining({ customFields: { 联系方式: '0571-87654321' } }), content: expect.stringContaining('data-offer-variable="联系方式"') }), 1)
+    expect(previewOfferEmail).toHaveBeenCalledWith('offer-1', expect.objectContaining({ versionId: 'version-2', html: expect.stringContaining('0571-87654321') }))
+    expect(sendOfferEmail).not.toHaveBeenCalled()
+    await click('返回'); await click('预览邮件')
+    expect(updateOffer).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps custom send inputs on save conflicts and never previews unsaved values', async () => {
+    const detail = await getOffer('offer-1')
+    vi.mocked(getOffer).mockResolvedValue({ ...detail, version: { ...detail.version!, content: '<p>{{联系方式}}</p>' } })
+    vi.mocked(updateOffer).mockRejectedValueOnce(new Error('Offer 已有变更，请刷新后重新编辑'))
+    await mountDetail(); await click('发送 Offer')
+    await inputByLabel('联系方式', '0571-87654321')
+    await click('预览邮件')
+    expect(root.querySelector<HTMLInputElement>('input[placeholder="请输入联系方式"]')?.value).toBe('0571-87654321')
+    expect(root.textContent).toContain('已有变更')
+    expect(previewOfferEmail).not.toHaveBeenCalled()
+    expect(sendOfferEmail).not.toHaveBeenCalled()
+  })
+
+  it('does not save custom send values when cancelling', async () => {
+    const detail = await getOffer('offer-1')
+    vi.mocked(getOffer).mockResolvedValue({ ...detail, version: { ...detail.version!, content: '<p>{{联系方式}}</p>' } })
+    await mountDetail(); await click('发送 Offer')
+    await inputByLabel('联系方式', '0571-87654321')
+    await click('取消', root.querySelector('.offer-email-dialog')!)
+    expect(updateOffer).not.toHaveBeenCalled()
+    expect(previewOfferEmail).not.toHaveBeenCalled()
+  })
+
+  it('blocks stale previews and duplicate saves if custom values save but reload fails', async () => {
+    const detail = await getOffer('offer-1')
+    vi.mocked(getOffer).mockResolvedValue({ ...detail, version: { ...detail.version!, content: '<p>{{联系方式}}</p>' } })
+    vi.mocked(updateOffer).mockImplementation(async () => {
+      vi.mocked(getOffer).mockRejectedValue(new Error('network unavailable'))
+      return { ...detail.offer, currentVersionId: 'version-2', version: 2 }
+    })
+    await mountDetail(); await click('发送 Offer')
+    await inputByLabel('联系方式', '0571-87654321')
+    await click('预览邮件')
+    expect(root.textContent).toContain('新版本已保存，但详情刷新失败')
+    await click('预览邮件')
+    expect(updateOffer).toHaveBeenCalledTimes(1)
+    expect(previewOfferEmail).not.toHaveBeenCalled()
+    expect(sendOfferEmail).not.toHaveBeenCalled()
+  })
+
+  it('restores custom template inputs and saves revisions without losing their bindings', async () => {
+    const detail = await getOffer('offer-1')
+    const version = { ...detail.version!, templateFields: { ...detail.version!.templateFields, customFields: { 联系方式: '0571-12345678' } }, content: '<h1>录用通知书</h1><p>联系电话：<span data-offer-variable="联系方式" data-offer-original="0571-12345678">0571-12345678</span></p>' }
+    vi.mocked(getOffer).mockResolvedValue({ ...detail, version })
+    vi.mocked(updateOffer).mockResolvedValue(detail.offer)
+    await mountDetail(); await click('编辑')
+    expect(root.querySelector<HTMLInputElement>('input[placeholder="请输入联系方式"]')?.value).toBe('0571-12345678')
+    await inputByLabel('联系方式', '0571-87654321')
+    expect(root.querySelector('.offer-revise-dialog .rich-text-content')?.textContent).toContain('0571-87654321')
+    await click('保存修订')
+    expect(updateOffer).toHaveBeenCalledWith('offer-1', expect.objectContaining({ templateFields: expect.objectContaining({ customFields: { 联系方式: '0571-87654321' } }), content: expect.stringContaining('0571-87654321') }), 1)
+  })
   it('requires salary review without overwriting custom body text', async () => {
     const detail = await getOffer('offer-1')
     const content = '<p>人工约定：首月薪资八千，之后一万元。其他补充条款保留。</p>'
@@ -622,10 +696,17 @@ describe('Offer email composition', () => {
     const body = root.querySelector<HTMLElement>('#offer-email-editor .rich-text-content')
     const text = body?.textContent ?? ''
     expect(text.match(/张明，您好：/gu)).toHaveLength(1)
-    expect(text.indexOf('张明，您好：')).toBeLessThan(text.indexOf('录用通知书'))
+    expect(body?.firstElementChild?.tagName).toBe('H1')
+    expect(text.indexOf('录用通知书')).toBeLessThan(text.indexOf('张明，您好：'))
     expect(text.indexOf('录用通知书')).toBeLessThan(text.indexOf('一、办理入职手续需提供的材料'))
     expect(text.indexOf('录用正文介绍')).toBeLessThan(text.indexOf('一、办理入职手续需提供的材料'))
     expect(text.indexOf('一、办理入职手续需提供的材料')).toBeLessThan(text.indexOf('请确保所提供资料真实'))
+    await click('预览邮件')
+    const previewHtml = vi.mocked(previewOfferEmail).mock.calls.at(-1)![1].html!
+    const previewBody = new DOMParser().parseFromString(previewHtml, 'text/html').body
+    expect(previewBody.firstElementChild?.tagName).toBe('H1')
+    expect(previewBody.textContent!.indexOf('录用通知书')).toBeLessThan(previewBody.textContent!.indexOf('张明，您好：'))
+    expect(sendOfferEmail).not.toHaveBeenCalled()
   })
 
   it('shows resend and edit without archive when an accepted offer already has onboarding', async () => {

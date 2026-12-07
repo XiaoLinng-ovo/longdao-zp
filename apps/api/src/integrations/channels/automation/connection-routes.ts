@@ -1,0 +1,127 @@
+import { parseChannelLoginAction, type BrowserChannelProvider, type ChannelConnectionCapabilities, type ChannelConnectionRecord } from '@smartrecruit-pro/contracts'
+import { readJson } from '../../../body.js'
+import { HttpError, type RequestContext } from '../../../http.js'
+import { sendSuccess } from '../../../response.js'
+import { ChannelConnectionConflictError, ChannelConnectionNotFoundError, type ChannelFoundationStore } from './foundation-store.js'
+import { ChannelScopeError, normalizeChannelScope } from './scope.js'
+import { ChannelLoginError } from './login-store.js'
+import type { ChannelLoginService } from './login-service.js'
+
+export type PersonalConnectionStore = Pick<ChannelFoundationStore,
+  'createConnection' | 'getConnection' | 'listConnectionPage' | 'updateConnection'>
+const prefix = '/api/v1/channel-connections'
+const invalid = () => new HttpError(400, 'CHANNEL_CONNECTION_INPUT_INVALID', '连接参数无效，请检查后重试')
+
+function exactKeys(body: Record<string, unknown>, keys: string[]): void {
+  if (Object.keys(body).some(key => !keys.includes(key)) || keys.some(key => !Object.hasOwn(body, key))) throw invalid()
+}
+function label(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim() || value.trim().length > 80) throw invalid()
+  return value.trim()
+}
+function revision(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw invalid()
+  return value
+}
+function publicConnection(record: ChannelConnectionRecord): ChannelConnectionRecord {
+  return { id: record.id, organizationId: record.organizationId, ownerUserId: record.ownerUserId,
+    provider: record.provider, label: record.label, status: record.status,
+    automationEnabled: record.automationEnabled, revision: record.revision }
+}
+
+// Called only inside the application's protected, CSRF-checked route branch.
+// Scope is obtained from auth, never from body/query or a browser runtime identifier.
+export async function handleChannelConnectionRequest(context: RequestContext,
+  createStore: (organizationId: string, ownerUserId: string) => PersonalConnectionStore,
+  enabled: boolean, login?: ChannelLoginService, publicationEnabled = false): Promise<void> {
+  const auth = context.auth
+  if (!auth) throw new HttpError(401, 'AUTHENTICATION_REQUIRED', '请先登录')
+  if (!auth.user.workspaceId) throw new HttpError(409, 'WORKSPACE_REQUIRED', '请先选择企业')
+  const path = context.url.pathname
+  const method = context.req.method
+  context.res.setHeader('cache-control', 'private, no-store')
+  if (path === `${prefix}/capabilities` && method === 'GET') {
+    const capabilities: ChannelConnectionCapabilities = { managementEnabled: enabled, loginEnabled: enabled && !!login,
+      publishingEnabled: enabled && !!login?.publication && publicationEnabled, messagingEnabled: false, providers: enabled ? ['boss'] : [] }
+    sendSuccess(context, capabilities)
+    return
+  }
+  if (!enabled) throw new HttpError(503, 'CHANNEL_CONNECTION_MANAGEMENT_DISABLED', '招聘渠道连接管理尚未启用')
+  try {
+    const store = createStore(auth.user.workspaceId, auth.user.id)
+    const loginMatch = path.match(/^\/api\/v1\/channel-connections\/([^/]+)\/login(?:\/([^/]+)(?:\/(action))?)?$/)
+    if (loginMatch) {
+      if (!login) throw new ChannelLoginError(503, 'CHANNEL_LOGIN_DISABLED', '平台登录试点尚未启用')
+      const scope = normalizeChannelScope({ organizationId: auth.user.workspaceId, ownerUserId: auth.user.id,
+        provider: 'boss', connectionId: loginMatch[1]! })
+      const connection = await store.getConnection(scope.connectionId)
+      if (connection.provider !== 'boss') throw invalid()
+      const sessionId = loginMatch[2]
+      if (!sessionId && method === 'POST') {
+        const body = await readJson(context); exactKeys(body, ['expectedRevision'])
+        sendSuccess(context, await login.start(scope, revision(body.expectedRevision)), 201); return
+      }
+      if (sessionId) {
+        normalizeChannelScope({ ...scope, connectionId: sessionId })
+        if (!loginMatch[3] && method === 'GET') { sendSuccess(context, await login.read(scope, sessionId)); return }
+        if (!loginMatch[3] && method === 'DELETE') { sendSuccess(context, await login.stop(scope, sessionId)); return }
+        if (loginMatch[3] && method === 'POST') {
+          const body = await readJson(context); exactKeys(body, ['expectedSequence', 'action'])
+          let action
+          try { action = parseChannelLoginAction(body.action) } catch { throw invalid() }
+          sendSuccess(context, await login.act(scope, sessionId, revision(body.expectedSequence), action)); return
+        }
+      }
+      throw new HttpError(405, 'METHOD_NOT_ALLOWED', '不支持此登录操作')
+    }
+    if (path === prefix) {
+      if (method === 'GET') {
+        const params = context.url.searchParams
+        if ([...params.keys()].some(key => !['limit', 'after'].includes(key))
+          || params.getAll('limit').length > 1 || params.getAll('after').length > 1) throw invalid()
+        const rawLimit = params.get('limit')
+        if (rawLimit !== null && !/^[1-9][0-9]{0,2}$/.test(rawLimit)) throw invalid()
+        const limit = rawLimit === null ? 20 : Number(rawLimit)
+        if (limit > 100) throw invalid()
+        const after = params.get('after')
+        if (after !== null) normalizeChannelScope({ organizationId: auth.user.workspaceId, ownerUserId: auth.user.id,
+          provider: 'boss', connectionId: after })
+        const result = await store.listConnectionPage(limit, after ?? undefined)
+        sendSuccess(context, { items: result.items.map(publicConnection), nextCursor: result.nextCursor })
+        return
+      }
+      if (method === 'POST') {
+        const body = await readJson(context)
+        exactKeys(body, ['provider', 'label'])
+        // Other platform adapters remain unvalidated and must not be advertised as usable.
+        if (body.provider !== 'boss') throw invalid()
+        sendSuccess(context, publicConnection(await store.createConnection(body.provider as BrowserChannelProvider, label(body.label))), 201)
+        return
+      }
+      throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 GET 和 POST')
+    }
+    const match = path.match(/^\/api\/v1\/channel-connections\/([^/]+)(?:\/(disable|enable))?$/)
+    if (!match) throw new HttpError(404, 'CHANNEL_ROUTE_NOT_FOUND', '渠道接口不存在')
+    const id = normalizeChannelScope({ organizationId: auth.user.workspaceId, ownerUserId: auth.user.id,
+      provider: 'boss', connectionId: match[1]! }).connectionId
+    const action = match[2]
+    if (!action && method === 'GET') {
+      sendSuccess(context, publicConnection(await store.getConnection(id)))
+      return
+    }
+    if ((!action && method === 'PATCH') || (action && method === 'POST')) {
+      const body = await readJson(context)
+      exactKeys(body, action ? ['expectedRevision'] : ['expectedRevision', 'label'])
+      const change = action ? { kind: action as 'disable' | 'enable' } : { kind: 'rename' as const, label: label(body.label) }
+      sendSuccess(context, publicConnection(await store.updateConnection(id, revision(body.expectedRevision), change)))
+      return
+    }
+    throw new HttpError(405, 'METHOD_NOT_ALLOWED', '不支持此连接操作')
+  } catch (error) {
+    if (error instanceof ChannelLoginError) throw new HttpError(error.status, error.code, error.message)
+    if (error instanceof ChannelScopeError) throw invalid()
+    if (error instanceof ChannelConnectionNotFoundError) throw new HttpError(404, error.code, '连接不存在或无权访问')
+    if (error instanceof ChannelConnectionConflictError) throw new HttpError(409, error.code, '连接已变更或正在执行任务，请刷新后重试')
+    throw error
+  }
+}

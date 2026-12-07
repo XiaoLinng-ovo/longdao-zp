@@ -32,8 +32,10 @@ export function isolatedEnvironment(extra = {}, source = process.env) {
   }, extra)
 }
 
-export async function startIsolatedPostgres(binDirectory, { openssl, directoryParent = join(projectRoot, 'tmp') } = {}) {
+export async function startIsolatedPostgres(binDirectory, { openssl, directoryParent = join(projectRoot, 'tmp'), maxLocksPerTransaction = 64 } = {}) {
   assert.ok(binDirectory, '必须显式指定 PostgreSQL 工具目录，禁止回退业务连接')
+  assert.ok(Number.isInteger(maxLocksPerTransaction) && maxLocksPerTransaction >= 64 && maxLocksPerTransaction <= 4096,
+    'Isolated PostgreSQL lock capacity must be an integer between 64 and 4096')
   assert.ok(isAbsolute(directoryParent), 'Isolated cluster parent must be absolute')
   const parent = await realpath(directoryParent)
   const suffix = randomUUID().replaceAll('-', '')
@@ -74,7 +76,7 @@ export async function startIsolatedPostgres(binDirectory, { openssl, directoryPa
     stopped = true
   }
   try {
-    await control(binary('pg_ctl'), ['-D', data, '-l', join(directory, 'postgres.log'), '-w', 'start', '-o', '-h 127.0.0.1 -p ' + port + ' -c cluster_name=' + cluster], options)
+    await control(binary('pg_ctl'), ['-D', data, '-l', join(directory, 'postgres.log'), '-w', 'start', '-o', '-h 127.0.0.1 -p ' + port + ' -c cluster_name=' + cluster + ' -c max_locks_per_transaction=' + maxLocksPerTransaction], options)
   } catch (error) {
     let running = false
     try { await control(binary('pg_ctl'), ['-D', data, 'status'], options); running = true }

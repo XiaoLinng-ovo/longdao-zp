@@ -23,7 +23,6 @@ import {
 import { describeApiFailure } from '../../../shared/utils/errorMessage'
 import { navigateToOffer } from '../utils/offer-navigation'
 import { normalizeSearchText } from '../../../shared/utils/search'
-import PageHeader from '../../../shared/components/PageHeader.vue'
 import PageFeedback from '../../../shared/components/workflow/PageFeedback.vue'
 import InterviewTable from '../components/InterviewTable.vue'
 import { aiScoreLabel, interviewResult, INTERVIEW_RESULT_LABELS, isFinalInterview } from '../utils/interview-result'
@@ -468,12 +467,12 @@ watch(() => [route.query.applicationId, route.query.stage, route.query.interview
 </script>
 
 <template>
-  <PageHeader title="面试中心">
+  <div class="interview-toolbar">
     <div class="inline-actions">
       <button class="btn btn-primary" type="button" @click="openArrange()">安排面试</button>
       <button class="btn btn-ghost" type="button" @click="refreshFromUi">刷新</button>
     </div>
-  </PageHeader>
+  </div>
 
   <PageFeedback :feedback="feedback" :error="error" @clear-feedback="feedback = ''" @clear-error="error = ''" />
   <button v-if="completedOfferApplicationId" class="btn btn-primary" type="button" @click="openCompletedOffer">前往 Offer 管理</button>
@@ -639,6 +638,7 @@ watch(() => [route.query.applicationId, route.query.stage, route.query.interview
 </template>
 
 <style scoped>
+.interview-toolbar { display: flex; justify-content: flex-end; margin-bottom: 18px; }
 .interviewer-options { max-height: 180px; overflow-y: auto; border: 1px solid #dce5ed; border-radius: 6px; padding: 6px; }
 .interviewer-option { display: flex; align-items: center; gap: 10px; padding: 7px; cursor: pointer; }
 .interviewer-option input { width: 16px; height: 16px; flex: 0 0 auto; }

@@ -33,6 +33,7 @@ import OfferTable from '../components/OfferTable.vue'
 import RichTextEditor from '../components/RichTextEditor.vue'
 import { bindOfferContent, synchronizeOfferContent } from '../utils/offerContent'
 import OfferTemplateFields from '../components/OfferTemplateFields.vue'
+import OfferCustomFields from '../components/OfferCustomFields.vue'
 import OfferSalaryFields from '../components/OfferSalaryFields.vue'
 import { salaryFormError, salaryPayload } from '../utils/salary'
 import { additionalOfferVariables, offerTemplateFieldValues, restoreOfferTemplateFields, type OfferTemplateFields as TemplateFields } from '../utils/templateFields'
@@ -47,6 +48,13 @@ const actingId = ref('')
 
 const applications = ref<ApiApplication[]>([])
 const eligibleApplications = ref<ApiApplication[]>([])
+const createApplicationOptions = computed(() => {
+  const selected = applications.value.find(item => item.id === createForm.value.applicationId)
+  return selected && !eligibleApplications.value.some(item => item.id === selected.id)
+    ? [selected, ...eligibleApplications.value]
+    : eligibleApplications.value
+})
+const selectedApplicationEligible = computed(() => eligibleApplications.value.some(item => item.id === createForm.value.applicationId))
 const loadingEligibleApplications = ref(false)
 let eligibilityRequest = 0
 const offerTemplates = ref<ApiOfferTemplate[]>([])
@@ -208,7 +216,7 @@ function reportingDate(fields: TemplateFields, fallback = ''): string {
 const selectedMaterialCount = computed(() => createForm.value.materials.length + createForm.value.extraMaterials.length)
 
 function templateValues(): Record<string, string> {
-  const application = eligibleApplications.value.find((item) => item.id === createForm.value.applicationId)
+  const application = createApplicationOptions.value.find((item) => item.id === createForm.value.applicationId)
   const job = application ? findJobForApplication(application) : undefined
   const department = departments.value.find((item) => item.id === createForm.value.departmentId)
   const materials = serializeMaterials(createForm.value.materials, createForm.value.bankName, createForm.value.otherMaterial, createForm.value.extraMaterials)
@@ -633,7 +641,7 @@ watch(() => [router.currentRoute.value.query.createApplicationId, router.current
         <h3 id="offer-create-title">新建 Offer</h3>
         <div class="offer-create-actions">
           <button class="btn btn-ghost" type="button" :disabled="creating" @click="closeCreate">取消</button>
-          <button class="btn btn-primary" type="button" :disabled="creating || loadingEligibleApplications || !eligibleApplications.length" @click="submitCreate">{{ creating ? '保存中...' : '保存草稿' }}</button>
+          <button class="btn btn-primary" type="button" :disabled="creating || loadingEligibleApplications || !selectedApplicationEligible" @click="submitCreate">{{ creating ? '保存中...' : '保存草稿' }}</button>
         </div>
       </div>
       <div class="offer-create-body">
@@ -644,8 +652,9 @@ watch(() => [router.currentRoute.value.query.createApplicationId, router.current
         <label>申请</label>
         <select v-model="createForm.applicationId" :disabled="loadingEligibleApplications || !eligibleApplications.length" @change="prefillCreateApplication(createForm.applicationId)">
           <option value="" disabled>{{ loadingEligibleApplications ? '正在读取申请...' : eligibleApplications.length ? '选择申请' : '暂无可办理的申请' }}</option>
-          <option v-for="app in eligibleApplications" :key="app.id" :value="app.id">{{ applicationOptionLabel(app) }}</option>
+          <option v-for="app in createApplicationOptions" :key="app.id" :value="app.id" :disabled="!eligibleApplications.some(item => item.id === app.id)">{{ applicationOptionLabel(app) }}{{ eligibleApplications.some(item => item.id === app.id) ? '' : '（暂不可办理）' }}</option>
         </select>
+        <span v-if="!loadingEligibleApplications && createForm.applicationId && !selectedApplicationEligible" class="error-note">原申请当前不可办理，可能已有有效 Offer 或复试资格发生变化。请选择可办理的申请。</span>
       </div>
       <div class="form-field">
         <label>岗位</label>
@@ -698,6 +707,7 @@ watch(() => [router.currentRoute.value.query.createApplicationId, router.current
            <button class="btn btn-ghost btn-compact" type="button" :disabled="!createForm.templateId" @click="applyOfferTemplate()">重新套用</button>
          </div>
        </div>
+      <OfferCustomFields v-model="createForm.templateFields" :content="createForm.content" @update:model-value="$nextTick(applyOfferTemplateIfClean)" />
       <div class="form-field" style="grid-column:1 / -1"><label>Offer 内容</label><RichTextEditor v-model="createForm.content" :variables="templateVariables" :min-height="260" @update:model-value="createContentManuallyEdited = true" /><small v-if="createContentManuallyEdited" class="list-muted">正文已人工调整，上方字段变化不会自动覆盖。</small></div>
       <label v-if="salaryBodyReviewRequired" class="salary-body-review"><input v-model="salaryBodyReviewed" type="checkbox" />已核对正文中的薪资安排与本次填写一致</label>
       </div>

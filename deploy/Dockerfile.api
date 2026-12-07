@@ -5,6 +5,7 @@ RUN corepack enable && corepack prepare pnpm@9.15.5 --activate
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/api/package.json apps/api/package.json
 COPY apps/worker/package.json apps/worker/package.json
+COPY apps/channel-worker/package.json apps/channel-worker/package.json
 # Existing shared-library build scripts use the Web workspace TypeScript fallback.
 COPY web/package.json web/package.json
 COPY packages/contracts/package.json packages/contracts/package.json
@@ -16,6 +17,8 @@ COPY packages/enterprise-ai/package.json packages/enterprise-ai/package.json
 RUN pnpm install --frozen-lockfile
 COPY apps/api/src ./apps/api/src
 COPY apps/api/tsconfig*.json ./apps/api/
+COPY apps/channel-desktop-agent/seccomp-browser.json ./apps/channel-desktop-agent/seccomp-browser.json
+COPY scripts/check-channel-runtime.mjs ./scripts/check-channel-runtime.mjs
 COPY apps/worker/src ./apps/worker/src
 COPY apps/worker/scripts ./apps/worker/scripts
 COPY apps/worker/tsconfig*.json ./apps/worker/

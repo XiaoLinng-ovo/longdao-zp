@@ -109,5 +109,6 @@ chk.mjs
 /([{]cls
 /([{]i
 /([{]name
+/([{]loaded
 /([{]text
 /JSON.stringify([{]role

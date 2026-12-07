@@ -28,7 +28,7 @@ export function isWorkspaceScopedPath(path: string): boolean {
     'resumes', 'resume-import-batches', 'analysis-tasks', 'analysis-results', 'applications', 'interviews',
     'interviewer-options', 'interview-live-sessions', 'interview-live-segments',
     'offers', 'offer-templates', 'onboarding', 'dashboard', 'reports', 'workflow-events', 'admin', 'ai-skills',
-    'trial-usage',
+    'trial-usage', 'channel-connections',
   ].some((name) => path === `/api/v1/${name}` || path.startsWith(`/api/v1/${name}/`))
 }
 

@@ -104,6 +104,21 @@ afterEach(() => {
 })
 
 describe('InterviewDetailPage', () => {
+  it('shows candidate and job in the interview facts instead of a page heading', async () => {
+    const page = await mountPage('scheduled')
+    expect(page.querySelector('.page-header')).toBeNull()
+    const facts = page.querySelector('.interview-summary .summary-facts')!
+    const entries = [...facts.querySelectorAll('div')]
+    expect(entries.find(entry => entry.querySelector('dt')?.textContent === '候选人')?.querySelector('dd')?.textContent).toBe('跨部门候选人')
+    expect(entries.find(entry => entry.querySelector('dt')?.textContent === '应聘岗位')?.querySelector('dd')?.textContent).toBe('跨部门越权验证岗位')
+    expect(page.querySelector('.interview-detail-toolbar')?.textContent).toContain('考察点评分')
+    const back = page.querySelector<HTMLButtonElement>('.interview-detail-toolbar > button')!
+    expect(back.textContent).toBe('返回面试中心')
+    expect(page.querySelector('.interview-detail-toolbar > .inline-actions')?.textContent).not.toContain('返回面试中心')
+    expect(page.querySelector('.summary-title')?.textContent).toContain('技术面试')
+    back.click(); await flush()
+    expect(testRouter.currentRoute.value.path).toBe('/interviews')
+  })
   it('automatically loads the inline summary before feedback and audit without a popup or generation request', async () => {
     const page = await mountPage('scheduled')
     const summary = page.querySelector('[aria-label="面试总结表"]')!
@@ -302,7 +317,7 @@ describe('InterviewDetailPage', () => {
     expect(completeInterview).not.toHaveBeenCalled()
   })
 
-  it('面试问题表通过弹窗打开，不直接铺在页面上', async () => {
+  it('仅保留考察点评分入口，通过弹窗打开评分表', async () => {
     mockedGetInterview.mockResolvedValue({
       id: 'interview-1',
       code: 'INT-1',
@@ -343,7 +358,9 @@ describe('InterviewDetailPage', () => {
     await flush()
 
     expect(root.querySelector('.sheet-panel')).toBeNull()
-    const trigger = [...root.querySelectorAll('button')].find((button) => button.textContent?.includes('面试问题表'))
+    expect(root.querySelector('.sheet-entry')).toBeNull()
+    expect([...root.querySelectorAll('button')].some(button => button.textContent?.includes('面试问题表'))).toBe(false)
+    const trigger = [...root.querySelectorAll('button')].find((button) => button.textContent?.includes('考察点评分'))
     expect(trigger).toBeTruthy()
     trigger?.click()
     await flush()

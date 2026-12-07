@@ -1,5 +1,5 @@
 import type { ApiOfferVersion } from '../api'
-import { offerSalaryVariables } from '@smartrecruit-pro/contracts'
+import { isCustomOfferVariableName, offerSalaryVariables } from '@smartrecruit-pro/contracts'
 import { employmentTypeLabel } from '../../../shared/utils/labels'
 import { offerTemplateFieldValues } from './templateFields'
 import { normalizeRichHtml, renderHtmlTemplate } from './richText'
@@ -19,6 +19,15 @@ const aliases: Record<string, string> = {
 }
 export const canonicalOfferVariable = (key: string): string => aliases[key] ?? key
 export type OfferValues = Record<string, string | number | undefined>
+
+export function customOfferVariableNames(content: string): string[] {
+  const body = new DOMParser().parseFromString(normalizeRichHtml(content), 'text/html').body
+  const names = [...(body.textContent ?? '').matchAll(/\{\{\s*([^{}]+?)\s*\}\}/gu)].map(match => match[1]!.trim())
+  for (const span of body.querySelectorAll<HTMLElement>('[data-offer-variable]')) {
+    if (span.dataset.offerVariable) names.push(span.dataset.offerVariable)
+  }
+  return [...new Set(names)].filter(isCustomOfferVariableName)
+}
 
 export function offerContentValues(version: ApiOfferVersion, candidateName = '', department = ''): Record<string, string> {
   const labels: Record<string, string> = { graduation_certificate: '毕业证书、学位证书', id_card: '身份证', previous_employment_release: '上家公司劳动合同解除证明或者离职证明', previous_employment_payroll: '上家单位一年工资流水', photo: '一寸照片一张', medical_report: '体检报告', bank_card: '工资卡' }
@@ -194,6 +203,7 @@ export function resolvedOfferContent(content: string, values: OfferValues): stri
   const doc = new DOMParser().parseFromString(synchronizeOfferContent(boundContent, values), 'text/html')
   doc.querySelectorAll<HTMLElement>('[data-offer-variable]').forEach(span => {
     const underline = doc.createElement('u')
+    if (span.style.cssText) underline.style.cssText = span.style.cssText
     underline.append(...span.childNodes)
     span.replaceWith(underline)
   })

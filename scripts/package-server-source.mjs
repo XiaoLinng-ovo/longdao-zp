@@ -17,7 +17,7 @@ const run = (program, args, options = {}) => execFileSync(program, args, {
   cwd: root, windowsHide: true, maxBuffer: 32 * 1024 * 1024, ...options,
 })
 const scopes = 'apps packages web db deploy scripts ocr-service funasr-service faster-whisper-service docs .github'.split(' ')
-const primary = 'Dockerfile Dockerfile.dockerignore compose.production.yml .dockerignore .gitignore .env.example package.json pnpm-lock.yaml pnpm-workspace.yaml README.md'.split(' ')
+const primary = 'Dockerfile Dockerfile.dockerignore compose.production.yml compose.channels.yml .dockerignore .gitignore .env.example package.json pnpm-lock.yaml pnpm-workspace.yaml README.md'.split(' ')
 const candidates = run('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...scopes], { encoding: 'utf8' }).split('\0').filter(Boolean)
 const reviewed = [...new Set([...primary, ...candidates])].sort()
 const selected = reviewed.filter(path => !sourceExclusionReason(path) && existsSync(join(root, path)))

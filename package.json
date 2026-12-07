@@ -5,6 +5,7 @@
   "workspaces": [
     "apps/api",
     "apps/worker",
+    "apps/channel-worker",
     "web",
     "packages/contracts",
     "packages/database-readiness",
@@ -14,6 +15,12 @@
   "description": "SmartRecruit Pro recruitment workflow demo with a small deployable backend",
   "type": "module",
   "scripts": {
+    "channel:doctor": "node scripts/check-channel-runtime.mjs",
+    "channel:executor": "node apps/api/dist/src/integrations/channels/automation/desktop-broker.js",
+    "channel:preflight": "npm --prefix apps/channel-worker run preflight",
+    "test:channel-runtime": "npm --prefix apps/channel-worker test",
+    "test:channel-desktop": "python -m unittest discover -s apps/channel-desktop-agent/tests -t apps/channel-desktop-agent -v",
+    "test:channel-foundation:isolated": "node scripts/test-channel-foundation-isolated.mjs",
     "start": "node scripts/start-api-production.mjs",
     "start:production": "node scripts/start-api-production.mjs",
     "start:dev": "node scripts/start-api-local.mjs",

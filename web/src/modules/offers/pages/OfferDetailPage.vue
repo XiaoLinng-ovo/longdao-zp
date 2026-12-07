@@ -9,6 +9,7 @@ import ApplicationResumeButton from '../../candidates/components/ApplicationResu
 import RichTextEditor from '../components/RichTextEditor.vue'
 import OfferMaterialsField from '../components/OfferMaterialsField.vue'
 import OfferTemplateFields from '../components/OfferTemplateFields.vue'
+import OfferCustomFields from '../components/OfferCustomFields.vue'
 import OfferSalaryFields from '../components/OfferSalaryFields.vue'
 import { salaryFormError, salaryPayload } from '../utils/salary'
 import { offerSalarySummary, offerSalaryTiming } from '@smartrecruit-pro/contracts'
@@ -66,6 +67,13 @@ const emailError = ref('')
 const attachmentInput = ref<HTMLInputElement | null>(null)
 const attachmentName = ref('')
 const emailForm = ref<{ to: string; subject: string; html: string; expiresAt: string; attachment?: OfferEmailAttachment }>({ to: '', subject: '', html: '', expiresAt: '' })
+const emailTemplateFields = ref<TemplateFields>({})
+const emailValues = computed(() => currentVersion.value ? offerContentValues({ ...currentVersion.value, templateFields: emailTemplateFields.value }, candidateName.value, departmentName.value) : {})
+watch(emailTemplateFields, () => {
+  emailPreview.value = null
+  previewInput = undefined
+  emailForm.value.html = currentOfferEmailHtml(emailTemplateFields.value)
+}, { deep: true })
 const templateVariables = [
   { value: '{{candidateName}}', label: '候选人姓名' },
   { value: '{{入职材料}}', label: '入职材料' },
@@ -265,12 +273,12 @@ function defaultEmailTemplate(): string {
   return `<p>{{candidateName}}，您好：</p><h1>Offer 录用通知</h1><p>很高兴通知您，您已通过本次招聘流程，现诚邀您加入我们。</p><ul><li>职位：{{positionTitle}}</li><li>用工类型：{{employmentType}}</li><li>预计入职日期：{{startDate}}</li>${compensation}</ul><p>请查收附件中的 Offer 文件，并回复本邮件确认。</p><p>祝好！</p>`
 }
 
-function currentOfferEmailHtml(): string {
+function currentOfferEmailHtml(fields = currentVersion.value?.templateFields): string {
   if (!currentVersion.value) return ''
   const version = currentVersion.value
   const content = renderOfferInvoiceFields(renderReportingLocation(version.content.trim(), version.reportingLocation ?? ''), version)
   const template = pinOfferEmailContent(normalizeRichHtml(content) || defaultEmailTemplate(), candidateName.value, version.materials)
-  return resolvedOfferContent(template, offerContentValues(version, candidateName.value, departmentName.value))
+  return resolvedOfferContent(template, offerContentValues({ ...version, templateFields: fields }, candidateName.value, departmentName.value))
 }
 
 function openEmail() {
@@ -284,6 +292,7 @@ function openEmail() {
 }
 
 function initializeEmailForm() {
+  emailTemplateFields.value = restoreOfferTemplateFields(currentVersion.value?.templateFields, currentVersion.value?.startDate)
   if (!offer.value || !currentVersion.value) return
   emailError.value = ''
   const existing = emailDraftOfferId === offer.value.id ? emailForm.value : null
@@ -368,7 +377,7 @@ async function sendEmail() {
   if (!offer.value || emailSending.value || attachmentReading.value) return
   const to = emailForm.value.to.trim()
   const subject = emailForm.value.subject.trim()
-  const html = (emailPreview.value?.html ?? currentOfferEmailHtml()).trim()
+  let html = (emailPreview.value?.html ?? currentOfferEmailHtml(emailTemplateFields.value)).trim()
   if (!to) { emailError.value = '请填写收件人邮箱'; return }
   if (!subject) { emailError.value = '请填写邮件主题'; return }
   if (!hasVisibleRichText(html)) { emailError.value = '请填写邮件正文'; return }
@@ -378,6 +387,23 @@ async function sendEmail() {
   emailError.value = ''
   try {
     if (!emailPreview.value) {
+      if (canEditOffer.value && currentVersion.value && JSON.stringify(emailTemplateFields.value.customFields ?? {}) !== JSON.stringify(currentVersion.value.templateFields?.customFields ?? {})) {
+        const updated = await updateOffer(offer.value.id, {
+          templateFields: emailTemplateFields.value,
+          content: synchronizeOfferContent(bindOfferContent(currentVersion.value.content, emailValues.value, true), emailValues.value),
+        }, offer.value.version)
+        offer.value = updated
+        // Never preview a stale version after a successful save.
+        currentVersion.value = null
+        const detail = await getOffer(updated.id).catch(() => { throw new Error('新版本已保存，但详情刷新失败，请刷新页面后再预览，不要重复保存。') })
+        if (!updated.currentVersionId || detail.version?.id !== updated.currentVersionId || detail.offer.currentVersionId !== updated.currentVersionId) {
+          throw new Error('新版本已保存，但当前版本尚未刷新成功，请刷新页面后再预览。')
+        }
+        offer.value = detail.offer
+        currentVersion.value = detail.version
+        html = currentOfferEmailHtml().trim()
+      }
+      if (!currentVersion.value) { emailError.value = '当前版本尚未刷新成功，请刷新页面后再预览。'; return }
       emailForm.value.html = html
       const input = { to, subject, html, versionId: currentVersion.value?.id, ...(expiry ? { expiresAt: expiry.toISOString() } : {}), ...(!isResending.value && emailForm.value.attachment ? { attachment: emailForm.value.attachment } : {}) }
       emailPreview.value = await previewOfferEmail(offer.value.id, input)
@@ -682,6 +708,7 @@ onMounted(load)
           <template v-for="field in offerTemplateFieldDefinitions" :key="field.key">
             <div v-if="currentTemplateFields[field.key]"><dt>{{ field.label }}</dt><dd>{{ field.key === 'reportingTime' ? currentTemplateFields[field.key]?.replace('T', ' ') : currentTemplateFields[field.key] }}</dd></div>
           </template>
+          <div v-for="(value, name) in currentVersion.templateFields?.customFields" :key="name"><dt>{{ name }}</dt><dd>{{ value || '—' }}</dd></div>
           <div v-if="currentVersion.employmentType === 'full_time' && offerSalaryTiming(currentVersion.templateFields).probationSalaryMonths !== '0'"><dt>初期月薪</dt><dd>{{ money(currentVersion.compensation.probationSalary) }}</dd></div>
           <div v-if="currentVersion.employmentType === 'full_time'" style="grid-column:1 / -1"><dt>薪资安排</dt><dd>{{ offerSalarySummary(currentVersion.templateFields ?? {}, currentVersion.compensation.baseSalary.amount, currentVersion.compensation.probationSalary?.amount) }}</dd></div>
           <div><dt>{{ salaryLabel(currentVersion.employmentType) }}</dt><dd>{{ money(currentVersion.compensation.baseSalary) }}</dd></div>
@@ -760,6 +787,9 @@ onMounted(load)
             <div class="form-field" style="grid-column:1 / -1"><label for="offer-email-to">收件人</label><input id="offer-email-to" v-model="emailForm.to" type="email" autocomplete="email" placeholder="candidate@example.com" :disabled="emailSending || attachmentReading" /></div>
             <div class="form-field" style="grid-column:1 / -1"><label for="offer-email-subject">邮件主题</label><input id="offer-email-subject" v-model="emailForm.subject" maxlength="200" :disabled="emailSending || attachmentReading" /></div>
             <div v-if="offer?.status !== 'accepted'" class="form-field" style="grid-column:1 / -1"><label for="offer-email-expiry">有效期至（北京时间，可选）</label><input id="offer-email-expiry" v-model="emailForm.expiresAt" type="datetime-local" :disabled="emailSending || attachmentReading" /></div>
+            <fieldset v-if="canEditOffer && currentVersion" :disabled="emailSending || attachmentReading" class="email-custom-fields" style="grid-column:1 / -1; border:0; padding:0; margin:0; min-width:0">
+              <OfferCustomFields v-model="emailTemplateFields" :content="currentVersion.content" />
+            </fieldset>
             <div class="form-field" style="grid-column:1 / -1">
               <div class="content-section-heading"><label>邮件正文</label><button v-if="canEditOffer" class="btn btn-ghost" type="button" :disabled="emailSending || attachmentReading" @click="closeEmail(); openRevise(isResending ? 'send' : 'edit')">编辑</button></div>
               <RichTextEditor id="offer-email-editor" :model-value="emailForm.html" :editable="false" :show-toolbar="false" :min-height="360" />
@@ -848,6 +878,7 @@ onMounted(load)
             </div>
             <p v-if="revisionTemplateError" class="feedback error" role="alert">{{ revisionTemplateError }}</p>
           </div>
+          <OfferCustomFields v-model="reviseForm.templateFields" :content="reviseForm.content" />
           <div class="form-field" style="grid-column:1 / -1"><label>Offer 内容</label><RichTextEditor v-model="reviseForm.content" :variables="templateVariables" :min-height="220" /></div>
         </div>
       </div>

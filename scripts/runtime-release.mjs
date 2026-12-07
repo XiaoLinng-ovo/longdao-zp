@@ -87,10 +87,14 @@ export async function prepareRelease(root, destination, { pnpmCli, pnpmStore, pr
     await mkdir(dirname(join(destination, path)), { recursive: true })
     await cp(join(root, path), join(destination, path), { recursive: true, filter, errorOnExist: true, force: false })
   }
+  await mkdir(join(destination, 'apps/channel-desktop-agent'), { recursive: true })
+  await cp(join(root, 'apps/channel-desktop-agent/seccomp-browser.json'), join(destination, 'apps/channel-desktop-agent/seccomp-browser.json'), { errorOnExist: true, force: false })
+  await mkdir(join(destination, 'apps/channel-worker'), { recursive: true })
+  await cp(join(root, 'apps/channel-worker/package.json'), join(destination, 'apps/channel-worker/package.json'), { errorOnExist: true, force: false })
   for (const path of ['db/migrations', 'scripts']) {
     await mkdir(join(destination, path), { recursive: true })
     const names = path === 'scripts' ? ['runtime-config.mjs', 'runtime-log.mjs', 'runtime-role.mjs', 'runtime-doctor.mjs', 'runtime-origin-check.mjs', 'runtime-release.mjs', 'runtime-control.mjs', 'serve-web-production.mjs', 'check-company-schemas.mjs', 'company-data-model.mjs', 'company-data-maintenance.mjs', 'maintenance-company-data.mjs', 'runtime-probes.mjs', 'maintenance-migrations.mjs', 'migration-approval.mjs', 'runtime-recovery-audit.mjs', 'private-recovery-files.mjs', 'ai-configuration-maintenance.mjs'] : await readdir(join(root, path))
-    for (const name of names) await cp(join(root, path, name), join(destination, path, name), { errorOnExist: true, force: false })
+    for (const name of path === 'scripts' ? [...names, 'check-channel-runtime.mjs'] : names) await cp(join(root, path, name), join(destination, path, name), { errorOnExist: true, force: false })
   }
   for (const name of ['company-conflict-repair.mjs','maintenance-five-decisions.mjs','recovery-snapshot.mjs'])
     await cp(join(root,'scripts',name),join(destination,'scripts',name),{errorOnExist:true,force:false})

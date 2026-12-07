@@ -1,0 +1,414 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ArrowRightToLine, CornerDownLeft, Delete, LoaderCircle, RefreshCw, Send, X } from '@lucide/vue'
+import type { ChannelConnectionRecord, ChannelLoginAction, ChannelLoginView, ChannelPublicationExecution } from '@smartrecruit-pro/contracts'
+import { authSession } from '../../auth/session'
+import { getWorkspaceContext } from '../../../shared/api/workspace-context'
+import { describeApiFailure } from '../../../shared/utils/errorMessage'
+import { actPersonalLogin, readPersonalLogin, startPersonalLogin, stopPersonalLogin } from '../api'
+import { actPublicationExecution, getPublicationExecution } from '../publication-api'
+
+const props = defineProps<{ connection: ChannelConnectionRecord; publication?: { jobId: string; execution: ChannelPublicationExecution; login: ChannelLoginView | null; autoPrepare?: boolean } }>()
+const emit = defineEmits<{ closed: [saved?: boolean] }>()
+const dialog = ref<HTMLDialogElement>()
+const view = ref<ChannelLoginView | null>(null)
+const busy = ref(true)
+const preparing = ref(!!props.publication?.autoPrepare)
+const manualPlatform = ref(false)
+const savingLogin = ref(false)
+const error = ref('')
+const text = ref('')
+const keyboard = ref<HTMLTextAreaElement>()
+const inputPosition = ref({ left: '0px', top: '0px' })
+const zoom = ref(100)
+const now = ref(Date.now())
+const execution = ref(props.publication?.execution)
+const loginRequired = computed(() => execution.value?.state === 'needs_attention' && /请(?:先|完成).*?(?:登录|验证)/.test(execution.value.reason))
+const publicationModal = computed(() => !props.publication || (!preparing.value && (manualPlatform.value || loginRequired.value
+  || !!execution.value && !['opening', 'waiting_login', 'needs_attention'].includes(execution.value.state))))
+const closeFailed = ref(false)
+const confirmUntil = computed(() => execution.value?.confirmationExpiresAt ? Date.parse(execution.value.confirmationExpiresAt) : 0)
+const canConfirm = computed(() => execution.value?.state === 'awaiting_confirmation' && !!execution.value.confirmationDigest && now.value < confirmUntil.value)
+const executionLabels = { opening: '正在打开平台', waiting_login: '等待平台登录或继续填表', needs_attention: '平台需要处理',
+  awaiting_confirmation: '请核对平台实际内容后确认发布', submitting: '已发送发布意图，结果待核对，请勿重复发布',
+  submitted: '平台提示发布成功', pending_review: '平台审核中', published: '平台已发布', unknown: '提交结果待核对，请勿重复发布',
+  failed: '未提交', cancelled: '已取消' }
+let clock: ReturnType<typeof setInterval> | undefined
+let alive = true, timer: ReturnType<typeof setTimeout> | undefined
+let inputTimer: ReturnType<typeof setTimeout> | undefined
+let composing = false
+let closing = false
+let frameReceivedAt = 0
+const actions: Array<{ action: ChannelLoginAction; sequence?: number }> = []
+let gesture: { pointerId: number; image: HTMLImageElement; x: number; y: number } | null = null
+let pointerHeld = false
+const currentScope = () => JSON.stringify([authSession.sessionId, authSession.user?.id, authSession.user?.workspaceId, getWorkspaceContext().revision])
+const originalScope = currentScope()
+const usable = () => alive && !closing && originalScope === currentScope()
+const waiting = computed(() => view.value?.state === 'waiting_login' && (!execution.value || ['waiting_login', 'needs_attention'].includes(execution.value.state)))
+const active = computed(() => waiting.value || ['page_unavailable', 'save_failed', 'verification_pending'].includes(view.value?.state ?? ''))
+const remaining = computed(() => view.value ? Math.max(0, Math.ceil((Date.parse(view.value.expiresAt) - now.value) / 1000)) : 0)
+const remainingTime = computed(() => `${Math.floor(remaining.value / 60)}:${String(remaining.value % 60).padStart(2, '0')}`)
+const status = computed(() => view.value ? ({ waiting_login: '等待扫码或登录', verification_pending: '登录窗口已保留，请查看平台页面',
+  save_failed: '登录态保存失败，资料已暂存，正在重试；关闭将取消本次保存',
+  page_unavailable: view.value.pageIssue === 'returned_to_blank'
+    ? '平台登录页已返回空白，会话仍保留，尚未登录成功' : '平台页面暂不可用，会话仍保留',
+  saved: '登录资料已保存',
+  closed: '登录会话已关闭', recovery_required: '运行器状态异常，需管理员检查' })[view.value.state] : '正在打开平台登录页...')
+
+function accept(result: ChannelLoginView) {
+  view.value = result
+  if (result.frame) frameReceivedAt = Date.now()
+  if (result.state === 'saved') emit('closed', true)
+}
+
+function schedule() {
+  clearTimeout(timer)
+  if (usable() && view.value?.state === 'save_failed' && !gesture && !actions.length && !composing) timer = setTimeout(() => { void refresh() }, 2500)
+}
+async function cleanup(result: ChannelLoginView | null) {
+  if (props.publication && execution.value) {
+    if (originalScope === currentScope() && !closing) await actPublicationExecution(props.publication.jobId, execution.value, 'close').catch(() => undefined)
+    return
+  }
+  if (result && ['waiting_login', 'page_unavailable', 'save_failed', 'verification_pending'].includes(result.state) && originalScope === currentScope()) {
+    await stopPersonalLogin(props.connection.id, result.sessionId).catch(() => undefined)
+  }
+}
+async function refresh(clearError = true) {
+  if (!usable() || busy.value || !view.value || gesture) return
+  busy.value = true
+  try {
+    const result = await readPersonalLogin(props.connection.id, view.value.sessionId)
+    if (usable()) { accept(result); if (clearError) error.value = ''; return true }
+    else await cleanup(result)
+  } catch (cause) { if (usable()) error.value = describeApiFailure(cause, '登录画面刷新失败').message }
+  finally { busy.value = false; void drain(); schedule() }
+}
+function discardInput() {
+  clearTimeout(inputTimer); actions.length = 0; text.value = ''
+  savingLogin.value = false
+  if (keyboard.value) keyboard.value.value = ''
+}
+async function drain() {
+  if (!usable()) { discardInput(); return }
+  if (busy.value || composing || !actions.length) return
+  const next = actions.shift()!
+  const action = next.action
+  const sequence = next.sequence ?? view.value?.sequence
+  if (!active.value || !view.value || sequence === undefined
+    || (!waiting.value && (view.value.state !== 'page_unavailable' || action.kind !== 'refresh'))) return
+  clearTimeout(timer); busy.value = true; error.value = ''
+  let failed = false
+  try {
+    const result = await actPersonalLogin(props.connection.id, view.value.sessionId, sequence, action)
+    if (usable()) accept(result)
+    else await cleanup(result)
+    if (action.kind === 'pointer') pointerHeld = action.phase === 'down' || action.phase === 'move'
+  } catch (cause) {
+    failed = true; discardInput(); gesture = null
+    if (usable()) error.value = describeApiFailure(cause, '登录操作失败，请刷新画面后重试').message
+  }
+  finally {
+    busy.value = false
+    if (action.kind === 'save_session') savingLogin.value = false
+    if (!usable()) { discardInput(); await cleanup(view.value) }
+    else if (failed) {
+      await refresh(false)
+      if (pointerHeld && usable() && waiting.value) {
+        pointerHeld = false
+        act({ kind: 'pointer', phase: 'cancel', x: 0, y: 0 })
+      }
+    }
+    else { void drain(); schedule() }
+  }
+}
+function act(action: ChannelLoginAction, sequence?: number, buffered = false) {
+  if (!usable() || !active.value) return
+  clearTimeout(timer); clearTimeout(inputTimer)
+  const last = actions.at(-1)
+  if (action.kind === 'pointer' && action.phase === 'move' && last?.action.kind === 'pointer' && last.action.phase === 'move') {
+    last.action = action
+  } else if (action.kind === 'text' && last?.action.kind === 'text' && last.action.text.length + action.text.length <= 256) {
+    last.action.text += action.text
+  } else if (actions.length < 64) actions.push({ action, sequence })
+  else {
+    discardInput(); error.value = '输入过快，请等待画面更新后重试'; return
+  }
+  if (buffered) inputTimer = setTimeout(() => { void drain() }, 80)
+  else void drain()
+}
+function typeText(value: string, buffered = false) {
+  if (!value || gesture || pointerHeld) return
+  if (!freshInput()) return
+  if (value.length > 256 || /[^\x20-\x7e]/.test(value)) {
+    error.value = '平台登录输入仅支持英文字母、数字和英文符号，单次最多 256 个字符'
+    return
+  }
+  act({ kind: 'text', text: value }, undefined, buffered)
+}
+function keyboardInput(event: Event) {
+  if (composing || (event as InputEvent).isComposing) return
+  const target = event.target as HTMLTextAreaElement
+  const value = target.value; target.value = ''
+  typeText(value, true)
+}
+function compositionEnd(event: CompositionEvent) {
+  composing = false; keyboardInput(event); schedule()
+}
+function compositionStart() { composing = true; clearTimeout(timer) }
+function keydown(event: KeyboardEvent) {
+  if (gesture || pointerHeld) { event.preventDefault(); return }
+  if (composing || event.isComposing || event.keyCode === 229) return
+  if (event.ctrlKey || event.metaKey || event.altKey) return
+  if (['Tab', 'Enter', 'Backspace', 'Escape'].includes(event.key)) {
+    event.preventDefault(); event.stopPropagation()
+    if (!freshInput()) return
+    act({ kind: 'key', key: event.key as 'Tab' | 'Enter' | 'Backspace' | 'Escape' })
+  }
+}
+function paste(event: ClipboardEvent) {
+  event.preventDefault()
+  typeText(event.clipboardData?.getData('text/plain') ?? '')
+}
+function enterText() {
+  const value = text.value
+  text.value = ''
+  typeText(value)
+}
+function saveLogin() {
+  if (!usable() || !waiting.value || savingLogin.value) return
+  savingLogin.value = true
+  void act({ kind: 'save_session' })
+}
+function freshInput() {
+  if (busy.value || Date.now() - frameReceivedAt < 4000) return true
+  error.value = '画面较旧，正在更新；请根据新画面再次操作'
+  void refresh(false)
+  return false
+}
+async function reloadPage() {
+  if (!await refresh()) return
+  if (usable() && !busy.value && view.value?.state === 'page_unavailable' && !actions.length) act({ kind: 'refresh' })
+}
+function point(event: PointerEvent) {
+  const image = event.currentTarget as HTMLImageElement
+  const bounds = image.getBoundingClientRect()
+  return { x: Math.max(0, Math.min(1279, (event.clientX - bounds.left) * 1280 / bounds.width)),
+    y: Math.max(0, Math.min(799, (event.clientY - bounds.top) * 800 / bounds.height)) }
+}
+function pointerDown(event: PointerEvent) {
+  if (busy.value || gesture || pointerHeld || actions.length || !waiting.value || !view.value || event.button !== 0 || !event.isPrimary) return
+  if (!freshInput()) return
+  clearTimeout(timer)
+  const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  inputPosition.value = { left: `${event.clientX - bounds.left}px`, top: `${event.clientY - bounds.top}px` }
+  keyboard.value?.focus({ preventScroll: true })
+  const p = point(event)
+  gesture = { pointerId: event.pointerId, image: event.currentTarget as HTMLImageElement, ...p }
+  ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
+  pointerHeld = true
+  act({ kind: 'pointer', phase: 'down', ...p }, view.value.sequence)
+}
+function pointerMove(event: PointerEvent) {
+  if (!gesture || event.pointerId !== gesture.pointerId) return
+  const p = point(event)
+  if (Math.hypot(p.x - gesture.x, p.y - gesture.y) < 2) return
+  gesture.x = p.x; gesture.y = p.y
+  act({ kind: 'pointer', phase: 'move', ...p })
+}
+function pointerUp(event: PointerEvent) {
+  if (!gesture || event.pointerId !== gesture.pointerId) return
+  const current = gesture
+  gesture = null
+  if (current.image.hasPointerCapture?.(event.pointerId)) current.image.releasePointerCapture(event.pointerId)
+  act({ kind: 'pointer', phase: 'up', ...point(event) })
+}
+function cancelGesture() {
+  if (!gesture) return
+  gesture = null
+  act({ kind: 'pointer', phase: 'cancel', x: 0, y: 0 })
+}
+function visibilityChanged() { if (document.hidden) cancelGesture() }
+async function close() {
+  discardInput(); keyboard.value?.blur()
+  if (busy.value) return
+  closing = true
+  if (props.publication && execution.value) {
+    busy.value = true
+    try { execution.value = await actPublicationExecution(props.publication.jobId, execution.value, 'close') }
+    catch (cause) {
+      error.value = describeApiFailure(cause, '关闭发布窗口失败，请刷新任务状态后重试').message
+      closeFailed.value = true
+      busy.value = false; closing = false; return
+    }
+    busy.value = false; emit('closed'); return
+  }
+  if (!busy.value && active.value && view.value) {
+    clearTimeout(timer); busy.value = true
+    try { view.value = await stopPersonalLogin(props.connection.id, view.value.sessionId) }
+    catch (cause) {
+      if (alive && originalScope === currentScope()) error.value = describeApiFailure(cause, '关闭登录窗口失败，请重试').message
+      busy.value = false; closing = false; schedule(); return
+    }
+    busy.value = false
+  }
+  emit('closed')
+}
+async function publicationAction(action: 'prepare' | 'confirm') {
+  if (!props.publication || !execution.value || busy.value || !usable()) return
+  discardInput(); busy.value = true; error.value = ''; preparing.value = action === 'prepare'; manualPlatform.value = false
+  try {
+    const result = await actPublicationExecution(props.publication.jobId, execution.value, action)
+    if (!usable()) {
+      if (originalScope === currentScope()) await actPublicationExecution(props.publication.jobId, result, 'close').catch(() => undefined)
+      return
+    }
+    execution.value = result
+    if (result.sessionId && (result.snapshot || loginRequired.value) && !['unknown', 'submitting'].includes(result.state)) {
+      try {
+        const picture = await readPersonalLogin(props.connection.id, result.sessionId)
+        if (usable()) accept(picture)
+      } catch { if (usable()) error.value = '发布任务状态已保存，但平台画面读取失败，可重新查看任务' }
+    }
+  } catch (cause) {
+    if (usable()) {
+      if (action === 'confirm') execution.value = { ...execution.value, state: 'unknown', confirmationDigest: null, reason: '提交结果待核对，请勿重复发布' }
+      error.value = describeApiFailure(cause, action === 'confirm' ? '发布结果待核对，请勿重复提交' : '自动填表失败').message
+      // A lost confirmation response is never retried. Re-read the durable intent ledger.
+      try { execution.value = await getPublicationExecution(props.publication.jobId, execution.value.id) } catch { /* Retain existing evidence. */ }
+    }
+  } finally { busy.value = false; preparing.value = false }
+}
+async function inspectPlatform() {
+  if (busy.value || !usable()) return
+  if (view.value) view.value = { ...view.value, frame: null }
+  manualPlatform.value = true
+  await refresh()
+}
+watch(dialog, node => { if (node && !node.open) node.showModal() }, { flush: 'post' })
+onMounted(async () => {
+  window.addEventListener('blur', cancelGesture)
+  document.addEventListener('visibilitychange', visibilityChanged)
+  clock = setInterval(() => { now.value = Date.now() }, 1000)
+  try {
+    const result = props.publication ? props.publication.login : await startPersonalLogin(props.connection.id, props.connection.revision)
+    if (usable() && result) accept(result)
+    else if (result) await cleanup(result)
+  } catch (cause) { if (usable()) error.value = describeApiFailure(cause, '平台登录页启动失败').message }
+  finally { busy.value = false; schedule() }
+  if (props.publication?.autoPrepare && usable()) await publicationAction('prepare')
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('blur', cancelGesture)
+  document.removeEventListener('visibilitychange', visibilityChanged)
+  alive = false; clearTimeout(timer); clearInterval(clock); gesture = null; discardInput()
+  if (!busy.value) void cleanup(view.value)
+})
+</script>
+
+<template>
+  <section v-if="!publicationModal" class="publication-background" :class="{ 'publication-working': preparing || busy }" :aria-busy="preparing || busy" aria-label="BOSS 后台填报状态">
+    <div v-if="preparing || busy" class="publication-progress" role="status" aria-live="polite">
+      <LoaderCircle class="publication-spinner" :size="32" aria-hidden="true" />
+      <h4>正在自动填报岗位</h4><p>正在等待平台就绪、进入职位管理并核对填报内容...</p><p>完成后将弹出完整预览，等待你确认发布。</p>
+    </div>
+    <template v-else>
+      <h4>自动填报已暂停，尚未发布</h4>
+      <p v-if="execution?.reason" role="status">{{ execution.reason }}</p>
+      <p v-if="error" role="alert" class="error-note">{{ error }}</p>
+      <div class="publication-background-actions"><button type="button" class="btn" @click="publicationAction('prepare')"><RefreshCw :size="16" />重试自动填报</button>
+        <button type="button" class="btn btn-ghost" @click="inspectPlatform">查看平台</button><button type="button" class="btn btn-ghost" @click="close">关闭任务</button>
+        <button v-if="closeFailed" type="button" class="btn btn-ghost" @click="emit('closed')">退出查看，保留任务</button>
+      </div>
+    </template>
+  </section>
+  <dialog v-else ref="dialog" class="channel-login-dialog" aria-labelledby="channel-login-title" @cancel.prevent="close">
+    <header><div><h3 id="channel-login-title">{{ publication ? 'BOSS 岗位发布' : 'BOSS 直聘登录' }}</h3><span>{{ connection.label }}</span></div><button type="button" class="login-icon" title="关闭窗口" aria-label="关闭登录窗口" :disabled="busy" @click="close"><X :size="20" /></button></header>
+    <div v-if="preparing" class="publication-progress" role="status" aria-live="polite" aria-busy="true">
+      <LoaderCircle class="publication-spinner" :size="32" aria-hidden="true" />
+      <h4>正在自动填报岗位</h4>
+      <p>正在进入职位管理、填写岗位内容并核对平台结果...</p>
+      <p>填报完成后等待你确认，不会自动发布。</p>
+    </div>
+    <template v-else>
+    <p role="status" class="login-status">{{ execution ? executionLabels[execution.state] : status }}</p>
+    <p v-if="execution?.reason" class="login-status">{{ execution.reason }}</p>
+    <p v-if="active" class="login-status" :class="{ 'error-note': remaining <= 60 }">登录窗口剩余 {{ remainingTime }}<span v-if="remaining <= 60">，即将到期</span></p>
+    <p v-if="error" role="alert" class="error-note">{{ error }}</p>
+    <div v-if="view?.frame && waiting" class="login-screen-scroll" :aria-busy="busy">
+      <textarea ref="keyboard" class="login-keyboard" :style="inputPosition" aria-label="平台登录键盘输入" autocomplete="off" autocapitalize="off" :spellcheck="false"
+        :disabled="!!publication && (!waiting || busy)"
+        @input="keyboardInput" @keydown="keydown" @paste="paste" @compositionstart="compositionStart" @compositionend="compositionEnd" />
+      <img :src="view.frame.image" alt="BOSS 直聘账号登录画面" width="1280" height="800" draggable="false" :style="{ width: `${zoom}%` }"
+        @pointerdown.prevent="pointerDown" @pointermove.prevent="pointerMove" @pointerup.prevent="pointerUp" @pointercancel="cancelGesture" @lostpointercapture="cancelGesture" />
+    </div>
+    <div v-else-if="!execution?.snapshot" class="login-placeholder" :aria-busy="busy"><p>{{ status }}</p></div>
+    <section v-if="execution?.snapshot" class="publication-snapshot" aria-label="平台发布内容核对">
+      <h4>平台实际内容</h4>
+      <dl><template v-for="(value, label) in execution.snapshot.identity" :key="label"><dt>{{ label }}</dt><dd>{{ value }}</dd></template>
+        <template v-for="(value, label) in execution.snapshot.fields" :key="label"><dt>{{ label }}</dt><dd>{{ value || '未填写' }}</dd></template>
+        <dt>电话交换助手</dt><dd>{{ { enabled: '已勾选', disabled: '未勾选', unavailable: '无可用权益，未开启' }[execution.snapshot.assistant] }}</dd></dl>
+      <p v-for="warning in execution.snapshot.warnings" :key="warning" class="error-note">{{ warning }}</p>
+      <p v-if="execution.state === 'awaiting_confirmation'" class="login-status">{{ canConfirm ? '确认有效期内可发布' : '确认已过期，请重新填表核对' }}</p>
+    </section>
+    <details v-if="execution?.snapshot && view?.frame && !waiting" class="publication-platform-view">
+      <summary>平台画面</summary>
+      <div class="login-screen-scroll"><img :src="view.frame.image" alt="平台填表后画面" width="1280" height="800" draggable="false" style="width: 100%" /></div>
+    </details>
+    <div v-if="active" class="login-tools">
+      <button type="button" class="login-icon" title="刷新" aria-label="刷新登录画面" :disabled="busy" @click="reloadPage"><RefreshCw :size="17" /></button>
+    </div>
+    <div v-if="waiting" class="login-tools">
+      <label class="login-zoom">画面缩放<input v-model.number="zoom" type="range" min="100" max="250" step="25" :disabled="busy" /></label>
+      <button type="button" class="login-icon" title="切换输入框" aria-label="切换输入框" :disabled="busy" @click="act({ kind: 'key', key: 'Tab' })"><ArrowRightToLine :size="17" /></button>
+      <button type="button" class="login-icon" title="删除一个字符" aria-label="删除一个字符" :disabled="busy" @click="act({ kind: 'key', key: 'Backspace' })"><Delete :size="17" /></button>
+      <button type="button" class="login-icon" title="确认输入" aria-label="确认输入" :disabled="busy" @click="act({ kind: 'key', key: 'Enter' })"><CornerDownLeft :size="17" /></button>
+      <details class="login-fallback"><summary>备用输入</summary><form class="login-input" @submit.prevent="enterText"><label for="channel-login-text">登录输入</label><input id="channel-login-text" v-model="text" type="password" maxlength="256" autocomplete="off" :disabled="busy" /><button class="login-icon" type="submit" title="发送输入内容" aria-label="发送输入内容" :disabled="busy || !text"><Send :size="17" /></button></form></details>
+    </div>
+    </template>
+    <footer>
+      <button class="btn btn-ghost" type="button" :disabled="busy" @click="close">关闭</button>
+      <button v-if="publication && closeFailed" class="btn btn-ghost" type="button" :disabled="busy" @click="emit('closed')">退出查看，保留任务</button>
+      <template v-if="execution">
+        <button v-if="!preparing && ['waiting_login', 'needs_attention', 'awaiting_confirmation'].includes(execution.state)" class="btn" type="button" :disabled="busy" @click="publicationAction('prepare')"><RefreshCw :size="16" />{{ execution.state === 'awaiting_confirmation' ? '重新填表核对' : '继续自动填表' }}</button>
+        <button v-if="!preparing && execution.state === 'awaiting_confirmation'" class="btn save-login" type="button" :disabled="busy || !canConfirm" @click="publicationAction('confirm')"><Send :size="16" />确认真实发布</button>
+      </template>
+      <button v-else-if="waiting" class="btn save-login" type="button" :disabled="savingLogin" @click="saveLogin">{{ savingLogin ? '正在保存...' : '完成登录并保存' }}</button>
+    </footer>
+  </dialog>
+</template>
+
+<style scoped>
+.channel-login-dialog { width: min(1100px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto; border: 1px solid #d8e1eb; border-radius: 8px; padding: 20px; color: #243146; }
+.channel-login-dialog::backdrop { background: rgb(20 30 42 / .45); }
+.publication-background { border-top: 1px solid #d8e1eb; padding: 20px 0; margin-top: 16px; font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
+.publication-working { position: fixed; inset: 0; z-index: 1000; margin: 0; padding: 24px; border: 0; display: grid; place-items: center; background: rgb(255 255 255 / .96); }
+.publication-background h4 { font-size: 16px; margin: 0 0 12px; }.publication-background p { margin: 8px 0; }
+.publication-background-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.publication-progress { min-height: 280px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; padding: 24px; }
+.publication-progress h4 { margin: 0; font-size: 17px; }.publication-progress p { margin: 0; font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
+.publication-spinner { color: #139eaa; animation: publication-spin 1s linear infinite; flex-shrink: 0; }
+@keyframes publication-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .publication-spinner { animation: none; } }
+.publication-snapshot { margin-top: 20px; border-top: 1px solid #d8e1eb; padding-top: 12px; }
+.publication-snapshot h4 { font-size: 15px; margin: 0 0 12px; }
+.publication-snapshot dl { display: grid; grid-template-columns: minmax(80px, 120px) minmax(0, 1fr); gap: 8px 16px; font-size: 13px; line-height: 1.7; }
+.publication-snapshot dt { color: #5b6575; }.publication-snapshot dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.publication-platform-view { margin-top: 12px; font-size: 13px; }.publication-platform-view summary { cursor: pointer; padding: 8px 0; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 16px; } h3 { margin: 0 0 6px; font-size: 17px; } header span { font-size: 13px; color: #5b6575; overflow-wrap: anywhere; }
+.login-status { font-size: 13px; line-height: 1.7; padding: 12px 0; margin: 0; }
+.login-screen-scroll { position: relative; overflow: auto; max-width: 100%; border: 1px solid #d8e1eb; background: #f3f5f8; }
+.login-screen-scroll:focus-within { outline: 2px solid #139eaa; outline-offset: 1px; }
+.login-keyboard { position: absolute; width: 1px; height: 1px; opacity: 0; padding: 0; border: 0; resize: none; pointer-events: none; font-size: 16px; }
+.login-placeholder { min-height: 240px; height: min(56dvh, 560px); display: grid; place-items: center; padding: 24px; box-sizing: border-box; background: #f3f5f8; }
+.login-placeholder p { max-width: 100%; margin: 0; text-align: center; overflow-wrap: anywhere; font-size: 14px; line-height: 1.7; }
+img { display: block; height: auto; max-width: none; aspect-ratio: 8 / 5; touch-action: none; user-select: none; }
+.login-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-top: 14px; }
+.login-icon { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; flex-shrink: 0; border: 1px solid #d8e1eb; background: #fff; border-radius: 6px; color: #38526c; }
+.login-icon:disabled { opacity: .45; cursor: not-allowed; }.login-zoom { display: flex; align-items: center; gap: 8px; font-size: 12px; }.login-zoom input { width: 100px; }
+.login-input { display: flex; align-items: center; gap: 8px; flex: 1 1 260px; min-width: 0; }.login-input label { font-size: 12px; white-space: nowrap; }.login-input input { width: 100%; min-width: 0; padding: 8px; border: 1px solid #b6c3d3; border-radius: 6px; }
+.login-fallback { flex: 1 1 260px; min-width: 0; font-size: 12px; }.login-fallback summary { cursor: pointer; }.login-fallback[open] .login-input { margin-top: 8px; }
+footer { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; padding-top: 16px; }.btn { border-radius: 6px; }
+@media(max-width: 600px) { .channel-login-dialog { padding: 12px; }.login-input { flex-basis: 100%; } }
+</style>

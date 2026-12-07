@@ -3,7 +3,13 @@ import { spawnSync } from 'node:child_process'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { isolatedEnvironment, projectRoot } from '../isolated-environment.mjs'
+import { isolatedEnvironment, projectRoot, startIsolatedPostgres } from '../isolated-environment.mjs'
+
+test('isolated restore lock capacity rejects invalid values before creating a cluster', async () => {
+  for (const maxLocksPerTransaction of [0, 63, 4097, 1.5, '1024', NaN, Infinity]) {
+    await assert.rejects(startIsolatedPostgres('unused', { maxLocksPerTransaction }), /lock capacity/)
+  }
+})
 
 test('隔离环境不继承业务凭据、代理或 Node 注入选项', () => {
   const env = isolatedEnvironment({}, { Path: 'synthetic-path', SYSTEMROOT: 'synthetic-os', PGHOST: 'business', PGPASSWORD: 'secret',

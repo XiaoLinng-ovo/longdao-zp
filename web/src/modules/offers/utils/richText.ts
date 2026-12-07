@@ -1,3 +1,5 @@
+import { OFFER_FONT_FAMILIES, OFFER_FONT_SIZES, OFFER_TEXT_COLORS } from '@smartrecruit-pro/contracts'
+
 export function isHtmlContent(value: string): boolean {
   return /^\s*<(?:p|h[1-6]|ul|ol|li|div|blockquote|strong|em|u|br|a|pre|code)(?:\s|>)/iu.test(value)
 }
@@ -73,14 +75,25 @@ export function normalizeRichHtml(value: string): string {
   }
   if (decoded !== trimmed && isHtmlContent(decoded)) {
     const document = new DOMParser().parseFromString(decoded, 'text/html')
-    const allowed = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'DIV', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'STRONG', 'B', 'EM', 'I', 'U', 'BR', 'A', 'PRE', 'CODE'])
+    const allowed = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'DIV', 'SPAN', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'STRONG', 'B', 'EM', 'I', 'U', 'BR', 'A', 'PRE', 'CODE'])
     for (const element of [...document.body.querySelectorAll('*')]) {
       if (['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'SVG', 'MATH'].includes(element.tagName)) { element.remove(); continue }
       if (!allowed.has(element.tagName)) { element.replaceWith(...element.childNodes); continue }
+      const safeStyle = document.createElement('span').style
+      const sourceStyle = (element as HTMLElement).style
+      const family = sourceStyle.fontFamily.replace(/["']/gu, '')
+      if (OFFER_FONT_FAMILIES.some(font => font.value === family)) safeStyle.fontFamily = family
+      if (OFFER_FONT_SIZES.some(size => String(size) + 'pt' === sourceStyle.fontSize)) safeStyle.fontSize = sourceStyle.fontSize
+      if (OFFER_TEXT_COLORS.some(color => {
+        const probe = document.createElement('span')
+        probe.style.color = color.value
+        return probe.style.color === sourceStyle.color
+      })) safeStyle.color = sourceStyle.color
       for (const attribute of [...element.attributes]) {
         if (element.tagName === 'A' && attribute.name === 'href' && /^(?:https?:\/\/|mailto:)/iu.test(attribute.value.trim())) continue
         element.removeAttribute(attribute.name)
       }
+      if (safeStyle.cssText) element.setAttribute('style', safeStyle.cssText)
     }
     return document.body.innerHTML
   }
@@ -110,7 +123,7 @@ export function renderOfferInvoiceFields(content: string, fields: { invoiceTitle
   )
 }
 
-/** Keeps the candidate greeting as the first block in an Offer email. */
+/** Marks the greeting without moving any existing template blocks. */
 export function pinCandidateGreeting(value: string, candidateName?: string): string {
   const html = normalizeRichHtml(value)
   const document = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html')
@@ -123,7 +136,11 @@ export function pinCandidateGreeting(value: string, candidateName?: string): str
 
   if (!greeting) firstBlock.textContent = '{{candidateName}}\uFF0C\u60A8\u597D\uFF1A'
   firstBlock.setAttribute('data-offer-role', 'candidate-greeting')
-  body.insertBefore(firstBlock, body.firstChild)
+  if (!greeting) {
+    const title = body.firstElementChild
+    if (title?.matches('h1, h2, h3')) title.after(firstBlock)
+    else body.insertBefore(firstBlock, body.firstChild)
+  }
   return body.innerHTML
 }
 

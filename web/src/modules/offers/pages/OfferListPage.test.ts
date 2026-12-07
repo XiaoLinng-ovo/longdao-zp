@@ -30,6 +30,38 @@ beforeEach(() => {
 })
 afterEach(() => { app?.unmount(); root?.remove() })
 describe('Offer creation application picker', () => {
+  it('generates custom template inputs, synchronizes repeated references and saves their values', async () => {
+    vi.mocked(listOfferTemplates).mockResolvedValue([{ id: 'custom', name: '联系方式模板', filename: 'custom.html', isActive: true, isDefault: true, createdAt: '', updatedAt: '', content: '<h1>录用通知书</h1><p>{{候选人姓名}}，您好：</p><p>联系电话：{{联系方式}}</p><p>再次联系：{{联系方式}}</p><p>联系人：{{招聘联系人}}</p>' }])
+    await mount(); button('填写 Offer').click(); await flush()
+    expect(root.querySelectorAll('input[placeholder="请输入联系方式"]')).toHaveLength(1)
+    for (const [name, value] of [['联系方式', '0571-12345678'], ['招聘联系人', '李老师']]) {
+      const field = root.querySelector<HTMLInputElement>('input[placeholder="请输入' + name + '"]')!
+      field.value = value!; field.dispatchEvent(new Event('input', { bubbles: true })); await flush()
+      expect(root.querySelector('.rich-text-content')?.textContent).toContain(value)
+      expect(root.querySelector<HTMLInputElement>('input[placeholder="请输入' + name + '"]')?.value).toBe(value)
+    }
+    const salary = [...root.querySelectorAll('.form-field')].find(field => field.querySelector('label')?.textContent === '正常月薪（元/月）')!.querySelector<HTMLInputElement>('input')!
+    salary.value = '8000'; salary.dispatchEvent(new Event('input', { bubbles: true })); await flush()
+    button('保存草稿').click(); await flush()
+    expect(createOffer).toHaveBeenCalledWith(expect.objectContaining({ templateFields: expect.objectContaining({ customFields: { 联系方式: '0571-12345678', 招聘联系人: '李老师' } }), content: expect.stringContaining('0571-12345678') }))
+  })
+  it('shows an unavailable original application instead of a blank selection and blocks saving', async () => {
+    const original = { id: 'unavailable', code: 'APP-original', candidateId: 'original-candidate', jobId: 'j', status: 'offer_approval', candidateName: '原候选人', jobTitle: '会计' }
+    vi.mocked(loadApplicationsForOffer).mockImplementation(async eligible => eligible ? [{ ...original, id: 'other-eligible', candidateName: '其他候选人' }] : [original])
+    vi.mocked(listOfferContextRows).mockResolvedValue([{ id: 'old', entityId: 'old', applicationId: original.id, candidate: original.candidateName, job: '会计', status: 'cancelled', updatedAt: '' }] as never)
+    vi.mocked(getOffer).mockResolvedValue({ offer: { id: 'old', applicationId: original.id }, version: { positionTitle: '会计', departmentId: 'dept-1', employmentType: 'full_time', compensation: { baseSalary: { amount: 8000, currency: 'CNY' } }, benefits: [], materials: [], content: '<p>{{候选人姓名}}的原条款</p>' } } as never)
+    await mount()
+    button('重新创建').click()
+    await flush()
+    const select = root.querySelector<HTMLSelectElement>('.offer-create-dialog select')!
+    expect(select.value).toBe(original.id)
+    expect(select.selectedOptions[0]?.textContent).toContain('原候选人')
+    expect(select.selectedOptions[0]?.disabled).toBe(true)
+    expect(root.textContent).toContain('原申请当前不可办理')
+    expect(root.querySelector('.rich-text-content')?.textContent).toContain('原候选人')
+    expect(button('保存草稿').disabled).toBe(true)
+    expect(createOffer).not.toHaveBeenCalled()
+  })
   it('列表修订统一进入详情编辑，不再打开独立旧弹窗', async () => {
     vi.mocked(listOfferContextRows).mockResolvedValue([{ id: 'p2-offer', entityId: 'p2-offer', candidate: '隔离候选人', job: '会计', status: 'draft', updatedAt: '' }] as never)
     await mount()

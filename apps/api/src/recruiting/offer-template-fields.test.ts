@@ -3,6 +3,15 @@ import { describe, it } from 'node:test'
 import { normalizeOfferTemplateFields, offerTemplateFieldValues } from './offer-template-fields.js'
 
 describe('Offer manual template fields', () => {
+  it('normalizes custom fields and exposes them to server-side email interpolation', () => {
+    const fields = normalizeOfferTemplateFields({ customFields: { 联系方式: ' 0571-12345678 ', 招聘联系人: '' } })!
+    assert.deepEqual(fields.customFields, { 联系方式: '0571-12345678', 招聘联系人: '' })
+    assert.equal(offerTemplateFieldValues(fields)['联系方式'], '0571-12345678')
+    assert.equal(offerTemplateFieldValues(fields)['招聘联系人'], '')
+    for (const raw of [null, [], { 联系方式: 123 }, { 联系方式: 'x'.repeat(1001) }, { candidateName: '假姓名' }]) {
+      assert.throws(() => normalizeOfferTemplateFields({ customFields: raw }), (error: any) => error.code === 'VALIDATION_ERROR' && error.status === 400)
+    }
+  })
   it('defaults salary timing from the trial duration and retains both aliases', () => {
     for (const [duration, months] of [['1', 1], ['2个月', 2], ['3月', 3], [' 3 个月 ', 3], ['0', 0], ['12', 12]] as const) {
       const values = offerTemplateFieldValues(normalizeOfferTemplateFields({ probationDuration: duration }))

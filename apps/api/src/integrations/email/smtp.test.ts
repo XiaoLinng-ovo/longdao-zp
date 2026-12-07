@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { decodePdfAttachment, renderMarkdownEmail, renderRichEmailHtml, sanitizeRichEmailHtml, updateSmtpEnvSettings } from './smtp.js'
+import { OFFER_FONT_FAMILIES, OFFER_FONT_SIZES, OFFER_TEXT_COLORS } from '@smartrecruit-pro/contracts'
 
 const original = Object.fromEntries(['SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURE', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM'].map((key) => [key, process.env[key]]))
 const temporaryPaths: string[] = []
@@ -17,6 +18,38 @@ afterEach(async () => {
 })
 
 describe('SMTP 邮件集成', () => {
+  it('round-trips every selectable font, size and color', () => {
+    for (const font of OFFER_FONT_FAMILIES) {
+      for (const size of OFFER_FONT_SIZES) {
+        for (const color of OFFER_TEXT_COLORS) {
+          const html = sanitizeRichEmailHtml('<p><span style="font-family:' + font.value + ';font-size:' + size + 'pt;color:' + color.value + '">正文</span></p>')
+          assert.ok(html.includes('font-family:' + font.value))
+          assert.ok(html.includes('font-size:' + size + 'pt'))
+          assert.ok(html.includes('color:' + color.value))
+          assert.equal(sanitizeRichEmailHtml(html), html)
+        }
+      }
+    }
+    const unsafe = sanitizeRichEmailHtml('<span style="font-size:18pt!important;color:expression(alert(1));font-family:url(x)">正文</span>')
+    assert.equal(unsafe, '正文')
+  })
+
+  it('preserves supported typography and list numbering while discarding arbitrary CSS', () => {
+    const input = '<p style="font-family:SimHei;font-size:18pt;color:#ff0000;position:fixed">标题</p><ol start="3"><li><p><u><span style="font-family:SimSun;font-size:10.5pt;color:rgb(0, 128, 0);background:url(https://example.com/track);display:none" onclick="alert(1)">材料</span></u></p></li></ol>'
+    const sanitized = sanitizeRichEmailHtml(input)
+    assert.match(sanitized, /font-family:SimHei/u)
+    assert.match(sanitized, /font-size:18pt/u)
+    assert.match(sanitized, /color:#ff0000/u)
+    assert.match(sanitized, /font-family:SimSun/u)
+    assert.match(sanitized, /font-size:10.5pt/u)
+    assert.match(sanitized, /color:rgb\(0, 128, 0\)/u)
+    assert.match(sanitized, /<ol start="3"/u)
+    assert.doesNotMatch(sanitized, /position|background|display|onclick|example.com/u)
+    assert.equal(sanitizeRichEmailHtml(sanitized), sanitized)
+    const unsupported = sanitizeRichEmailHtml('<span style="font-family:Arial;font-size:200pt;color:#123456">正文</span>')
+    assert.equal(unsupported, '正文')
+  })
+
   it('preserves reference underlines through repeated preview and SMTP rendering without trusting span styles', () => {
     const source = '<p>薪资：<strong><span data-offer-variable="baseSalary" data-offer-original="8000" onclick="alert(1)" style="color:red">8000</span></strong></p><p><span data-offer-variable="materials">1. 身份证；<br>2. 工资卡；</span></p><p><span style="text-decoration:underline">普通正文</span></p>'
     const sanitized = sanitizeRichEmailHtml(source)

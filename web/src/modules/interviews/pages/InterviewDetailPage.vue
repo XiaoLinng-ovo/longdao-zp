@@ -2,7 +2,6 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { apiClient } from '../../../shared/api'
-import PageHeader from '../../../shared/components/PageHeader.vue'
 import StatusTag from '../../../shared/components/StatusTag.vue'
 import WorkflowEventTable from '../../../shared/components/workflow/WorkflowEventTable.vue'
 import QuestionSheetDialog from '../components/QuestionSheetDialog.vue'
@@ -325,22 +324,8 @@ watch(() => route.query.openSummary, () => { void locateSummary() })
 </script>
 
 <template>
-  <PageHeader
-    title="面试详情"
-    :description="detail ? `${candidateName} · ${jobTitle}` : '查看面试安排、候选人与反馈记录'"
-  >
-    <template #meta>
-      <button
-        v-if="detail"
-        class="sheet-entry"
-        type="button"
-        title="面试问题表（角色考察点、评分区间、人工打分与阶段综合分）"
-        @click="showSheets = true"
-      >
-        <span aria-hidden="true">▤</span>
-        面试问题表
-      </button>
-    </template>
+  <div class="interview-detail-toolbar">
+    <button class="btn btn-ghost" type="button" @click="router.push('/interviews')">返回面试中心</button>
     <div class="inline-actions">
       <InterviewResponsibilities v-if="detail" :interview="detail" @saved="load" />
       <ApplicationResumeButton v-if="detail" :application-id="detail.applicationId" />
@@ -358,10 +343,9 @@ watch(() => route.query.openSummary, () => { void locateSummary() })
       <button v-if="canLead && detail && detail.status === 'scheduled'" class="btn btn-ghost" type="button" :disabled="acting" @click="openComplete">
         完成面试
       </button>
-      <button class="btn btn-ghost" type="button" @click="router.push('/interviews')">返回面试中心</button>
       <button class="btn btn-ghost" type="button" @click="load">刷新</button>
     </div>
-  </PageHeader>
+  </div>
 
   <div v-if="loading" class="loading-note">正在加载面试详情...</div>
   <div v-else-if="error" class="error-note">{{ error }}</div>
@@ -385,6 +369,8 @@ watch(() => route.query.openSummary, () => { void locateSummary() })
         </div>
       </div>
       <dl class="summary-facts">
+        <div><dt>候选人</dt><dd>{{ candidateName }}</dd></div>
+        <div><dt>应聘岗位</dt><dd>{{ jobTitle }}</dd></div>
         <div v-if="detail.outcome"><dt>面试结论</dt><dd>{{ conclusionLabel(detail.outcome) }}</dd></div>
         <div><dt>时间</dt><dd>{{ scheduleText }}</dd></div>
         <div>
@@ -603,29 +589,18 @@ watch(() => route.query.openSummary, () => { void locateSummary() })
   gap: 4px;
 }
 
-/* 低调入口：跟在标题说明下方，像「设置」一样的次级链接，不抢主操作。 */
-.sheet-entry {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-top: 9px;
-  padding: 3px 8px 3px 6px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: #94a3b8;
-  font-size: 11.5px;
-  line-height: 1.6;
+.interview-detail-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 18px;
 }
 
-.sheet-entry span {
-  font-size: 12px;
-}
-
-.sheet-entry:hover {
-  border-color: var(--border);
-  background: #f8fafc;
-  color: #475569;
+.interview-detail-toolbar > .inline-actions {
+  justify-content: flex-end;
+  margin-left: auto;
 }
 
 .interview-summary {

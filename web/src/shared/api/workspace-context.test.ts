@@ -6,6 +6,24 @@ import { getWorkspaceContext, setWorkspaceContext, WORKSPACE_CONTEXT_EVENT } fro
 const response = (data: unknown) => new Response(JSON.stringify({ ok: true, data, requestId: 'test' }), { headers: { 'content-type': 'application/json' } })
 afterEach(() => { setWorkspaceContext(undefined); vi.restoreAllMocks() })
 describe('workspace-bound API requests', () => {
+  it('binds channel capabilities, connections and login frames to the selected enterprise', async () => {
+    setWorkspaceContext('company-a', 'owner-session')
+    const fetcher = vi.fn().mockImplementation(async () => response([]))
+    const client = createApiClient({ fetcher })
+    for (const path of ['/channel-connections/capabilities', '/channel-connections', '/channel-connections/id/login/session']) {
+      await client.getJson(path, { headers: { 'x-workspace-id': 'forged-enterprise' } })
+    }
+    for (const call of fetcher.mock.calls) expect(new Headers(call[1].headers).get('x-workspace-id')).toBe('company-a')
+  })
+  it('discards a login frame response after switching accounts', async () => {
+    setWorkspaceContext('company-a', 'owner-session')
+    let finish!: (value: Response) => void
+    const fetcher = vi.fn().mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const pending = createApiClient({ fetcher }).getJson('/channel-connections/id/login/session')
+    setWorkspaceContext('company-a', 'different-session')
+    finish(response({ frame: 'private-image' }))
+    await expect(pending).rejects.toMatchObject({ code: 'WORKSPACE_CONTEXT_CHANGED' })
+  })
   it('captures tenant at dispatch and overrides caller supplied tenant assertions', async () => {
     setWorkspaceContext('company-a')
     const fetcher = vi.fn().mockResolvedValue(response([]))

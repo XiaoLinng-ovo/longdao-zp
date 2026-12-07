@@ -10,7 +10,6 @@ import { loadDepartments, type ApiDepartment } from '../../requisitions/api'
 import { deleteApplication, detachResumeImportJob } from '../../candidates/api'
 import { JOB_ACTION_LABEL, isJobActionVisible } from '../workflow'
 import { describeApiFailure } from '../../../shared/utils/errorMessage'
-import PageHeader from '../../../shared/components/PageHeader.vue'
 import PageFeedback from '../../../shared/components/workflow/PageFeedback.vue'
 import JobTable from '../components/JobTable.vue'
 import { statusLabel } from '../../../shared/utils/labels'
@@ -215,12 +214,12 @@ onMounted(async () => {
   <p v-if="route.query.notice === 'recruitment-requests-disabled'" class="muted" role="status">
     需求申请审批已停用，已为你打开岗位管理。可直接新建岗位；录用审批与 Offer 仍正常保留。
   </p>
-  <PageHeader title="岗位管理">
+  <div class="job-toolbar">
     <div class="inline-actions">
       <button class="btn btn-primary" type="button" :disabled="Boolean(actingId)" @click="openCreateJob">新建岗位</button>
       <button class="btn btn-ghost" type="button" :disabled="Boolean(actingId) || loading" @click="refresh">刷新</button>
     </div>
-  </PageHeader>
+  </div>
   <PageFeedback :feedback="feedback" :error="error" @clear-feedback="feedback = ''" @clear-error="error = ''" />
   <section v-if="relatedJob" class="job-related-records" aria-labelledby="job-related-title">
     <div class="related-heading">
@@ -293,6 +292,7 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.job-toolbar { display: flex; justify-content: flex-end; margin-bottom: 18px; }
 .job-related-records { margin-bottom: 20px; padding: 12px 0; border-bottom: 1px solid var(--border, #dce5ee); }
 .related-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .related-heading h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere; scroll-margin-top: 72px; }

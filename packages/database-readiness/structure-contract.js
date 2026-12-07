@@ -11,6 +11,9 @@ const legacyLineEndingFunctions = new Set([
   'queue_interview_transcript_postprocess_on_completion()',
   'set_updated_at()',
 ])
+// pg_dump/restore flattens the BETWEEN expansion in this audited check.
+const bindingIdCheck = "CHECK ((((length(external_job_id) >= 1) AND (length(external_job_id) <= 256)) AND (external_job_id = btrim(external_job_id))))"
+const restoredBindingIdCheck = "CHECK (((length(external_job_id) >= 1) AND (length(external_job_id) <= 256) AND (external_job_id = btrim(external_job_id))))"
 
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical)
@@ -23,7 +26,8 @@ function objectSignature(row, schema) {
   const detail = { ...row.detail }
   if (row.kind === 'relation' && Array.isArray(detail.constraints)) {
     // PostgreSQL orders constraint signatures using the database's collation.
-    detail.constraints = detail.constraints.map(canonical).map(item => JSON.stringify(item)).sort()
+    detail.constraints = detail.constraints.map(item => row.name === 'channel_job_bindings' && item.type === 'c' && item.definition === restoredBindingIdCheck
+      ? { ...item, definition: bindingIdCheck } : item).map(canonical).map(item => JSON.stringify(item)).sort()
   }
   if (schema === 'public' && row.kind === 'function' && legacyLineEndingFunctions.has(row.name) && typeof detail.source === 'string') {
     detail.source = detail.source.replaceAll('\r\n', '\n')

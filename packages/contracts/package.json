@@ -17,7 +17,7 @@
   ],
   "scripts": {
     "typecheck": "node scripts/tsc.mjs -p tsconfig.json --noEmit",
-    "test": "node scripts/tsc.mjs -p tsconfig.test-build.json && node --test dist-test/tests/workflow.test.js dist-test/tests/command-contract.test.js",
+    "test": "node scripts/tsc.mjs -p tsconfig.test-build.json && node --test dist-test/tests/workflow.test.js dist-test/tests/command-contract.test.js dist-test/tests/channel-publication.test.js dist-test/tests/offer-template-variables.test.js",
     "build": "node scripts/tsc.mjs -p tsconfig.build.json"
   },
   "devDependencies": {

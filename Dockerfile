@@ -4,6 +4,7 @@ RUN npm install --global pnpm@9.15.5
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/api/package.json ./apps/api/package.json
 COPY apps/worker/package.json ./apps/worker/package.json
+COPY apps/channel-worker/package.json ./apps/channel-worker/package.json
 COPY packages/contracts/package.json ./packages/contracts/package.json
 COPY packages/database-readiness/package.json ./packages/database-readiness/package.json
 COPY packages/enterprise-ai/package.json ./packages/enterprise-ai/package.json
@@ -26,6 +27,7 @@ COPY --from=build /app /app
 COPY db/migrations ./db/migrations
 COPY scripts/migrate-postgres.mjs ./scripts/migrate-postgres.mjs
 COPY scripts/runtime-config.mjs scripts/container-backend.mjs ./scripts/
+COPY scripts/check-channel-runtime.mjs ./scripts/
 ENV NODE_ENV=production SMARTRECRUIT_MANAGED_ENV=1
 USER node
 EXPOSE 3100 4001

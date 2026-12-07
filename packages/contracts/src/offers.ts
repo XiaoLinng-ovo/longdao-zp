@@ -1,6 +1,21 @@
 import type { EntityId, FileReference, ISODateTime, Money, VersionedDTO } from './common.js'
 import { OfferApprovalStatus, OfferStatus } from './status.js'
 
+export const OFFER_FONT_FAMILIES = [
+  { label: '宋体', value: 'SimSun' },
+  { label: '黑体', value: 'SimHei' },
+] as const
+
+export const OFFER_FONT_SIZES = [10.5, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48] as const
+
+export const OFFER_TEXT_COLORS = [
+  { label: '黑色', value: '#000000' },
+  { label: '红色', value: '#ff0000' },
+  { label: '绿色', value: '#008000' },
+  { label: '黄色', value: '#ffff00' },
+  { label: '蓝色', value: '#0000ff' },
+] as const
+
 export interface OfferDTO extends VersionedDTO {
   applicationId: EntityId
   status: OfferStatus
@@ -20,7 +35,7 @@ export interface OfferVersionDTO extends VersionedDTO {
   reportingLocation?: string
   invoiceTitle?: string
   taxNumber?: string
-  templateFields?: { reportingTime?: string; reportingDate?: string; supervisorName?: string; supervisorTitle?: string; probationDuration?: string; probationSalaryMonths?: string; formalSalaryStartMonth?: string; payday?: string }
+  templateFields?: { reportingTime?: string; reportingDate?: string; supervisorName?: string; supervisorTitle?: string; probationDuration?: string; probationSalaryMonths?: string; formalSalaryStartMonth?: string; payday?: string; customFields?: Record<string, string> }
   compensation: {
     baseSalary: Money
     probationSalary?: Money
