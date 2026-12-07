@@ -1,0 +1,20 @@
+# Add to compose.production.yml only after migration and private executor acceptance.
+# These mounts are API-only. The API receives no Docker socket or browser profile mount.
+services:
+  api:
+    environment:
+      CHANNEL_CONNECTION_MANAGEMENT: 'on'
+      CHANNEL_LOGIN_ENABLED: 'on'
+      CHANNEL_PUBLICATION_ENABLED: ${CHANNEL_PUBLICATION_ENABLED:-off}
+      CHANNEL_DESKTOP_TRANSPORT: remote
+      CHANNEL_DESKTOP_TOKEN_FILE: /run/secrets/channel-executor-token
+      CHANNEL_CREDENTIAL_KEYS_JSON_FILE: /run/secrets/channel-keys.json
+    volumes:
+      - type: bind
+        source: ${CHANNEL_EXECUTOR_TOKEN_PATH:?Set the absolute executor token file path}
+        target: /run/secrets/channel-executor-token
+        read_only: true
+      - type: bind
+        source: ${CHANNEL_CREDENTIAL_KEYS_PATH:?Set the absolute channel keyring file path}
+        target: /run/secrets/channel-keys.json
+        read_only: true

@@ -1,0 +1,2 @@
+FROM smartrecruit-desktop-login:20261207-inspection-r6@sha256:2474d5c27065301ff434ceda8e767ced89e660b9c961b6f6b216ed9bf92a70e5
+COPY --chown=root:root desktop_agent /opt/channel-desktop/desktop_agent

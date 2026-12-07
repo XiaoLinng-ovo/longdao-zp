@@ -1,0 +1,285 @@
+import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { test } from 'node:test'
+import type { ChannelConnectionScope } from '@smartrecruit-pro/contracts'
+import { ChannelCredentialCipher } from './credential-cipher.js'
+import { LocalChannelLoginService } from './login-service.js'
+import { ChannelLoginError, type ChannelLoginStore, type LoginReservation } from './login-store.js'
+import type { LoginChild } from './login-child.js'
+import { channelScopeKey } from './scope.js'
+
+const scope: ChannelConnectionScope = { organizationId: '11111111-1111-4111-8111-111111111111',
+  ownerUserId: '22222222-2222-4222-8222-222222222222', provider: 'boss', connectionId: '33333333-3333-4333-8333-333333333333' }
+function fixture(desktop = false) {
+  let now = Date.parse('2026-12-03T00:00:00Z'), active = true, pageState = 'waiting_login', failStop = false
+  let viewFailures = 0
+  let pageIssue: unknown
+  let saveFailure = false
+  const claims = new Set<string>(), calls: Array<{ method: string; data?: Record<string, unknown> }> = []
+  const finished: unknown[] = [], recovery: string[] = [], checkpoints: unknown[] = [], events: string[] = []
+  const store: ChannelLoginStore = {
+    async acquire(input, _revision, sessionId) {
+      const key = channelScopeKey(input)
+      if (claims.has(key) || claims.size >= 2) throw new ChannelLoginError(429, 'CHANNEL_LOGIN_CAPACITY', 'Full')
+      claims.add(key)
+      return { sessionId, expiresAt: new Date(now + 600_000).toISOString(), credentialRevision: 0, credentialEnvelope: null }
+    },
+    async assertActive() { if (!active) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_UNAVAILABLE', 'Unavailable') },
+    async checkpoint(_input, _id, _runtime, _revision, envelope) {
+      events.push('checkpoint')
+      checkpoints.push(envelope)
+    },
+    async finish(input, _id, _runtime, envelope) {
+      if (envelope && saveFailure) { saveFailure = false; throw new Error('Transient database failure') }
+      events.push('finish'); finished.push(envelope); claims.delete(channelScopeKey(input))
+    },
+    async recovery(_input, id) { recovery.push(id) },
+  }
+  const child: LoginChild = {
+    async request(method, data) {
+      calls.push({ method, ...(data ? { data } : {}) })
+      if (method === 'view') {
+        if (viewFailures > 0) { viewFailures--; throw new Error('Transient screenshot failure') }
+        return { state: pageState, pageIssue, frame: pageState === 'waiting_login' ? { width: 1280, height: 800, image: 'data:image/jpeg;base64,/9j/' } : null }
+      }
+      if (method === 'capture') { events.push('capture'); throw new Error('Unverified state must not be captured') }
+      if (method === 'stop') {
+        events.push('stop')
+        if (failStop) throw new Error('Unknown browser termination')
+        return { closed: true, profileArchive: data?.capture ? Buffer.from('synthetic-profile').toString('base64') : undefined,
+          storage: data?.capture ? '{"cookies":[],"origins":[]}' : null }
+      }
+      return null
+    },
+    abandon() {},
+  }
+  const cipher = new ChannelCredentialCipher(new Map([['test', randomBytes(32)]]), 'test')
+  const service = new LocalChannelLoginService(store, cipher, () => child, 2, 'chrome', () => now, desktop)
+  return { service, store, calls, claims, finished, checkpoints, events, recovery, cipher,
+    advance: (ms: number) => { now += ms }, deactivate: () => { active = false },
+    failNextView: () => { viewFailures++ },
+    failNextSave: () => { saveFailure = true },
+    setPageIssue: (value: unknown) => { pageIssue = value },
+    leaveLogin: () => { pageState = 'verification_pending' }, returnToLogin: () => { pageState = 'waiting_login' },
+    setState: (value: string) => { pageState = value }, blankPage: () => { pageState = 'page_unavailable' }, failClose: () => { failStop = true } }
+}
+test('desktop save needs no identity fields, closes first, seals a scoped profile and reopens it', async () => {
+  const f = fixture(true)
+  try {
+    const first = await f.service.start(scope, 1)
+    assert.deepEqual(f.calls[0]?.data?.binding, { ...scope, sessionId: first.sessionId, generation: 2 })
+    const result = await f.service.act(scope, first.sessionId, first.sequence,
+      { kind: 'save_session' })
+    assert.equal(result.state, 'saved'); assert.equal(result.frame, null)
+    assert.deepEqual(f.events, ['stop', 'finish'])
+    const envelope = f.finished[0] as Parameters<ChannelCredentialCipher['open']>[2]
+    const plaintext = f.cipher.open(scope, 1, envelope)
+    const profile = JSON.parse(plaintext.toString()); plaintext.fill(0)
+    assert.equal(profile.format, 'desktop-profile-v1')
+    assert.equal(profile.identity, undefined)
+    assert.equal(JSON.stringify(result).includes('synthetic'), false)
+    f.store.acquire = async (_scope, _revision, sessionId) => ({ sessionId, expiresAt: first.expiresAt, credentialRevision: 1, credentialEnvelope: envelope })
+    await f.service.start(scope, 3)
+    assert.equal(f.calls.filter(call => call.method === 'init').at(-1)?.data?.profileArchive, profile.archive)
+    assert.throws(() => f.cipher.open({ ...scope, ownerUserId: '44444444-4444-4444-8444-444444444444' }, 1, envelope))
+  } finally { await f.service.close() }
+})
+test('a transient save failure retains the encrypted snapshot and retries without reopening or recapturing', async () => {
+  const f = fixture(true)
+  try {
+    const first = await f.service.start(scope, 1); f.failNextSave()
+    assert.equal((await f.service.act(scope, first.sessionId, first.sequence,
+      { kind: 'save_session' })).state, 'save_failed')
+    assert.equal(f.claims.size, 1)
+    assert.equal((await f.service.read(scope, first.sessionId)).state, 'saved')
+    assert.equal(f.calls.filter(call => call.method === 'stop').length, 1)
+  } finally { await f.service.close() }
+})
+test('unconfirmed desktop termination never saves any profile', async () => {
+  const f = fixture(true)
+  try {
+    const first = await f.service.start(scope, 1); f.failClose()
+    assert.equal((await f.service.act(scope, first.sessionId, first.sequence,
+      { kind: 'save_session' })).state, 'recovery_required')
+    assert.equal(f.finished.length, 0); assert.equal(f.claims.size, 1)
+  } finally { await f.service.close() }
+})
+test('scope authorization, monotonic frames and stale/replayed gestures cannot drive another session', async () => {
+  const f = fixture()
+  try {
+    const first = await f.service.start(scope, 1)
+    assert.equal(first.state, 'waiting_login')
+    await assert.rejects(f.service.read({ ...scope, ownerUserId: '44444444-4444-4444-8444-444444444444' }, first.sessionId), { code: 'CHANNEL_LOGIN_NOT_FOUND' })
+    const second = await f.service.read(scope, first.sessionId)
+    assert.ok(second.sequence > first.sequence)
+    await assert.rejects(f.service.act(scope, first.sessionId, first.sequence, { kind: 'click', x: 1, y: 1 }), { code: 'CHANNEL_LOGIN_STALE' })
+    await f.service.act(scope, first.sessionId, second.sequence, { kind: 'text', text: 'SECRET' })
+    await assert.rejects(f.service.act(scope, first.sessionId, second.sequence, { kind: 'click', x: 1, y: 1 }), { code: 'CHANNEL_LOGIN_STALE' })
+    assert.equal(f.calls.filter(call => call.method === 'act').length, 1)
+  } finally { await f.service.close() }
+})
+test('capacity reservations remain bounded and idle sessions close without public ready state', async () => {
+  const f = fixture()
+  try {
+    await f.service.start(scope, 1)
+    await f.service.start({ ...scope, connectionId: '44444444-4444-4444-8444-444444444444' }, 1)
+    await assert.rejects(f.service.start({ ...scope, connectionId: '55555555-5555-4555-8555-555555555555' }, 1), { code: 'CHANNEL_LOGIN_CAPACITY' })
+    f.advance(180_001); await f.service.sweep()
+    assert.equal(f.claims.size, 2); assert.equal(f.finished.length, 0)
+    f.advance(420_000); await f.service.sweep()
+    assert.equal(f.claims.size, 0); assert.equal(f.finished.length, 2)
+  } finally { await f.service.close() }
+})
+test('unverified page navigation retains the browser and claim without capturing or saving credentials', async () => {
+  const f = fixture()
+  try {
+    const first = await f.service.start(scope, 1)
+    f.leaveLogin()
+    const final = await f.service.read(scope, first.sessionId)
+    assert.equal(final.state, 'verification_pending'); assert.equal(final.frame, null)
+    assert.equal(f.claims.size, 1)
+    assert.deepEqual(f.events, [])
+    assert.equal(f.checkpoints.length, 0)
+    assert.equal(JSON.stringify(final).includes('cookies'), false)
+  } finally { await f.service.close() }
+})
+test('pending verification continues polling and can return to a usable login frame', async () => {
+  const f = fixture()
+  try {
+    const first = await f.service.start(scope, 1)
+    f.leaveLogin()
+    const pending = await f.service.read(scope, first.sessionId)
+    const next = await f.service.read(scope, first.sessionId)
+    assert.equal(next.state, 'verification_pending'); assert.ok(next.sequence > pending.sequence)
+    f.returnToLogin()
+    const returned = await f.service.read(scope, first.sessionId)
+    assert.equal(returned.state, 'waiting_login'); assert.ok(returned.frame)
+    assert.equal(f.claims.size, 1); assert.deepEqual(f.events, [])
+  } finally { await f.service.close() }
+})
+test('cancelling pending verification closes without exporting credentials', async () => {
+  const f = fixture()
+  try {
+    const first = await f.service.start(scope, 1)
+    f.leaveLogin(); await f.service.read(scope, first.sessionId)
+    assert.equal((await f.service.stop(scope, first.sessionId)).state, 'closed')
+    assert.equal(f.claims.size, 0); assert.deepEqual(f.events, ['stop', 'finish'])
+    assert.deepEqual(f.calls.find(call => call.method === 'stop')?.data, { capture: false })
+  } finally { await f.service.close() }
+})
+test('pending verification retains capacity until the hard expiry and then cancels without saving', async () => {
+  const f = fixture()
+  try {
+    const first = await f.service.start(scope, 1)
+    f.leaveLogin()
+    await f.service.read(scope, first.sessionId)
+    f.advance(180_001); await f.service.sweep()
+    assert.equal(f.claims.size, 1); assert.deepEqual(f.events, [])
+    f.advance(420_000); await f.service.sweep()
+    assert.equal(f.claims.size, 0); assert.deepEqual(f.events, ['stop', 'finish'])
+  } finally { await f.service.close() }
+})
+test('unconfirmed cancellation of pending verification preserves the capacity reservation', async () => {
+  const f = fixture()
+  try {
+    const first = await f.service.start(scope, 1)
+    f.leaveLogin(); await f.service.read(scope, first.sessionId); f.failClose()
+    assert.equal((await f.service.stop(scope, first.sessionId)).state, 'recovery_required')
+    assert.equal(f.checkpoints.length, 0); assert.equal(f.finished.length, 0); assert.equal(f.claims.size, 1)
+    assert.deepEqual(f.events, ['stop'])
+  } finally { await f.service.close() }
+})
+test('new sessions restore only the exact scoped encrypted checkpoint', async () => {
+  const f = fixture()
+  try {
+    const envelope = f.cipher.seal(scope, 1, Buffer.from('{"cookies":[],"origins":[]}'))
+    f.store.acquire = async (_scope, _revision, id) => ({ sessionId: id, expiresAt: '2026-12-03T00:10:00Z',
+      credentialRevision: 1, credentialEnvelope: envelope })
+    const first = await f.service.start(scope, 2)
+    assert.deepEqual(f.calls.filter(call => call.method === 'init').at(-1)?.data?.storageState, { cookies: [], origins: [] })
+    f.leaveLogin()
+    assert.equal((await f.service.read(scope, first.sessionId)).state, 'verification_pending')
+    assert.deepEqual(f.events, [])
+    await assert.rejects(f.service.start({ ...scope, ownerUserId: '44444444-4444-4444-8444-444444444444' }, 2))
+  } finally { await f.service.close() }
+})
+test('blank page preserves the runtime and reservation without misreporting logout', async () => {
+  const f = fixture()
+  try {
+    const first = await f.service.start(scope, 1)
+    f.blankPage()
+    assert.equal((await f.service.read(scope, first.sessionId)).state, 'page_unavailable')
+    assert.equal(f.claims.size, 1)
+    assert.equal(f.finished.length, 0)
+    f.advance(180_001); await f.service.sweep()
+    assert.equal(f.claims.size, 1)
+  } finally { await f.service.close() }
+})
+test('only a recognized page issue is exposed, and never on a usable login frame', async () => {
+  const f = fixture()
+  try {
+    const first = await f.service.start(scope, 1)
+    f.blankPage(); f.setPageIssue('returned_to_blank')
+    assert.equal((await f.service.read(scope, first.sessionId)).pageIssue, 'returned_to_blank')
+    f.setPageIssue('https://untrusted.invalid/private-token')
+    assert.equal((await f.service.read(scope, first.sessionId)).pageIssue, undefined)
+    f.returnToLogin(); f.setPageIssue('returned_to_blank')
+    assert.equal((await f.service.read(scope, first.sessionId)).pageIssue, undefined)
+    assert.equal(f.claims.size, 1); assert.deepEqual(f.events, [])
+  } finally { await f.service.close() }
+})
+test('a failed first frame still returns the owned session for subsequent recovery', async () => {
+  const f = fixture()
+  try {
+    f.failNextView()
+    const first = await f.service.start(scope, 1)
+    assert.equal(first.state, 'page_unavailable'); assert.equal(first.frame, null)
+    assert.equal(f.claims.size, 1); assert.deepEqual(f.events, [])
+    assert.equal((await f.service.read(scope, first.sessionId)).state, 'waiting_login')
+    assert.equal(f.calls.filter(call => call.method === 'init').length, 1)
+  } finally { await f.service.close() }
+})
+test('transient frame errors during login or verification do not close or restart the browser', async () => {
+  const f = fixture()
+  try {
+    const first = await f.service.start(scope, 1)
+    for (const state of ['waiting_login', 'verification_pending']) {
+      f.setState(state); f.failNextView()
+      await assert.rejects(f.service.read(scope, first.sessionId), /Transient screenshot failure/)
+      assert.equal(f.claims.size, 1); assert.deepEqual(f.events, [])
+      assert.equal((await f.service.read(scope, first.sessionId)).state, state)
+    }
+    assert.equal(f.calls.filter(call => call.method === 'init').length, 1)
+  } finally { await f.service.close() }
+})
+test('unconfirmed browser close retains slot for recovery instead of allowing unsafe takeover', async () => {
+  const f = fixture()
+  try {
+    const first = await f.service.start(scope, 1)
+    f.failClose()
+    assert.equal((await f.service.stop(scope, first.sessionId)).state, 'recovery_required')
+    assert.equal(f.finished.length, 0); assert.equal(f.claims.size, 1); assert.equal(f.recovery.length, 1)
+    f.advance(700_000); await f.service.sweep()
+    assert.equal(f.claims.size, 1)
+    await assert.rejects(f.service.start(scope, 1), { code: 'CHANNEL_LOGIN_CAPACITY' })
+  } finally { await f.service.close() }
+})
+test('revoked membership closes existing runtime before rejecting further frames', async () => {
+  const f = fixture()
+  try {
+    const first = await f.service.start(scope, 1)
+    f.deactivate()
+    await assert.rejects(f.service.read(scope, first.sessionId), { code: 'CHANNEL_LOGIN_UNAVAILABLE' })
+    assert.equal(f.claims.size, 0)
+  } finally { await f.service.close() }
+})
+test('shutdown while admission is pending releases only the unstarted reservation', async () => {
+  const f = fixture()
+  let resolve!: (value: LoginReservation) => void
+  f.store.acquire = async () => new Promise<LoginReservation>(done => { resolve = done })
+  const pending = f.service.start(scope, 1)
+  await f.service.close()
+  resolve({ sessionId: '66666666-6666-4666-8666-666666666666', expiresAt: '2026-12-03T00:10:00Z', credentialRevision: 0, credentialEnvelope: null })
+  await assert.rejects(pending, { code: 'CHANNEL_LOGIN_DISABLED' })
+  assert.equal(f.calls.length, 0); assert.equal(f.finished.length, 1)
+})
