@@ -7,10 +7,10 @@ import type { LoginChild } from './login-child.js'
 const token = 'test-only-executor-token-'.repeat(3)
 const binding = { organizationId: '11111111-1111-4111-8111-111111111111', ownerUserId: '22222222-2222-4222-8222-222222222222',
   connectionId: '33333333-3333-4333-8333-333333333333', provider: 'boss', sessionId: '44444444-4444-4444-8444-444444444444', generation: 2 }
-async function fixture(failClose = false) {
+async function fixture(failClose = false, absent = false) {
   const calls: { method: string; data?: Record<string, unknown> }[] = []
   let now = 0, abandoned = 0
-  const broker = createDesktopBroker({ token, capacity: 1, now: () => now, createChild: () => ({
+  const broker = createDesktopBroker({ token, capacity: 1, now: () => now, confirmAbsent: async () => absent, createChild: () => ({
     async request(method, data) {
       calls.push({ method, ...(data ? { data } : {}) })
       if (method === 'stop') { if (failClose) throw Error('not terminated'); return { closed: true, profileArchive: data?.capture ? 'eA==' : undefined } }
@@ -89,4 +89,72 @@ test('a production executor rejects mutable images and unrestricted browser netw
   const options = { docker: 'must-not-run', image: 'mutable:latest', seccomp: '/trusted/seccomp.json' }
   await assert.rejects(preflightDesktop(options, true), /PRODUCTION_POLICY/)
   await assert.rejects(preflightDesktop({ ...options, image: 'sha256:' + 'a'.repeat(64), network: 'bridge', proxy: 'http://proxy:3128' }, true), /PRODUCTION_POLICY/)
+})
+test('an expired session returns its confirmed close receipt to the API sweep', async () => {
+  const f = await fixture()
+  try {
+    await f.rpc('init'); f.advance()
+    assert.deepEqual((await f.rpc('stop')).body.value, { closed: true })
+    assert.deepEqual((await f.rpc('stop')).body.value, { closed: true })
+    assert.equal(f.calls.filter(call => call.method === 'stop').length, 1)
+    assert.equal((await f.rpc('stop', { ...binding, generation: 3 })).status, 404)
+    assert.equal((await f.rpc('stop', binding, { capture: true })).status, 410)
+    assert.equal((await f.rpc('act')).status, 410)
+  } finally { await f.broker.close() }
+})
+test('executor expiry before the API sweep retains a scoped non-saving receipt', async () => {
+  const f = await fixture()
+  try {
+    await f.rpc('init'); f.advance()
+    assert.equal((await f.rpc('view')).status, 410)
+    assert.deepEqual((await f.rpc('stop')).body.value, { closed: true })
+    assert.equal((await f.rpc('stop', { ...binding, ownerUserId: '55555555-5555-4555-8555-555555555555' })).status, 404)
+  } finally { await f.broker.close() }
+})
+test('a lost stop IPC can release only a confirmed absent container and never save a profile', async () => {
+  const f = await fixture(true, true)
+  try {
+    await f.rpc('init')
+    assert.equal((await f.rpc('stop', binding, { capture: true })).status, 503)
+    assert.deepEqual((await f.rpc('stop')).body.value, { closed: true })
+    await f.rpc('release')
+    assert.equal((await f.rpc('init', { ...binding, sessionId: '66666666-6666-4666-8666-666666666666' })).status, 200)
+  } finally { await f.broker.close() }
+})
+test('expiry alone cannot release a session when termination cannot be confirmed', async () => {
+  const f = await fixture(true, false)
+  try {
+    await f.rpc('init'); f.advance()
+    assert.equal((await f.rpc('stop')).status, 410)
+    assert.equal((await f.rpc('init', { ...binding, sessionId: '66666666-6666-4666-8666-666666666666' })).status, 409)
+  } finally { await f.broker.close() }
+})
+test('concurrent expiry cleanup and API stop share the same close confirmation', async () => {
+  let now = 0, stopping!: () => void, resume!: () => void, calls = 0
+  const entered = new Promise<void>(resolve => { stopping = resolve })
+  const released = new Promise<void>(resolve => { resume = resolve })
+  const broker = createDesktopBroker({ token, now: () => now, confirmAbsent: async () => false, createChild: () => ({
+    async request(method) {
+      if (method === 'stop') { calls++; stopping(); await released; return { closed: true } }
+      return {}
+    }, abandon() {},
+  }) })
+  await new Promise<void>(resolve => broker.server.listen(0, '127.0.0.1', resolve))
+  const address = broker.server.address()
+  assert.ok(address && typeof address !== 'string')
+  const rpc = async (method: string) => fetch('http://127.0.0.1:' + address.port + '/v1/rpc', {
+    method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+    body: JSON.stringify({ method, binding, data: {} }),
+  })
+  try {
+    await rpc('init'); now = 700_000
+    const expired = rpc('view'); await entered
+    const stopped = rpc('stop')
+    await new Promise(resolve => setTimeout(resolve, 25)); resume()
+    assert.equal((await expired).status, 410)
+    const result = await stopped
+    assert.equal(result.status, 200)
+    assert.deepEqual(await result.json(), { ok: true, value: { closed: true } })
+    assert.equal(calls, 1)
+  } finally { resume(); await broker.close() }
 })

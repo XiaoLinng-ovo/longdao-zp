@@ -120,6 +120,7 @@ export function spawnDesktopLoginChild(options = desktopLoginOptions(),
       }
       throw fail()
     },
+    hasExited() { return child.exitCode !== null || child.signalCode !== null },
     abandon() { frame = undefined; child.stdin?.end(); child.unref(); rejectAll() },
   }
 }

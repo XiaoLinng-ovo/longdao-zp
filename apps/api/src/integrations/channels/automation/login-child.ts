@@ -7,6 +7,7 @@ import { ChannelLoginError } from './login-store.js'
 export interface LoginChild {
   request(method: 'init' | 'view' | 'act' | 'capture' | 'stop' | 'publication', data?: Record<string, unknown>): Promise<unknown>
   abandon(): void
+  hasExited?(): boolean
 }
 export function loginWorkerPath(): string {
   let directory = dirname(fileURLToPath(import.meta.url))

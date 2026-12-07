@@ -21,11 +21,13 @@ test('desktop bridge maps private frames and waits for a clean process exit befo
   const driver = spawnDesktopLoginChild(options, () => spawn(process.execPath, ['-e', script], { stdio: ['pipe', 'pipe', 'ignore'] }))
   try {
     await driver.request('init', { binding: { synthetic: true } })
+    assert.equal(driver.hasExited?.(), false)
     assert.equal((await driver.request('view') as { state: string }).state, 'waiting_login')
     await driver.request('act', { action: { kind: 'click', x: 1, y: 2 } })
     await assert.rejects(driver.request('act', { action: { kind: 'click', x: 1, y: 2 } }))
     await driver.request('view')
     assert.deepEqual(await driver.request('stop', { capture: true }), { closed: true, profileArchive: 'eA==' })
+    assert.equal(driver.hasExited?.(), true)
   } finally { driver.abandon() }
 })
 test('a nonzero desktop process exit never confirms profile persistence', async () => {

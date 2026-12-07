@@ -11,11 +11,19 @@ import type { LoginChild } from './login-child.js'
 import type { ChannelConnectionScope } from '@smartrecruit-pro/contracts'
 
 type Binding = ChannelConnectionScope & { sessionId: string; generation: number }
-interface Entry { binding: Binding; child: LoginChild; busy: boolean; expires: number; closed: boolean; result?: unknown }
+interface Entry { binding: Binding; child: LoginChild; busy: boolean; expires: number; closed: boolean; result?: unknown; cleanup?: Promise<void> | undefined }
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
 const hash = (value: string) => createHash('sha256').update(value).digest()
 const MAX_BODY = 6 * 1024 * 1024
 const execute = promisify(execFile)
+
+export async function confirmDesktopContainerAbsent(binding: Binding, docker = desktopLoginOptions().docker): Promise<boolean> {
+  const checked = bindingOf(binding)
+  const result = await execute(docker, ['ps', '-a', '--filter',
+    'name=^/smartrecruit-channel-' + checked.sessionId + '$', '--format', '{{.Names}}'],
+  { timeout: 15_000, maxBuffer: 1024 * 1024, windowsHide: true })
+  return result.stdout.trim() === ''
+}
 
 function bindingOf(value: unknown): Binding {
   if (!value || typeof value !== 'object') throw new Error('INVALID_BINDING')
@@ -54,24 +62,40 @@ export async function preflightDesktop(options: DesktopLoginOptions, production:
   }
 }
 
-export function createDesktopBroker({ token, capacity = 2, now = Date.now, createChild = (binding: Binding) =>
+export function createDesktopBroker({ token, capacity = 2, now = Date.now, confirmAbsent = async (binding: Binding, child: LoginChild) =>
+  child.hasExited?.() === true && await confirmDesktopContainerAbsent(binding), createChild = (binding: Binding) =>
   spawnDesktopLoginChild({ ...desktopLoginOptions(), containerName: 'smartrecruit-channel-' + binding.sessionId }) }:
-  { token: string; capacity?: number; now?: () => number; createChild?: (binding: Binding) => LoginChild }) {
+  { token: string; capacity?: number; now?: () => number; createChild?: (binding: Binding) => LoginChild;
+    confirmAbsent?: (binding: Binding, child: LoginChild) => Promise<boolean> }) {
   if (token.length < 32 || /[\s\x00-\x1f\x7f]/.test(token) || !Number.isInteger(capacity) || capacity < 1 || capacity > 8) throw new Error('CHANNEL_DESKTOP_BROKER_CONFIGURATION_INVALID')
   const entries = new Map<string, Entry>(), secret = hash('Bearer ' + token)
+  const closedBindings = new Map<string, { binding: Binding; until: number }>()
   let closing = false
-  const discard = async (entry: Entry) => {
-    if (entry.busy) return
+  const stopWithoutCapture = async (entry: Entry) => {
+    try {
+      const result = await entry.child.request('stop', { capture: false }) as { closed?: boolean }
+      if (result?.closed !== true) throw new Error('UNCONFIRMED_STOP')
+    } catch {
+      // IPC loss is not evidence; query the exact container on the Docker daemon.
+      if (!await confirmAbsent(entry.binding, entry.child)) throw new Error('UNCONFIRMED_STOP')
+    }
+    entry.closed = true; entry.result = { closed: true }
+  }
+  const discard = (entry: Entry): Promise<void> => {
+    if (entry.cleanup) return entry.cleanup
+    if (entry.busy) return Promise.resolve()
     entry.busy = true
+    entry.cleanup = (async () => {
     try {
       if (!entry.closed) {
-        const result = await entry.child.request('stop', { capture: false }) as { closed?: boolean }
-        if (result.closed !== true) throw new Error('UNCONFIRMED_STOP')
-        entry.closed = true
+        await stopWithoutCapture(entry)
       }
+      closedBindings.set(entry.binding.sessionId, { binding: entry.binding, until: now() + 120_000 })
       entry.child.abandon(); entry.result = undefined; entries.delete(entry.binding.sessionId)
     } catch { entry.child.abandon() } // Never recycle a slot without confirmed termination.
-    finally { entry.busy = false }
+    finally { entry.busy = false; entry.cleanup = undefined }
+    })()
+    return entry.cleanup
   }
   const reply = (res: ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
@@ -86,15 +110,34 @@ export function createDesktopBroker({ token, capacity = 2, now = Date.now, creat
       const data = body.data && typeof body.data === 'object' && !Array.isArray(body.data) ? body.data as Record<string, unknown> : {}
       if (!['init', 'view', 'act', 'stop', 'release', 'publication'].includes(String(method))) throw new Error('INVALID_METHOD')
       let entry = entries.get(binding.sessionId)
+      const closed = closedBindings.get(binding.sessionId)
+      if (closed && closed.until > now()) {
+        if (JSON.stringify(closed.binding) !== JSON.stringify(binding)) { reply(res, 404, { ok: false }); return }
+        if (method === 'release' || (method === 'stop' && data.capture !== true)) {
+          reply(res, 200, { ok: true, value: { closed: true } }); return
+        }
+        reply(res, 410, { ok: false }); return
+      }
       if (method === 'init') {
         if (entry || entries.size >= capacity) { reply(res, 409, { ok: false }); return }
         entry = { binding, child: createChild(binding), busy: false, expires: now() + 600_000, closed: false }
         entries.set(binding.sessionId, entry)
       }
       if (!entry || JSON.stringify(entry.binding) !== JSON.stringify(binding)) { reply(res, 404, { ok: false }); return }
+      if (entry.cleanup && method === 'stop' && data.capture !== true) {
+        await entry.cleanup
+        reply(res, entries.has(binding.sessionId) ? 503 : 200,
+          entries.has(binding.sessionId) ? { ok: false } : { ok: true, value: { closed: true } }); return
+      }
       if (entry.busy) { reply(res, 409, { ok: false }); return }
       if (method === 'release') { await discard(entry); reply(res, 200, { ok: true, value: { closed: !entries.has(binding.sessionId) } }); return }
-      if (now() >= entry.expires) { await discard(entry); reply(res, 410, { ok: false }); return }
+      if (now() >= entry.expires) {
+        await discard(entry)
+        if (method === 'stop' && data.capture !== true && !entries.has(binding.sessionId)) {
+          reply(res, 200, { ok: true, value: { closed: true } }); return
+        }
+        reply(res, 410, { ok: false }); return
+      }
       if (entry.closed) {
         if (method === 'stop') { reply(res, 200, { ok: true, value: entry.result }); return }
         reply(res, 410, { ok: false }); return
@@ -110,11 +153,19 @@ export function createDesktopBroker({ token, capacity = 2, now = Date.now, creat
           entry.closed = true; entry.result = value
         }
         reply(res, 200, { ok: true, value })
+      } catch (error) {
+        if (method !== 'stop' || data.capture === true) throw error
+        if (!await confirmAbsent(entry.binding, entry.child)) throw error
+        entry.closed = true; entry.result = { closed: true }
+        reply(res, 200, { ok: true, value: entry.result })
       } finally { entry.busy = false }
     } catch { if (!res.headersSent) reply(res, 503, { ok: false, code: 'CHANNEL_DESKTOP_UNAVAILABLE' }) }
   })
   server.maxConnections = 32; server.headersTimeout = 10_000; server.requestTimeout = 15_000; server.keepAliveTimeout = 5_000
-  const timer = setInterval(() => { for (const entry of entries.values()) if (now() >= entry.expires) void discard(entry) }, 15_000)
+  const timer = setInterval(() => {
+    for (const [id, closed] of closedBindings) if (now() >= closed.until) closedBindings.delete(id)
+    for (const entry of entries.values()) if (now() >= entry.expires) void discard(entry)
+  }, 15_000)
   timer.unref()
   return {
     server,
