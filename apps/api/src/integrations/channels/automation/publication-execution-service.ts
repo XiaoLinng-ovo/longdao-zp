@@ -1,4 +1,4 @@
-import { channelPublicationMissingFields, type ChannelConnectionScope, type ChannelLoginView, type ChannelPublicationExecution,
+import { channelPublicationMissingFields, type ChannelConnectionRecord, type ChannelConnectionScope, type ChannelLoginView, type ChannelPublicationExecution, type ChannelPublicationInspection,
   type ChannelPublicationSnapshot, type ChannelPublicationSource } from '@smartrecruit-pro/contracts'
 import { ChannelLoginError } from './login-store.js'
 import type { ChannelLoginService } from './login-service.js'
@@ -25,9 +25,56 @@ export function publicationSnapshot(value: unknown): ChannelPublicationSnapshot 
 export class ChannelPublicationExecutionService {
   constructor(private readonly scope: Omit<ChannelConnectionScope, 'connectionId'>,
     private readonly store: Pick<ChannelPublicationExecutionStore, 'create' | 'list' | 'get' | 'transition' | 'isDesktopReleased'>,
-    private readonly drafts: Pick<ChannelPublicationStore, 'list'>, private readonly login: ChannelLoginService) {}
+    private readonly drafts: Pick<ChannelPublicationStore, 'list'>, private readonly login: ChannelLoginService,
+    private readonly inspectionConnection?: (id: string) => Promise<ChannelConnectionRecord>) {}
   list(jobId: string) { return this.store.list(jobId) }
   get(jobId: string, id: string) { return this.store.get(jobId, id) }
+  async inspect(jobId: string, id: string): Promise<ChannelPublicationInspection> {
+    return (await this.inspectSession(jobId, id, false)).inspection
+  }
+  openInspection(jobId: string, id: string) { return this.inspectSession(jobId, id, true) }
+  private async inspectSession(jobId: string, id: string, interactive: boolean) {
+    const execution = await this.store.get(jobId, id)
+    if (!['unknown', 'submitted', 'published', 'pending_review'].includes(execution.state))
+      throw new ChannelLoginError(409, 'CHANNEL_PUBLICATION_INSPECTION_BLOCKED', '任务尚未完成提交阶段，不能打开另一核对会话。')
+    const title = execution.snapshot?.fields['职位名称']
+    if (!title || title.length > 100 || /[\x00-\x1f]/.test(title) || !this.inspectionConnection || !this.login.publication) throw unavailable()
+    if (!await this.store.isDesktopReleased(execution.connectionId))
+      throw new ChannelLoginError(409, 'CHANNEL_PUBLICATION_DESKTOP_BUSY', '原平台会话仍在使用，请先关闭发布任务窗口，再进行平台核对。')
+    const connection = await this.inspectionConnection(execution.connectionId)
+    if (connection.id !== execution.connectionId || connection.status === 'disabled' || connection.provider !== 'boss'
+      || connection.ownerUserId !== this.scope.ownerUserId || connection.organizationId !== this.scope.organizationId) throw unavailable()
+    const binding = this.binding(execution)
+    let session: ChannelLoginView | undefined
+    let handedOff = false
+    try {
+      session = await this.login.start(binding, connection.revision)
+      const result = await this.login.publication(binding, session.sessionId, { kind: 'inspect', title })
+      const allowed = ['not_found', 'candidates_found', 'login_required', 'unavailable']
+      if (!record(result) || !allowed.includes(String(result.state)) || !['failed', 'pending_review', 'published', 'unknown'].includes(String(result.conclusion)) || result.title !== title
+        || typeof result.reason !== 'string' || result.reason.length > 1000 || !Array.isArray(result.evidence)
+        || result.evidence.length > 20 || result.evidence.some(item => typeof item !== 'string' || item.length > 500)) throw unavailable()
+      if ((result.state === 'not_found' && result.conclusion !== 'failed')
+        || (['login_required', 'unavailable'].includes(String(result.state)) && result.conclusion !== 'unknown')) throw unavailable()
+      // The new session is evidence only. Never overwrite the original submission ledger.
+      const view = await this.login.read(binding, session.sessionId).catch(error => {
+        if (result.state !== 'unavailable' && result.state !== 'login_required') throw error
+        if (interactive) throw error
+        return { ...session!, frame: null }
+      })
+      const inspection: ChannelPublicationInspection = { state: result.state as ChannelPublicationInspection['state'], conclusion: result.conclusion as ChannelPublicationInspection['conclusion'], title, reason: result.reason,
+        evidence: result.evidence as string[], checkedAt: new Date().toISOString(), frame: view.frame }
+      handedOff = interactive && ['waiting_login', 'page_unavailable', 'verification_pending'].includes(view.state)
+      if (interactive && !handedOff) throw unavailable()
+      return { inspection, login: view, connection }
+    } finally {
+      if (session && !handedOff) {
+        const stopped = await this.login.stop(binding, session.sessionId)
+        if (stopped.state !== 'closed' && stopped.state !== 'saved')
+          throw new ChannelLoginError(503, 'CHANNEL_PUBLICATION_INSPECTION_CLEANUP', '平台核对会话未能确认关闭，请管理员检查执行器。')
+      }
+    }
+  }
   private binding(execution: ChannelPublicationExecution): ChannelConnectionScope {
     return { ...this.scope, connectionId: execution.connectionId }
   }

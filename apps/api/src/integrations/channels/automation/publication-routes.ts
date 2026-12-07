@@ -41,7 +41,7 @@ export async function handleChannelPublicationRequest(context: RequestContext, j
     : 'BOSS 发布执行未启用，当前仅可保存发布草稿，未向平台提交。' }
   if (context.url.pathname.endsWith('/submit')) throw new HttpError(503, 'CHANNEL_PUBLICATION_ADAPTER_UNAVAILABLE', submission.reason)
   try {
-    const executionPath = context.url.pathname.match(/\/channel-publications\/executions(?:\/([a-f0-9-]{36})(?:\/(prepare|confirm|close))?)?$/)
+    const executionPath = context.url.pathname.match(/\/channel-publications\/executions(?:\/([a-f0-9-]{36})(?:\/(prepare|confirm|close|inspect|inspect-platform))?)?$/)
     if (executionPath) {
       if (!executions) throw new HttpError(503, 'CHANNEL_PUBLICATION_ADAPTER_UNAVAILABLE', submission.reason)
       const [, id, action] = executionPath
@@ -50,6 +50,10 @@ export async function handleChannelPublicationRequest(context: RequestContext, j
       if (context.req.method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 GET 和 POST')
       const body = await readJson(context)
       if (!id) { sendSuccess(context, await executions.start(source, body)); return }
+      if (action === 'inspect' || action === 'inspect-platform') {
+        if (Object.keys(body).length) throw new ChannelPublicationError('CHANNEL_PUBLICATION_INPUT_INVALID')
+        sendSuccess(context, action === 'inspect-platform' ? await executions.openInspection(job.id, id) : await executions.inspect(job.id, id)); return
+      }
       const keys = action === 'confirm' ? ['expectedRevision', 'digest'] : ['expectedRevision']
       if (!action || Object.keys(body).length !== keys.length || keys.some(key => !Object.hasOwn(body, key))
         || !Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 1) throw new ChannelPublicationError('CHANNEL_PUBLICATION_INPUT_INVALID')

@@ -24,6 +24,38 @@ class Node:
 
 
 class AccessibilityTests(unittest.TestCase):
+    def test_actual_boss_login_page_is_detected_with_multiple_markers(self):
+        ui = self.ui([Node("static", "验证码登录/注册"), Node("link", "APP扫码登录"),
+                      Node("push button", "登录/注册")])
+        self.assertTrue(BossAccessibility.has_verification(ui))
+
+    def test_each_login_and_challenge_marker_is_detected(self):
+        for label in ("手机号登录", "扫码登录", "验证码登录/注册", "APP扫码登录", "登录/注册",
+                      "微信登录/注册", "安全验证", "请完成安全验证", "滑动验证"):
+            with self.subTest(label=label):
+                self.assertTrue(BossAccessibility.has_verification(self.ui([Node("static", label)])))
+
+    def test_authenticated_navigation_and_partial_text_are_not_login_markers(self):
+        ui = self.ui([Node("link", "职位管理"), Node("link", "推荐牛人"),
+                      Node("static", "负责登录/注册流程的开发")])
+        self.assertFalse(BossAccessibility.has_verification(ui))
+
+    def test_non_showing_login_marker_is_ignored(self):
+        node = Node("static", "验证码登录/注册")
+        node.getState = lambda: SimpleNamespace(contains=lambda state: state == "visible")
+        self.assertFalse(BossAccessibility.has_verification(self.ui([node])))
+
+    def test_login_page_pauses_before_waiting_or_using_underlying_navigation(self):
+        for nodes in ([Node("static", "验证码登录/注册")],
+                      [Node("static", "验证码登录/注册"), Node("link", "职位管理")]):
+            ui = self.ui(nodes)
+            ui.check = lambda: None
+            ui.has_verification = lambda: BossAccessibility.has_verification(ui)
+            with patch("desktop_agent.accessibility.time.sleep") as sleep:
+                with self.assertRaisesRegex(PublicationPause, "完成登录或验证"):
+                    ui.wait_control(("职位管理",), ("link",))
+                sleep.assert_not_called()
+
     def test_icon_font_prefix_is_removed_only_for_control_matching(self):
         self.assertEqual(control_name("\ue161 发布职位"), "发布职位")
         self.assertEqual(control_name("取消发布职位"), "取消发布职位")

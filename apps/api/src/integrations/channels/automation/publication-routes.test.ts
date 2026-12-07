@@ -7,6 +7,7 @@ import { compose } from '../../../http.js'
 import { requestIdMiddleware } from '../../../middleware.js'
 import { channelPublicationSource, handleChannelPublicationRequest, type PublicationJob } from './publication-routes.js'
 import { ChannelPublicationError } from './publication-store.js'
+import type { ChannelPublicationExecutionService } from './publication-execution-service.js'
 
 const organizationId = '11111111-1111-4111-8111-111111111111', owner = '22222222-2222-4222-8222-222222222222'
 const jobId = '33333333-3333-4333-8333-333333333333', connectionId = '44444444-4444-4444-8444-444444444444'
@@ -15,6 +16,7 @@ const original: PublicationJob = { id: jobId, title: '招聘专员', location: '
 let job = structuredClone(original), enabled = true, authenticated = true, workspace: string | undefined = organizationId
 let saves = 0, constructions = 0, failure = false
 let listed: unknown[] = []
+let executions: ChannelPublicationExecutionService | undefined
 const factory = (organization: string, user: string) => {
   constructions++; assert.equal(organization, organizationId); assert.equal(user, owner)
   return {
@@ -30,7 +32,7 @@ const factory = (organization: string, user: string) => {
 const pipeline = compose([errorMiddleware, requestIdMiddleware, async (context) => {
   if (authenticated) context.auth = { sessionId: 'session', method: 'session', user: { id: owner, name: 'HR', email: 'test@example.invalid',
     departmentId: '', role: 'recruiter', ...(workspace ? { workspaceId: workspace } : {}) } }
-  await handleChannelPublicationRequest(context, job, factory, enabled)
+  await handleChannelPublicationRequest(context, job, factory, enabled, executions)
 }])
 const server = createServer((req, res) => { void pipeline({ req, res, config: loadConfig(), requestId: '', auth: undefined,
   url: new URL(req.url!, 'http://localhost') }, async () => undefined) })
@@ -86,7 +88,8 @@ test('preserves both explicit assistant choices in saves and subsequent workspac
 test('keeps all four recruitment choices distinct and rejects title overrides or unrecognized assistant policy', async () => {
   for (const recruitmentType of ['social_full_time', 'campus_graduate', 'internship', 'part_time']) {
     const experience = recruitmentType === 'campus_graduate' || recruitmentType === 'internship' ? 'graduate' : input().content.experience
-    const response = await request({ ...input(), content: { ...input().content, recruitmentType, experience } })
+    const salaryMonths = recruitmentType === 'social_full_time' || recruitmentType === 'campus_graduate' ? 12 : null
+    const response = await request({ ...input(), content: { ...input().content, recruitmentType, experience, salaryMonths } })
     assert.equal(response.status, 200)
     assert.equal((await response.json()).data.content.recruitmentType, recruitmentType)
   }
@@ -97,6 +100,39 @@ test('keeps all four recruitment choices distinct and rejects title overrides or
     assert.equal((await request({ ...input(), content: { ...input().content, ...changes } })).status, 400)
   }
   assert.equal(saves, count)
+})
+test('inspection route accepts only an empty POST and returns platform evidence without saving drafts', async () => {
+  let inspections = 0
+  executions = { async inspect(id: string, executionId: string) {
+    assert.equal(id, jobId); assert.equal(executionId, connectionId); inspections++
+    return { state: 'not_found', title: original.title, evidence: ['No data'], frame: null }
+  } } as unknown as ChannelPublicationExecutionService
+  const count = saves, suffix = '/executions/' + connectionId + '/inspect'
+  try {
+    const response = await request({}, suffix)
+    assert.equal(response.status, 200); assert.equal((await response.json()).data.state, 'not_found')
+    assert.equal((await request({ title: 'override' }, suffix)).status, 400)
+    assert.equal((await request(undefined, suffix)).status, 405)
+    assert.equal((await request({}, suffix + '?owner=other')).status, 400)
+    assert.equal(inspections, 1); assert.equal(saves, count)
+  } finally { executions = undefined }
+})
+test('interactive inspection route accepts no caller-supplied session, scope or title', async () => {
+  let calls = 0
+  executions = { async openInspection(id: string, executionId: string) {
+    assert.equal(id, jobId); assert.equal(executionId, connectionId); calls++
+    return { inspection: { state: 'not_found' }, login: { sessionId: 'owned-session' } }
+  } } as unknown as ChannelPublicationExecutionService
+  const count = saves, suffix = '/executions/' + connectionId + '/inspect-platform'
+  try {
+    const response = await request({}, suffix)
+    assert.equal(response.status, 200); assert.equal((await response.json()).data.login.sessionId, 'owned-session')
+    for (const body of [{ title: 'override' }, { sessionId: 'other' }, { ownerUserId: owner }])
+      assert.equal((await request(body, suffix)).status, 400)
+    assert.equal((await request(undefined, suffix)).status, 405)
+    assert.equal((await request({}, suffix + '?owner=other')).status, 400)
+    assert.equal(calls, 1); assert.equal(saves, count)
+  } finally { executions = undefined }
 })
 test('old draft reads require an explicit recruitment choice and use the current job title', async () => {
   const { recruitmentType, phoneExchangeAssistant, ...legacy } = input().content

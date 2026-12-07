@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
-import { ArrowLeft, LoaderCircle, RefreshCw, Save, Send, X } from '@lucide/vue'
+import { ArrowLeft, Eye, LoaderCircle, RefreshCw, Save, Send, X } from '@lucide/vue'
 import { CHANNEL_PUBLICATION_RECRUITMENT_TYPES, CHANNEL_PUBLICATION_EXPERIENCE_LABELS, CHANNEL_PUBLICATION_EXPERIENCE_RULES, CHANNEL_PART_TIME_SETTLEMENTS, CHANNEL_PART_TIME_UNITS, CHANNEL_PART_TIME_DURATIONS, CHANNEL_PART_TIME_PERIODS, CHANNEL_PART_TIME_DAYS, CHANNEL_PART_TIME_SHIFTS, channelPublicationExperienceAllowed, channelPublicationMissingFields, emptyChannelPublicationDetails, parseChannelPublicationContent, type ChannelConnectionRecord, type ChannelLoginView, type ChannelPublicationContent, type ChannelPublicationExecution, type ChannelPublicationWorkspace } from '@smartrecruit-pro/contracts'
 import PageHeader from '../../../shared/components/PageHeader.vue'
 import { describeApiFailure } from '../../../shared/utils/errorMessage'
@@ -10,6 +10,7 @@ import { authSession } from '../../auth/session'
 import { listPersonalConnections, readPersonalLogin } from '../api'
 import { getPublicationExecution, getPublicationWorkspace, savePublicationDraft, startPublicationExecution } from '../publication-api'
 import ChannelLoginDialog from '../components/ChannelLoginDialog.vue'
+import ChannelPublicationStatusDialog from '../components/ChannelPublicationStatusDialog.vue'
 
 const route = useRoute(), router = useRouter()
 const workspace = ref<ChannelPublicationWorkspace | null>(null)
@@ -20,6 +21,7 @@ const sourceHash = ref('')
 const loading = ref(false), saving = ref(false), error = ref(''), notice = ref('')
 const baseline = ref('')
 const launching = ref(false)
+const statusOpen = ref(false)
 const publication = ref<{ jobId: string; execution: ChannelPublicationExecution; login: ChannelLoginView | null; autoPrepare?: boolean } | null>(null)
 const publicationConnection = ref<ChannelConnectionRecord | null>(null)
 let generation = 0
@@ -173,7 +175,8 @@ async function openExecution(resume = false) {
   finally { launching.value = false }
 }
 function closeExecution() { publication.value = null; publicationConnection.value = null; void reload(false) }
-watch(scope, () => { saving.value = false; publication.value = null; publicationConnection.value = null; void reload(false) }, { immediate: true, flush: 'sync' })
+watch(selectedId, () => { statusOpen.value = false })
+watch(scope, () => { saving.value = false; statusOpen.value = false; publication.value = null; publicationConnection.value = null; void reload(false) }, { immediate: true, flush: 'sync' })
 onBeforeRouteLeave(() => !saving.value && !launching.value && !publication.value && mayDiscard())
 onBeforeUnmount(() => { generation++ })
 </script>
@@ -277,10 +280,12 @@ onBeforeUnmount(() => { generation++ })
           <button type="submit" class="btn btn-primary" :disabled="!canSave"><Save :size="16" />{{ saving ? '保存中...' : '保存草稿' }}</button>
           <button v-if="existingExecution" type="button" class="btn btn-ghost" :disabled="launching" @click="openExecution(true)"><Send :size="16" />查看发布任务</button>
           <button v-else type="button" class="btn btn-ghost" :disabled="!canStart" :title="dirty ? '请先保存草稿' : workspace.submission.reason" @click="openExecution()"><Send :size="16" />{{ launching ? '正在打开平台...' : '提交到 BOSS' }}</button>
+          <button v-if="existingExecution && selected" type="button" class="btn btn-ghost" :disabled="launching || !!publication" @click="statusOpen = true"><Eye :size="16" />查看当前状态</button>
         </footer>
       </form>
     </template>
     <ChannelLoginDialog v-if="publication && publicationConnection" :connection="publicationConnection" :publication="publication" @closed="closeExecution" />
+    <ChannelPublicationStatusDialog v-if="statusOpen && existingExecution && selected" :key="existingExecution.id" :job-id="jobId" :connection-id="selected.id" :label="selected.label" :execution="existingExecution" @closed="statusOpen = false" />
   </main>
 </template>
 

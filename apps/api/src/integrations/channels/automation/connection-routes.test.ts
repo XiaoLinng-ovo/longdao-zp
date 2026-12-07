@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { after, before, test } from 'node:test'
-import type { ChannelConnectionRecord } from '@smartrecruit-pro/contracts'
+import type { BrowserChannelProvider, ChannelConnectionRecord } from '@smartrecruit-pro/contracts'
 import { loadConfig } from '../../../config.js'
 import { errorMiddleware } from '../../../error-middleware.js'
 import { compose, type Middleware } from '../../../http.js'
@@ -16,6 +16,7 @@ const ownerUserId = '22222222-2222-4222-8222-222222222222'
 const connectionId = '33333333-3333-4333-8333-333333333333'
 const otherId = '44444444-4444-4444-8444-444444444444'
 let enabled = true, authenticated = true, workspace: string | undefined = organizationId
+let allowedProviders: BrowserChannelProvider[] = ['boss']
 let calls = 0
 let login: ChannelLoginService | undefined
 let current: ChannelConnectionRecord
@@ -54,7 +55,7 @@ const authenticate: Middleware = async (context, next) => {
   await next()
 }
 const pipeline = compose([errorMiddleware, requestIdMiddleware, authenticate, createWorkspaceContextMiddleware(true),
-  context => handleChannelConnectionRequest(context, factory, enabled, login)])
+  context => handleChannelConnectionRequest(context, factory, enabled, login, false, allowedProviders)])
 const server = createServer((req, res) => {
   void pipeline({ req, res, config: loadConfig(), requestId: '', auth: undefined, url: new URL(req.url!, 'http://localhost') }, async () => undefined)
 })
@@ -117,7 +118,7 @@ test('create/list/detail/actions use only authenticated scope, redact internal p
   assert.equal((await request(`/${connectionId}/disable`, 'POST', { expectedRevision: current.revision })).status, 409)
 })
 test('rejects mass assignment, unsupported providers, invalid identifiers and ambiguous pagination', async () => {
-  for (const body of [{ provider: 'liepin', label: 'HR' }, { provider: 'boss', label: ' ' },
+  for (const body of [{ provider: 'unknown', label: 'HR' }, { provider: 'boss', label: ' ' },
     { provider: 'boss', label: 'HR', organizationId: otherId }, { provider: 'boss', label: 'HR', status: 'ready_idle' },
     { provider: 'boss', label: 'HR', automationEnabled: true }]) {
     assert.equal((await request('', 'POST', body)).status, 400)
@@ -131,6 +132,22 @@ test('rejects mass assignment, unsupported providers, invalid identifiers and am
   }
   assert.equal((await request('', 'DELETE')).status, 405)
   assert.equal((await request(`/${connectionId}/login`, 'POST', {})).status, 503)
+})
+
+test('enabled platforms can be selected without API credentials; disabled platforms are rejected', async () => {
+  allowedProviders = ['liepin', '51job']
+  try {
+    assert.deepEqual((await (await request('/capabilities')).json()).data.providers, ['liepin', '51job'])
+    for (const provider of allowedProviders) {
+      const response = await request('', 'POST', { provider, label: 'HR' })
+      assert.equal(response.status, 201)
+      assert.equal((await response.json()).data.provider, provider)
+    }
+    assert.equal((await request('', 'POST', { provider: 'boss', label: 'HR' })).status, 403)
+    allowedProviders = []
+    assert.equal((await request()).status, 200)
+    assert.equal((await request('/' + connectionId + '/enable', 'POST', { expectedRevision: 1 })).status, 403)
+  } finally { allowedProviders = ['boss']; current = record() }
 })
 
 test('login API binds authenticated scope and validates gesture/sequence before calling a private runtime', async () => {

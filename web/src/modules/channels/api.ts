@@ -1,4 +1,4 @@
-import type { ChannelConnectionCapabilities, ChannelConnectionPage, ChannelConnectionRecord, ChannelLoginAction, ChannelLoginView } from '@smartrecruit-pro/contracts'
+import type { BrowserChannelProvider, ChannelConnectionCapabilities, ChannelConnectionPage, ChannelConnectionRecord, ChannelLoginAction, ChannelLoginView } from '@smartrecruit-pro/contracts'
 import { apiClient } from '../../shared/api'
 
 const path = '/channel-connections'
@@ -10,8 +10,8 @@ export async function listPersonalConnections(after?: string): Promise<ChannelCo
   if (after) query.set('after', after)
   return (await apiClient.getJson<ChannelConnectionPage>(`${path}?${query}`)).data
 }
-export async function createPersonalConnection(label: string): Promise<ChannelConnectionRecord> {
-  return (await apiClient.postJson<ChannelConnectionRecord>(path, { provider: 'boss', label })).data
+export async function createPersonalConnection(label: string, provider: BrowserChannelProvider): Promise<ChannelConnectionRecord> {
+  return (await apiClient.postJson<ChannelConnectionRecord>(path, { provider, label })).data
 }
 export async function renamePersonalConnection(id: string, expectedRevision: number, label: string): Promise<ChannelConnectionRecord> {
   return (await apiClient.patchJson<ChannelConnectionRecord>(`${path}/${encodeURIComponent(id)}`, { expectedRevision, label })).data

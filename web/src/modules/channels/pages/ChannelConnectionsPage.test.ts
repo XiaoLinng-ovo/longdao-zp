@@ -90,10 +90,30 @@ describe('personal recruitment channel management', () => {
     api.createPersonalConnection.mockReturnValue(pending.promise)
     await submit(); await submit()
     expect(api.createPersonalConnection).toHaveBeenCalledTimes(1)
-    expect(api.createPersonalConnection).toHaveBeenCalledWith('广州招聘')
+    expect(api.createPersonalConnection).toHaveBeenCalledWith('广州招聘', 'boss')
     pending.resolve(connection()); await flush()
     expect(root.querySelector('dialog[open]')).toBeNull()
     expect(root.textContent).toContain('连接已创建，等待登录验证')
+  })
+  it('offers only enabled platforms and sends the selected provider', async () => {
+    api.getConnectionCapabilities.mockResolvedValue({ ...capabilities, providers: ['liepin', '51job'] })
+    mount(); await flush()
+    button('添加连接').click(); await flush()
+    const select = root.querySelector<HTMLSelectElement>('#channel-connection-provider')!
+    expect([...select.options].map(option => option.value)).toEqual(['liepin', '51job'])
+    select.value = '51job'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    await setLabel('杭州招聘')
+    api.createPersonalConnection.mockResolvedValue(connection({ provider: '51job' }))
+    await submit()
+    expect(api.createPersonalConnection).toHaveBeenCalledWith('杭州招聘', '51job')
+  })
+  it('retains existing connections but blocks creation when no platform is enabled', async () => {
+    api.getConnectionCapabilities.mockResolvedValue({ ...capabilities, providers: [] })
+    mount(); await flush()
+    expect(button('添加连接').disabled).toBe(true)
+    expect(root.textContent).toContain('管理员尚未启用招聘渠道')
+    expect(root.textContent).toContain('上海招聘账号')
   })
   it('uses a snapshot revision for edits and preserves input and error on conflicts', async () => {
     mount(); await flush()
@@ -130,10 +150,17 @@ describe('personal recruitment channel management', () => {
     expect(api.listPersonalConnections).toHaveBeenLastCalledWith('cursor-1')
     expect(root.querySelectorAll('tbody tr')).toHaveLength(2)
   })
-  it('shows a saved session without adding an internal identity verification requirement', async () => {
+  it('does not present saved browser data as a verified platform login', async () => {
     api.listPersonalConnections.mockResolvedValue({ items: [connection({ status: 'session_saved' })], nextCursor: null })
     mount(); await flush()
-    expect(root.querySelector('.channel-status')!.textContent).toBe('登录已保存')
+    expect(root.querySelector('.channel-status')!.textContent).toBe('资料已保存，登录待验证')
+  })
+  it('keeps platform verification distinct from a verified login', async () => {
+    api.listPersonalConnections.mockResolvedValue({ items: [connection({ status: 'needs_verification' }),
+      connection({ id: 'verified', status: 'ready_idle' })], nextCursor: null })
+    mount(); await flush()
+    expect([...root.querySelectorAll('.channel-status')].map(node => node.textContent))
+      .toEqual(['需在平台登录或验证', '已登录'])
   })
   it('does not render a previous workspace response after a workspace switch', async () => {
     const pending = deferred<{ items: ChannelConnectionRecord[]; nextCursor: null }>()

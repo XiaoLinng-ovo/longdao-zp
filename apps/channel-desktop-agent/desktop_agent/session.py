@@ -93,8 +93,34 @@ class DesktopSession:
             raise AgentError("DESKTOP_SESSION_INACTIVE")
         if method == "publication":
             command = request["command"]
-            if not isinstance(command, dict) or command.get("kind") not in ("prepare", "submit"):
+            if not isinstance(command, dict) or command.get("kind") not in ("prepare", "submit", "inspect"):
                 raise AgentError("PUBLICATION_COMMAND_INVALID")
+            if command['kind'] == 'inspect':
+                exact(command, ('kind', 'title'))
+                if self.publication is not None or self.pointer_deadline is not None:
+                    raise AgentError('PUBLICATION_INSPECTION_REQUIRES_FRESH_SESSION')
+                self.frame = None
+                self.sequence += 1
+                from .publication_inspection import BossPublicationInspection
+                from .publication import PublicationPause
+                try:
+                    return BossPublicationInspection(self.backend.browser.pid,
+                        lambda: self.state == 'active' and self.clock() < self.expires, self.backend.paste_text).inspect(command['title'])
+                except PublicationPause as error:
+                    return {'state': 'unavailable', 'conclusion': 'unknown', 'reason': error.reason, 'title': command['title'], 'evidence': []}
+                except Exception as error:
+                    import json
+                    import sys
+                    import traceback
+                    from pathlib import Path
+                    # Log locations only; platform text, URLs and credentials never enter diagnostics.
+                    print(json.dumps({'inspectionError': type(error).__name__, 'locations': [
+                        {'file': Path(frame.filename).name, 'line': frame.lineno, 'function': frame.name}
+                        for frame in traceback.extract_tb(error.__traceback__)]}), file=sys.stderr, flush=True)
+                    last = traceback.extract_tb(error.__traceback__)[-1]
+                    location = Path(last.filename).name + ':' + str(last.lineno)
+                    return {'state': 'unavailable', 'conclusion': 'unknown', 'reason': '平台核对执行器异常（' + type(error).__name__ + '，' + location + '），未执行发布，请管理员检查执行器日志。',
+                            'title': command['title'], 'evidence': []}
             exact(command, ("kind", "content") if command["kind"] == "prepare" else ("kind", "digest"))
             if self.pointer_deadline is not None:
                 raise AgentError("DESKTOP_POINTER_STATE_INVALID")

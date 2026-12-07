@@ -70,16 +70,17 @@ describe('ChannelIntegrationSettings', () => {
     expect(root.textContent).toContain('BOSS直聘')
     expect(root.textContent).toContain('猎聘')
     expect(root.textContent).toContain('前程无忧')
-    expect(root.textContent).toContain('公司官网')
-    expect(root.querySelector('input[type="password"]')).not.toBeNull()
+    expect(root.textContent).not.toContain('公司官网')
+    expect(root.querySelector('input[type="password"]')).toBeNull()
+    expect(root.querySelectorAll('input[type="checkbox"]')).toHaveLength(3)
 
     const save = [...root.querySelectorAll('button')].find((button) => button.textContent === '保存渠道配置')!
     save.click()
     await flush()
-    expect(mockedUpdate).toHaveBeenCalled()
+    expect(mockedUpdate).toHaveBeenCalledWith({ CHANNEL_BOSS_ENABLED: 'false' })
   })
 
-  it('shows the connector test result without treating unimplemented platforms as connected', async () => {
+  it('toggles channel availability without requiring or changing API credentials', async () => {
     mockedGet.mockResolvedValue(settings)
     mockedTest.mockResolvedValue({ status: 'not_implemented', message: '平台官方协议适配器需在取得接口文档后接入' })
     root = document.createElement('div')
@@ -88,11 +89,17 @@ describe('ChannelIntegrationSettings', () => {
     app.mount(root)
     await flush()
 
-    const test = [...root.querySelectorAll('button')].find((button) => button.textContent === '测试连接')!
-    test.click()
+    mockedUpdate.mockResolvedValue(settings)
+    const toggle = root.querySelector<HTMLInputElement>('input[type="checkbox"]')!
+    toggle.checked = true
+    toggle.dispatchEvent(new Event('change', { bubbles: true }))
+    await flush()
+    const save = [...root.querySelectorAll('button')].find(button => button.textContent === '保存渠道配置')!
+    save.click()
     await flush()
 
-    expect(root.textContent).toContain('平台官方协议适配器需在取得接口文档后接入')
-    expect(root.textContent).not.toContain('连接正常')
+    expect(mockedUpdate).toHaveBeenCalledWith({ CHANNEL_BOSS_ENABLED: 'true' })
+    expect(mockedTest).not.toHaveBeenCalled()
+    expect(root.textContent).not.toContain('测试连接')
   })
 })

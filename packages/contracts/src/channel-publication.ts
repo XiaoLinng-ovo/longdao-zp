@@ -93,6 +93,22 @@ export interface ChannelPublicationExecution {
   updatedAt: string
 }
 
+export interface ChannelPublicationInspection {
+  state: 'not_found' | 'candidates_found' | 'login_required' | 'unavailable'
+  conclusion: 'failed' | 'pending_review' | 'published' | 'unknown'
+  title: string
+  reason: string
+  evidence: string[]
+  checkedAt: string
+  frame: import('./channel-automation.js').ChannelLoginView['frame']
+}
+
+export interface ChannelPublicationInspectionSession {
+  inspection: ChannelPublicationInspection
+  login: import('./channel-automation.js').ChannelLoginView
+  connection: import('./channel-automation.js').ChannelConnectionRecord
+}
+
 export interface SaveChannelPublicationDraft {
   connectionId: string
   expectedRevision: number

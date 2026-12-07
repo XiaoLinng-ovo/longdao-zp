@@ -1,5 +1,5 @@
 import { BillingSandboxService } from './platform/billing-sandbox.js';
-import { offerSalaryVariables } from '@smartrecruit-pro/contracts';
+import { offerSalaryVariables, type BrowserChannelProvider } from '@smartrecruit-pro/contracts';
 import { assertPlatformWriteSecurity } from './platform/access.js';
 import { AiUsageService, usageKey } from './platform/ai-usage.js';
 import { parseUsageFilters } from './platform/ai-usage-diagnostics.js';
@@ -804,9 +804,11 @@ const routeMiddleware: Middleware = async (context, next) => {
     const tenantAiEnv = () => enterpriseAi.runtimeEnv(auth.user.workspaceId);
     if (path === '/api/v1/channel-connections' || path.startsWith('/api/v1/channel-connections/')) {
       requireRole(auth, ENTERPRISE_USER_ROLES);
+      const channelSettings = await adminService.getChannelSettings();
+      const allowedProviders = (['boss', 'liepin', '51job'] as BrowserChannelProvider[]).filter(provider => channelSettings[provider].enabled);
       await handleChannelConnectionRequest(context,
         (organizationId, ownerUserId) => new ChannelFoundationStore(pool, organizationId, ownerUserId),
-        channelManagementEnabled, channelLogin, publicationFlag === 'on');
+        usePostgres, channelLogin, publicationFlag === 'on', allowedProviders);
       return;
     }
     const isWorkspaceAdmin = async () => {
@@ -2033,14 +2035,17 @@ const routeMiddleware: Middleware = async (context, next) => {
       const id = jobMatch[1]!; const suffix = jobMatch[2] ?? '';
       const job = await recruiting.getJob(id); assertDepartmentScope(auth, job.departmentId);
       if (suffix === 'channel-publications' || suffix === 'channel-publications/submit'
-        || /^channel-publications\/executions(?:\/[a-f0-9-]{36}(?:\/(?:prepare|confirm|close))?)?$/.test(suffix)) {
+        || /^channel-publications\/executions(?:\/[a-f0-9-]{36}(?:\/(?:prepare|confirm|close|inspect|inspect-platform))?)?$/.test(suffix)) {
         requireRole(auth, JOB_WRITE_ROLES);
+        if ((suffix.endsWith('/inspect') || suffix.endsWith('/inspect-platform')) && !(await adminService.getChannelSettings()).boss.enabled)
+          throw new HttpError(403, 'CHANNEL_PROVIDER_DISABLED', '管理员已停用该招聘渠道');
         await handleChannelPublicationRequest(context, job,
           (organizationId, ownerUserId) => new ChannelPublicationStore(pool, organizationId, ownerUserId),
           usePostgres && channelManagementEnabled, publicationFlag === 'on' && channelLogin
             ? new ChannelPublicationExecutionService({ organizationId: auth.user.workspaceId!, ownerUserId: auth.user.id, provider: 'boss' },
               new ChannelPublicationExecutionStore(pool, auth.user.workspaceId!, auth.user.id),
-              new ChannelPublicationStore(pool, auth.user.workspaceId!, auth.user.id), channelLogin) : undefined);
+              new ChannelPublicationStore(pool, auth.user.workspaceId!, auth.user.id), channelLogin,
+              id => new ChannelFoundationStore(pool, auth.user.workspaceId!, auth.user.id).getConnection(id)) : undefined);
         return;
       }
       if (!suffix && method === 'GET') { setVersionEtag(context, job.version); sendSuccess(context, job); return; }

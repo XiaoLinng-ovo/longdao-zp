@@ -33,7 +33,7 @@ function publicConnection(record: ChannelConnectionRecord): ChannelConnectionRec
 // Scope is obtained from auth, never from body/query or a browser runtime identifier.
 export async function handleChannelConnectionRequest(context: RequestContext,
   createStore: (organizationId: string, ownerUserId: string) => PersonalConnectionStore,
-  enabled: boolean, login?: ChannelLoginService, publicationEnabled = false): Promise<void> {
+  enabled: boolean, login?: ChannelLoginService, publicationEnabled = false, allowedProviders: readonly BrowserChannelProvider[] = ['boss']): Promise<void> {
   const auth = context.auth
   if (!auth) throw new HttpError(401, 'AUTHENTICATION_REQUIRED', '请先登录')
   if (!auth.user.workspaceId) throw new HttpError(409, 'WORKSPACE_REQUIRED', '请先选择企业')
@@ -41,8 +41,8 @@ export async function handleChannelConnectionRequest(context: RequestContext,
   const method = context.req.method
   context.res.setHeader('cache-control', 'private, no-store')
   if (path === `${prefix}/capabilities` && method === 'GET') {
-    const capabilities: ChannelConnectionCapabilities = { managementEnabled: enabled, loginEnabled: enabled && !!login,
-      publishingEnabled: enabled && !!login?.publication && publicationEnabled, messagingEnabled: false, providers: enabled ? ['boss'] : [] }
+    const capabilities: ChannelConnectionCapabilities = { managementEnabled: enabled, loginEnabled: enabled && allowedProviders.includes('boss') && !!login,
+      publishingEnabled: enabled && allowedProviders.includes('boss') && !!login?.publication && publicationEnabled, messagingEnabled: false, providers: enabled ? [...allowedProviders] : [] }
     sendSuccess(context, capabilities)
     return
   }
@@ -56,6 +56,7 @@ export async function handleChannelConnectionRequest(context: RequestContext,
         provider: 'boss', connectionId: loginMatch[1]! })
       const connection = await store.getConnection(scope.connectionId)
       if (connection.provider !== 'boss') throw invalid()
+      if (!allowedProviders.includes(connection.provider)) throw new HttpError(403, 'CHANNEL_PROVIDER_DISABLED', '管理员已停用该招聘渠道')
       const sessionId = loginMatch[2]
       if (!sessionId && method === 'POST') {
         const body = await readJson(context); exactKeys(body, ['expectedRevision'])
@@ -93,8 +94,8 @@ export async function handleChannelConnectionRequest(context: RequestContext,
       if (method === 'POST') {
         const body = await readJson(context)
         exactKeys(body, ['provider', 'label'])
-        // Other platform adapters remain unvalidated and must not be advertised as usable.
-        if (body.provider !== 'boss') throw invalid()
+        if (typeof body.provider !== 'string' || !['boss', 'liepin', '51job'].includes(body.provider)) throw invalid()
+        if (!allowedProviders.includes(body.provider as BrowserChannelProvider)) throw new HttpError(403, 'CHANNEL_PROVIDER_DISABLED', '管理员尚未启用该招聘渠道')
         sendSuccess(context, publicConnection(await store.createConnection(body.provider as BrowserChannelProvider, label(body.label))), 201)
         return
       }
@@ -112,6 +113,9 @@ export async function handleChannelConnectionRequest(context: RequestContext,
     if ((!action && method === 'PATCH') || (action && method === 'POST')) {
       const body = await readJson(context)
       exactKeys(body, action ? ['expectedRevision'] : ['expectedRevision', 'label'])
+      if (action === 'enable' && !allowedProviders.includes((await store.getConnection(id)).provider)) {
+        throw new HttpError(403, 'CHANNEL_PROVIDER_DISABLED', '管理员已停用该招聘渠道')
+      }
       const change = action ? { kind: action as 'disable' | 'enable' } : { kind: 'rename' as const, label: label(body.label) }
       sendSuccess(context, publicConnection(await store.updateConnection(id, revision(body.expectedRevision), change)))
       return

@@ -6,7 +6,7 @@ export const administrationModules = [
   { key: 'ai', label: 'AI 模型配置' },
   { key: 'smtp', label: '邮件 SMTP 配置' },
   { key: 'dingtalk', label: '钉钉集成配置' },
-  { key: 'channels', label: '渠道集成配置' },
+  { key: 'channels', label: '招聘渠道管理' },
   { key: 'failed-tasks', label: '失败分析任务' },
   { key: 'audit-logs', label: '管理审计日志' },
   { key: 'health', label: '系统运行检查' },

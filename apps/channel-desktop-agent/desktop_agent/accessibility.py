@@ -155,7 +155,11 @@ class BossAccessibility:
         time.sleep(.25)
 
     def has_verification(self):
-        return self.one(("手机号登录", "扫码登录", "安全验证", "请完成安全验证", "滑动验证"), optional=True) is not None
+        markers = {"手机号登录", "扫码登录", "验证码登录/注册", "APP扫码登录", "登录/注册",
+                   "微信登录/注册", "安全验证", "请完成安全验证", "滑动验证"}
+        # Login pages can show several markers at once; they are not unique controls.
+        return any(control_name(node.name) in markers and node.getState().contains(self.a.STATE_SHOWING)
+                   for node in self.nodes())
 
     def field(self, label):
         aliases = {"经验": ("经验", "工作经验"), "学历": ("学历", "最低学历")}.get(label, (label,))
@@ -241,13 +245,13 @@ class BossAccessibility:
         deadline = time.monotonic() + timeout
         while True:
             self.check()
+            if self.has_verification():
+                raise PublicationPause("请先在平台画面完成登录或验证，再继续填表")
             node = self.one(values, roles, optional=True)
             if node is None and fallback_roles:
                 node = self.one(values, fallback_roles, optional=True)
             if node is not None:
                 return node
-            if self.has_verification():
-                raise PublicationPause("请先在平台画面完成登录或验证，再继续填表")
             if time.monotonic() >= deadline:
                 raise PublicationPause("等待平台页面超时：" + "/".join(values))
             time.sleep(.3)

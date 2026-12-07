@@ -9,6 +9,7 @@ import { authSession } from '../../auth/session'
 const api = vi.hoisted(() => ({ getPublicationWorkspace: vi.fn(), savePublicationDraft: vi.fn(), listPersonalConnections: vi.fn(), startPublicationExecution: vi.fn(), getPublicationExecution: vi.fn() }))
 vi.mock('../publication-api', () => api)
 vi.mock('../components/ChannelLoginDialog.vue', () => ({ default: { props: ['connection', 'publication'], template: '<div data-test="execution-dialog">{{ publication.execution.state }}</div>' } }))
+vi.mock('../components/ChannelPublicationStatusDialog.vue', () => ({ default: { props: ['jobId', 'connectionId', 'execution'], template: '<div data-test="status-dialog">{{ execution.id }} {{ connectionId }}</div>' } }))
 vi.mock('../api', () => ({ listPersonalConnections: api.listPersonalConnections }))
 vi.mock('../../auth/session', async () => {
   const { reactive } = await import('vue')
@@ -54,6 +55,15 @@ beforeEach(() => {
 afterEach(() => { app?.unmount(); root?.remove(); vi.restoreAllMocks() })
 
 describe('channel publication preparation', () => {
+  it('opens the read-only status dialog for an existing task without launching publication', async () => {
+    api.getPublicationWorkspace.mockResolvedValue({ ...workspace([saved()]), executions: [{ id: 'existing-task', connectionId: 'a', state: 'unknown', reason: '结果待核对' }] })
+    await mount(); button('查看当前状态').click(); await flush()
+    expect(root.querySelector('[data-test="status-dialog"]')?.textContent).toContain('existing-task a')
+    expect(root.querySelector('[data-test="execution-dialog"]')).toBeNull()
+    expect(api.startPublicationExecution).not.toHaveBeenCalled()
+    expect(api.getPublicationExecution).not.toHaveBeenCalled()
+    expect(button('提交到 BOSS')).toBeUndefined()
+  })
   it('matches BOSS experience availability for all recruitment types and clears incompatible choices', async () => {
     await mount()
     const type = root.querySelector<HTMLSelectElement>('#publication-recruitment-type')!

@@ -12,7 +12,7 @@ const view = (updates: Partial<ChannelLoginView> = {}): ChannelLoginView => ({ s
 let app: App | undefined, root: HTMLDivElement
 const originalShow = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal')
 async function flush() { for (let i = 0; i < 10; i++) { await Promise.resolve(); await nextTick() } }
-function mount() { app = createApp(ChannelLoginDialog, { connection }); app.mount(root) }
+function mount(inspectionLogin?: ChannelLoginView) { app = createApp(ChannelLoginDialog, { connection, inspectionLogin }); app.mount(root) }
 async function updateFrame() { root.querySelector<HTMLButtonElement>('[aria-label="刷新登录画面"]')!.click(); await flush() }
 function deferred<T>() { let resolve!: (value: T) => void; let reject!: (error: Error) => void; const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail }); return { promise, resolve, reject } }
 beforeEach(() => {
@@ -38,6 +38,28 @@ it('starts with exact connection revision and leaves the screenshot unchanged un
   expect(api.readPersonalLogin).toHaveBeenCalledWith('connection', 'login-session')
   expect(root.textContent).toContain('等待扫码或登录')
   expect(api.actPersonalLogin).not.toHaveBeenCalled()
+})
+it('uses an existing inspection desktop for input and releases it without another login or save', async () => {
+  api.actPersonalLogin.mockResolvedValue(view({ sessionId: 'inspection-session', sequence: 2 }))
+  mount(view({ sessionId: 'inspection-session' })); await flush()
+  expect(api.startPersonalLogin).not.toHaveBeenCalled()
+  expect(root.textContent).toContain('BOSS 职位管理')
+  expect(root.querySelector('.save-login')).toBeNull()
+  root.querySelector<HTMLButtonElement>('[aria-label="切换输入框"]')!.click(); await flush()
+  expect(api.actPersonalLogin).toHaveBeenCalledWith('connection', 'inspection-session', 1, { kind: 'key', key: 'Tab' })
+  root.querySelector<HTMLButtonElement>('[aria-label="关闭登录窗口"]')!.click(); await flush()
+  expect(api.stopPersonalLogin).toHaveBeenCalledWith('connection', 'inspection-session')
+})
+it('continuously reads inspection frames and stops polling on close without saving or publishing', async () => {
+  api.readPersonalLogin.mockResolvedValue(view({ sessionId: 'inspection-session', sequence: 2 }))
+  mount(view({ sessionId: 'inspection-session' })); await flush()
+  await vi.advanceTimersByTimeAsync(4500); await flush()
+  expect(api.readPersonalLogin).toHaveBeenCalledTimes(3)
+  expect(api.actPersonalLogin).not.toHaveBeenCalled()
+  root.querySelector<HTMLButtonElement>('[aria-label="关闭登录窗口"]')!.click(); await flush()
+  await vi.advanceTimersByTimeAsync(3000); await flush()
+  expect(api.readPersonalLogin).toHaveBeenCalledTimes(3)
+  expect(api.stopPersonalLogin).toHaveBeenCalledWith('connection', 'inspection-session')
 })
 it('updates a stale screenshot without forwarding or replaying input to an outdated page', async () => {
   mount(); await flush(); await vi.advanceTimersByTimeAsync(5000)
