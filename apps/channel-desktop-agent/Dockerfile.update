@@ -1,0 +1,15 @@
+ARG DESKTOP_BASE
+FROM ${DESKTOP_BASE}
+USER root
+RUN if python3 -c 'import pyatspi' && command -v dbus-run-session && command -v xclip && test -x /usr/libexec/at-spi2-registryd; then \
+      true; \
+    else \
+      apt-get update && apt-get install -y --no-install-recommends python3-pyatspi dbus-x11 at-spi2-core xclip \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+COPY --chown=root:root desktop_agent /opt/channel-desktop/desktop_agent
+COPY --chown=root:root fixtures /opt/channel-desktop/fixtures
+COPY --chown=root:root entrypoint.sh /opt/channel-desktop/entrypoint.sh
+RUN chmod 755 /opt/channel-desktop/entrypoint.sh
+USER 10001:10001
+ENTRYPOINT ["/opt/channel-desktop/entrypoint.sh"]

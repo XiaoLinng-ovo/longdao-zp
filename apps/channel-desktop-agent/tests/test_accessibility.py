@@ -1,0 +1,184 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from desktop_agent.accessibility import BossAccessibility, control_name
+from desktop_agent.publication import PublicationPause
+
+
+class Node:
+    def __init__(self, role, name="", children=(), enabled=True):
+        self.role, self.name, self.children, self.enabled = role, name, list(children), enabled
+
+    def getRoleName(self):
+        return self.role
+
+    def getState(self):
+        return SimpleNamespace(contains=lambda state: state in ("showing", "visible") or (state == "enabled" and self.enabled))
+
+    def getRelationSet(self):
+        return []
+
+    def __iter__(self):
+        return iter(self.children)
+
+
+class AccessibilityTests(unittest.TestCase):
+    def test_icon_font_prefix_is_removed_only_for_control_matching(self):
+        self.assertEqual(control_name("\ue161 发布职位"), "发布职位")
+        self.assertEqual(control_name("取消发布职位"), "取消发布职位")
+        ui = self.ui([Node("push button", "\ue161 发布职位")])
+        self.assertEqual(ui.one(("发布职位",), ("push button",)).name, "\ue161 发布职位")
+
+    def test_real_chromium_link_jump_is_a_unique_navigation_action(self):
+        ui = self.ui([])
+        ui.document = lambda: None
+        performed = []
+        node = Node("link", "职位管理")
+        node.queryAction = lambda: SimpleNamespace(nActions=2, getName=lambda i: ("jump", "showContextMenu")[i],
+            doAction=lambda i: performed.append(i) or True)
+        with patch("desktop_agent.accessibility.time.sleep"):
+            ui.click(node)
+        self.assertEqual(performed, [0])
+
+    def test_empty_initial_accessibility_tree_is_waited_for_without_clicking(self):
+        ui = self.ui([])
+        ui.check = lambda: None
+        ui.pid = 123
+        document = Node("document web")
+        app = Node("application", children=[document])
+        app.get_process_id = lambda: 123
+        from unittest.mock import Mock
+        ui.a.Registry = SimpleNamespace(getDesktop=Mock(side_effect=[[], [], [app]]))
+        with patch("desktop_agent.accessibility.time.sleep") as sleep:
+            self.assertIs(ui.document_node(), document)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_initial_accessibility_wait_is_bounded(self):
+        ui = self.ui([])
+        ui.check = lambda: None
+        ui.pid = 123
+        ui.a.Registry = SimpleNamespace(getDesktop=lambda _: [])
+        with patch("desktop_agent.accessibility.time.sleep"), patch("desktop_agent.accessibility.time.monotonic", side_effect=[0, 21]):
+            with self.assertRaisesRegex(PublicationPause, "加载超时"):
+                ui.document_node()
+
+    def test_nested_documents_are_not_counted_as_extra_windows(self):
+        ui = self.ui([])
+        frame = Node("document frame")
+        document = Node("document web", children=[frame])
+        self.assertEqual(ui.document_roots([Node("application", children=[document])]), [document])
+
+    def test_separate_windows_remain_ambiguous(self):
+        ui = self.ui([])
+        documents = [Node("document web"), Node("document web")]
+        self.assertEqual(ui.document_roots([Node("application", children=documents)]), documents)
+
+    def test_foreign_iframe_controls_are_not_used(self):
+        ui = self.ui([])
+        foreign = Node("document frame", children=[Node("push button", "发布")])
+        same = Node("document frame", children=[Node("entry", "职位名称")])
+        document = Node("document web", children=[same, foreign])
+        ui.document = lambda: document
+        def trusted(node):
+            if node is foreign:
+                raise PublicationPause("untrusted")
+            return node
+        ui.trusted_document = trusted
+        nodes = BossAccessibility.nodes(ui)
+        self.assertIn(same.children[0], nodes)
+        self.assertNotIn(foreign.children[0], nodes)
+
+    def test_navigation_waits_for_each_screen_without_repeating_clicks(self):
+        ui = self.ui([])
+        ui.check = lambda: None
+        navigation = Node("link", "职位管理")
+        publish = Node("push button", "发布岗位")
+        title = Node("entry", "职位名称")
+        clicked = []
+        attempts = {}
+        def find(values, roles, optional=False):
+            label = values[0]
+            attempts[label] = attempts.get(label, 0) + 1
+            if label == "职位名称":
+                return title if len(clicked) == 2 else None
+            node = navigation if label == "职位管理" else publish
+            return node if attempts[label] > 1 else None
+        ui.one = find
+        ui.click = clicked.append
+        with patch("desktop_agent.accessibility.time.sleep"):
+            ui.open_publication()
+        self.assertEqual(clicked, [navigation, publish])
+
+    def test_labeled_entry_and_its_static_label_do_not_count_as_two_form_fields(self):
+        ui = self.ui([Node("entry", "职位名称"), Node("static", "职位名称")])
+        ui.open_publication()
+
+    def ui(self, nodes):
+        ui = object.__new__(BossAccessibility)
+        ui.a = SimpleNamespace(STATE_SHOWING="showing", STATE_VISIBLE="visible", STATE_ENABLED="enabled", STATE_EDITABLE="editable")
+        ui.nodes = lambda: nodes
+        ui.assert_origin = lambda: None
+        ui.has_verification = lambda: False
+        return ui
+
+    def test_only_exact_https_platform_origin_is_accepted(self):
+        for url, allowed in (("https://www.zhipin.com/web/boss/", True), ("http://www.zhipin.com/", False),
+                             ("https://www.zhipin.com.evil.invalid/", False), ("https://evil.invalid/?www.zhipin.com", False),
+                             ("file:///tmp/form.html", False), ("https://www.zhipin.com:444/", False)):
+            ui = object.__new__(BossAccessibility)
+            doc = SimpleNamespace(queryDocument=lambda: SimpleNamespace(getAttributeValue=lambda _: url))
+            ui.document_node = lambda: doc
+            if allowed:
+                self.assertIs(BossAccessibility.document(ui), doc)
+            else:
+                with self.assertRaises(PublicationPause):
+                    BossAccessibility.document(ui)
+
+    def test_duplicate_control_labels_fail_instead_of_selecting_first(self):
+        ui = self.ui([Node("push button", "发布"), Node("push button", "发布")])
+        with self.assertRaises(PublicationPause):
+            ui.one(("发布",), ("push button",))
+
+    def test_unknown_platform_input_blocks_readback(self):
+        ui = self.ui([Node("entry", "新增必填字段")])
+        with self.assertRaisesRegex(PublicationPause, "尚未适配"):
+            ui.read_fields()
+
+    def test_unknown_checkbox_blocks_readback(self):
+        ui = self.ui([Node("check box", "同意付费")])
+        with self.assertRaises(PublicationPause):
+            ui.read_fields()
+
+    def test_preexisting_optional_job_type_is_part_of_the_confirmation_snapshot(self):
+        nodes = [Node("combo box", "职位类型")]
+        ui = self.ui(nodes)
+        ui.field = lambda label: Node("entry", label)
+        ui.value = lambda node: "实际职位类型" if node.name == "职位类型" else "actual"
+        self.assertEqual(ui.read_fields()["职位类型"], "实际职位类型")
+
+    def test_inline_assistant_entitlement_denial_does_not_block_job_submission(self):
+        ui = self.ui([Node("static", "暂无权限"), Node("push button", "发布")])
+        ui.assert_submit_ready()
+
+    def test_visible_purchase_or_unknown_modal_blocks_the_final_click(self):
+        for role in ("dialog", "alert"):
+            ui = self.ui([Node(role, "开通权益"), Node("push button", "发布")])
+            with self.assertRaises(PublicationPause):
+                ui.assert_submit_ready()
+
+    def test_disabled_publish_button_requires_attention_without_a_click(self):
+        ui = self.ui([Node("push button", "发布", enabled=False)])
+        with self.assertRaises(PublicationPause):
+            ui.assert_submit_ready()
+
+    def test_success_words_inside_jd_never_count_as_a_platform_receipt(self):
+        ui = self.ui([Node("text", "发布成功")])
+        self.assertIsNone(ui.result_marker())
+        ui = self.ui([Node("status bar", children=[Node("static", "发布成功")])])
+        self.assertEqual(ui.result_marker(), "submitted")
+
+    def test_an_already_visible_platform_receipt_blocks_reposting(self):
+        ui = self.ui([Node("push button", "发布"), Node("status bar", children=[Node("static", "发布成功")])])
+        with self.assertRaises(PublicationPause):
+            ui.assert_submit_ready()

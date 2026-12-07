@@ -1,0 +1,140 @@
+import { createHash, timingSafeEqual } from 'node:crypto'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { normalizeChannelScope } from './scope.js'
+import { readSecret } from './login-config.js'
+import { desktopLoginOptions, spawnDesktopLoginChild, type DesktopLoginOptions } from './desktop-login-child.js'
+import type { LoginChild } from './login-child.js'
+import type { ChannelConnectionScope } from '@smartrecruit-pro/contracts'
+
+type Binding = ChannelConnectionScope & { sessionId: string; generation: number }
+interface Entry { binding: Binding; child: LoginChild; busy: boolean; expires: number; closed: boolean; result?: unknown }
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
+const hash = (value: string) => createHash('sha256').update(value).digest()
+const MAX_BODY = 6 * 1024 * 1024
+const execute = promisify(execFile)
+
+function bindingOf(value: unknown): Binding {
+  if (!value || typeof value !== 'object') throw new Error('INVALID_BINDING')
+  const input = value as Binding, scope = normalizeChannelScope(input)
+  if (scope.provider !== 'boss' || !uuid.test(input.sessionId) || !Number.isSafeInteger(input.generation) || input.generation < 1) throw new Error('INVALID_BINDING')
+  return { ...scope, sessionId: input.sessionId, generation: input.generation }
+}
+
+async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  if (Number(req.headers['content-length'] ?? 0) > MAX_BODY || req.headers['content-type'] !== 'application/json') throw new Error('INVALID_BODY')
+  const parts: Buffer[] = []
+  let bytes = 0
+  const timer = setTimeout(() => req.destroy(), 10_000)
+  try {
+    for await (const part of req) {
+      bytes += part.length
+      if (bytes > MAX_BODY) throw new Error('INVALID_BODY')
+      parts.push(Buffer.from(part))
+    }
+    const body: unknown = JSON.parse(Buffer.concat(parts).toString('utf8'))
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('INVALID_BODY')
+    return body as Record<string, unknown>
+  } finally { clearTimeout(timer) }
+}
+
+export async function preflightDesktop(options: DesktopLoginOptions, production: boolean): Promise<void> {
+  if (production && (!/^(?:[^\s]+@)?sha256:[a-f0-9]{64}$/.test(options.image)
+    || !options.network || ['bridge', 'host', 'none'].includes(options.network) || !options.proxy)) throw new Error('CHANNEL_DESKTOP_PRODUCTION_POLICY')
+  const run = async (args: string[]) => JSON.parse((await execute(options.docker, args, { timeout: 15_000, maxBuffer: 1024 * 1024, windowsHide: true })).stdout)
+  const image = await run(['image', 'inspect', options.image]) as { Os?: string; Config?: { User?: string } }[]
+  const user = image[0]?.Config?.User?.split(':')[0]
+  if (image[0]?.Os !== 'linux' || !user || ['root', '0'].includes(user)) throw new Error('CHANNEL_DESKTOP_IMAGE_POLICY')
+  if (production) {
+    const network = await run(['network', 'inspect', options.network!]) as { Internal?: boolean }[]
+    if (network[0]?.Internal !== true) throw new Error('CHANNEL_DESKTOP_EGRESS_POLICY')
+  }
+}
+
+export function createDesktopBroker({ token, capacity = 2, now = Date.now, createChild = (binding: Binding) =>
+  spawnDesktopLoginChild({ ...desktopLoginOptions(), containerName: 'smartrecruit-channel-' + binding.sessionId }) }:
+  { token: string; capacity?: number; now?: () => number; createChild?: (binding: Binding) => LoginChild }) {
+  if (token.length < 32 || /[\s\x00-\x1f\x7f]/.test(token) || !Number.isInteger(capacity) || capacity < 1 || capacity > 8) throw new Error('CHANNEL_DESKTOP_BROKER_CONFIGURATION_INVALID')
+  const entries = new Map<string, Entry>(), secret = hash('Bearer ' + token)
+  let closing = false
+  const discard = async (entry: Entry) => {
+    if (entry.busy) return
+    entry.busy = true
+    try {
+      if (!entry.closed) {
+        const result = await entry.child.request('stop', { capture: false }) as { closed?: boolean }
+        if (result.closed !== true) throw new Error('UNCONFIRMED_STOP')
+        entry.closed = true
+      }
+      entry.child.abandon(); entry.result = undefined; entries.delete(entry.binding.sessionId)
+    } catch { entry.child.abandon() } // Never recycle a slot without confirmed termination.
+    finally { entry.busy = false }
+  }
+  const reply = (res: ServerResponse, status: number, body: unknown) => {
+    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
+    res.end(JSON.stringify(body))
+  }
+  const server = createServer(async (req, res) => {
+    if (!timingSafeEqual(secret, hash(req.headers.authorization ?? ''))) { req.resume(); reply(res, 401, { ok: false }); return }
+    if (req.method === 'GET' && req.url === '/health') { reply(res, closing ? 503 : 200, { ok: true, service: 'smartrecruit-channel-desktop', protocol: 1, sessions: entries.size, publicationProtocol: 1 }); return }
+    if (closing || req.method !== 'POST' || req.url !== '/v1/rpc') { req.resume(); reply(res, 404, { ok: false }); return }
+    try {
+      const body = await readBody(req), binding = bindingOf(body.binding), method = body.method
+      const data = body.data && typeof body.data === 'object' && !Array.isArray(body.data) ? body.data as Record<string, unknown> : {}
+      if (!['init', 'view', 'act', 'stop', 'release', 'publication'].includes(String(method))) throw new Error('INVALID_METHOD')
+      let entry = entries.get(binding.sessionId)
+      if (method === 'init') {
+        if (entry || entries.size >= capacity) { reply(res, 409, { ok: false }); return }
+        entry = { binding, child: createChild(binding), busy: false, expires: now() + 600_000, closed: false }
+        entries.set(binding.sessionId, entry)
+      }
+      if (!entry || JSON.stringify(entry.binding) !== JSON.stringify(binding)) { reply(res, 404, { ok: false }); return }
+      if (entry.busy) { reply(res, 409, { ok: false }); return }
+      if (method === 'release') { await discard(entry); reply(res, 200, { ok: true, value: { closed: !entries.has(binding.sessionId) } }); return }
+      if (now() >= entry.expires) { await discard(entry); reply(res, 410, { ok: false }); return }
+      if (entry.closed) {
+        if (method === 'stop') { reply(res, 200, { ok: true, value: entry.result }); return }
+        reply(res, 410, { ok: false }); return
+      }
+      entry.busy = true
+      try {
+        const value = await entry.child.request(method as 'init' | 'view' | 'act' | 'stop' | 'publication', method === 'init'
+          ? { binding, profileArchive: data.profileArchive ?? null }
+          : method === 'act' ? { action: data.action } : method === 'publication' ? { command: data.command }
+            : method === 'stop' ? { capture: data.capture === true } : {})
+        if (method === 'stop') {
+          if ((value as { closed?: boolean })?.closed !== true) throw new Error('UNCONFIRMED_STOP')
+          entry.closed = true; entry.result = value
+        }
+        reply(res, 200, { ok: true, value })
+      } finally { entry.busy = false }
+    } catch { if (!res.headersSent) reply(res, 503, { ok: false, code: 'CHANNEL_DESKTOP_UNAVAILABLE' }) }
+  })
+  server.maxConnections = 32; server.headersTimeout = 10_000; server.requestTimeout = 15_000; server.keepAliveTimeout = 5_000
+  const timer = setInterval(() => { for (const entry of entries.values()) if (now() >= entry.expires) void discard(entry) }, 15_000)
+  timer.unref()
+  return {
+    server,
+    async close() {
+      closing = true; clearInterval(timer)
+      await new Promise<void>(resolve => { server.close(() => resolve()); server.closeIdleConnections() })
+      await Promise.all([...entries.values()].map(discard))
+    },
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    const options = desktopLoginOptions()
+    await preflightDesktop(options, process.env.NODE_ENV === 'production')
+    const broker = createDesktopBroker({ token: readSecret(process.env, 'CHANNEL_DESKTOP_TOKEN'), capacity: Number(process.env.CHANNEL_LOGIN_CAPACITY ?? 2) })
+    const host = process.env.CHANNEL_DESKTOP_BIND ?? '127.0.0.1', port = Number(process.env.CHANNEL_DESKTOP_PORT ?? 4010)
+    if (host !== '127.0.0.1' || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('CHANNEL_DESKTOP_BIND_INVALID')
+    await new Promise<void>((resolve, reject) => { broker.server.once('error', reject); broker.server.listen(port, host, resolve) })
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { void broker.close().catch(() => { process.exitCode = 1 }) })
+    console.log(JSON.stringify({ service: 'smartrecruit-channel-desktop', host, port, ready: true }))
+  } catch { console.error('CHANNEL_DESKTOP_STARTUP_FAILED: Check image, network, proxy and private authentication configuration'); process.exitCode = 1 }
+}

@@ -1,0 +1,22 @@
+[Unit]
+Description=SmartRecruit private channel login executor
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=smartrecruit-executor
+Group=smartrecruit-executor
+SupplementaryGroups=docker
+WorkingDirectory=/opt/smartrecruit/current
+ExecStart=/usr/bin/node --env-file=/etc/smartrecruit/channel-executor.env apps/api/dist/src/integrations/channels/automation/desktop-broker.js
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+KillSignal=SIGTERM
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

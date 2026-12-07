@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!entrypoint.sh
+!desktop_agent/
+!desktop_agent/*.py
+!fixtures/
+!fixtures/desktop-probe.html
+!fixtures/publication-probe.html
