@@ -52,14 +52,14 @@ test('new releases verify rotated domains without editing the profile or restart
   assert.deepEqual(await readdir(root), ['selected.env'])
 }))
 
-test('new releases still disable a legacy upload bypass before reporting readiness', () => fixture(async ({ root, profile, runtime }) => {
+test('new releases ignore legacy business variables without rewriting the profile', () => fixture(async ({ root, profile, content, runtime }) => {
   const calls = []
   await synchronizeTunnelOrigin(root, runtime, origin, {
     identity: async () => ({ originPolicy: 'same-origin' }),
     manage: async action => { calls.push(action); return { ready: true } }, verify: async () => {},
   })
-  assert.deepEqual(calls, ['doctor', 'stop', 'start'])
-  assert.match(await readFile(profile, 'utf8'), /RESUME_UPLOAD_RELAX_ORIGIN=false/)
+  assert.deepEqual(calls, [])
+  assert.equal(await readFile(profile, 'utf8'), content)
 }))
 
 test('only exact HTTPS quick-tunnel origins can be registered', () => {
@@ -71,12 +71,12 @@ test('only exact HTTPS quick-tunnel origins can be registered', () => {
   }
 })
 
-test('domain rotation unions exact origins and disables the old partial upload relaxation', () => {
+test('domain rotation unions exact origins without creating a business policy override', () => {
   const content = '\uFEFFALLOWED_ORIGINS="https://old.trycloudflare.com"\r\nOTHER=keep\r\nRESUME_UPLOAD_RELAX_ORIGIN=true\r\n'
   const env = { ALLOWED_ORIGINS: 'http://127.0.0.1:5175', DATABASE_URL: 'preserve', REQUIRE_CSRF: 'true' }
   const plan = planTunnelOrigin(content, env, origin)
   assert.equal(plan.env.ALLOWED_ORIGINS, 'http://127.0.0.1:5175,https://old.trycloudflare.com,' + origin)
-  assert.equal(plan.env.RESUME_UPLOAD_RELAX_ORIGIN, 'false')
+  assert.equal(plan.env.RESUME_UPLOAD_RELAX_ORIGIN, undefined)
   assert.equal(plan.env.DATABASE_URL, 'preserve')
   assert.equal(plan.env.REQUIRE_CSRF, 'true')
   assert.match(plan.content, /^\uFEFFALLOWED_ORIGINS=http/)
@@ -122,7 +122,7 @@ test('sync preserves active release and runtime overrides and commits only after
       if (action === 'start') {
         assert.deepEqual(options.args, ['--release', runtime.active.directory])
         assert.ok(options.env.ALLOWED_ORIGINS.endsWith(origin))
-        assert.equal(options.env.RESUME_UPLOAD_RELAX_ORIGIN, 'false')
+        assert.equal(options.env.RESUME_UPLOAD_RELAX_ORIGIN, 'true')
       }
       return { ready: true }
     },

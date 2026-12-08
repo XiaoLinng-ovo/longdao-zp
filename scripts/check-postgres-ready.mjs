@@ -1,4 +1,3 @@
-import '../apps/api/dist/src/env.js'
 import { createDatabasePool } from '../apps/api/dist/src/db/index.js'
 import { checkReleaseReadiness } from '../apps/api/dist/src/db/release-readiness.js'
 

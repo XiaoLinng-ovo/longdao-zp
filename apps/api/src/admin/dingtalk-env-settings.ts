@@ -1,5 +1,3 @@
-import { readEnvValues, resolveEnvFilePath, writeEnvFile } from './env-file.js'
-
 export const DINGTALK_ENV_KEYS = [
   'DINGTALK_APP_KEY',
   'DINGTALK_APP_SECRET',
@@ -10,8 +8,6 @@ export type DingTalkEnvKey = typeof DINGTALK_ENV_KEYS[number]
 export type DingTalkEnvPatch = Partial<Record<DingTalkEnvKey, string>>
 export interface DingTalkEnvSetting { value: string; configured: boolean; masked: boolean }
 export type DingTalkEnvSettings = Record<DingTalkEnvKey, DingTalkEnvSetting>
-export const RESUME_VIRUS_SCAN_KEY = 'RESUME_VIRUS_SCAN_ENABLED' as const
-
 const SECRET_KEYS = new Set<DingTalkEnvKey>([
   'DINGTALK_APP_SECRET',
   'DINGTALK_INTEGRATION_TOKEN',
@@ -23,18 +19,12 @@ function mask(value: string): string {
   return `${value.slice(0, 2)}••••${value.slice(-2)}`
 }
 
-function emptySettings(values: Map<string, string>): DingTalkEnvSettings {
+export function readDingTalkSettings(values: Record<string, unknown>): DingTalkEnvSettings {
   return Object.fromEntries(DINGTALK_ENV_KEYS.map((key) => {
-    const value = values.get(key) ?? ''
+    const value = typeof values[key] === 'string' ? values[key] as string : ''
     const masked = SECRET_KEYS.has(key)
     return [key, { value: masked ? mask(value) : value, configured: Boolean(value), masked }]
   })) as DingTalkEnvSettings
-}
-
-export { resolveEnvFilePath }
-
-export async function readDingTalkEnvSettings(filePath = resolveEnvFilePath()): Promise<DingTalkEnvSettings> {
-  return emptySettings(await readEnvValues(filePath))
 }
 
 function validatePatch(patch: DingTalkEnvPatch): void {
@@ -45,17 +35,6 @@ function validatePatch(patch: DingTalkEnvPatch): void {
   }
 }
 
-export async function updateDingTalkEnvSettings(filePath = resolveEnvFilePath(), patch: DingTalkEnvPatch): Promise<DingTalkEnvSettings> {
+export function validateDingTalkSettingsPatch(patch: DingTalkEnvPatch): void {
   validatePatch(patch)
-  await writeEnvFile(filePath, patch)
-  return readDingTalkEnvSettings(filePath)
-}
-
-export async function readResumeVirusScanSetting(filePath = resolveEnvFilePath()): Promise<boolean> {
-  return (await readEnvValues(filePath)).get(RESUME_VIRUS_SCAN_KEY)?.trim().toLowerCase() === 'true'
-}
-
-export async function updateResumeVirusScanSetting(filePath = resolveEnvFilePath(), enabled: boolean): Promise<boolean> {
-  await writeEnvFile(filePath, { [RESUME_VIRUS_SCAN_KEY]: String(enabled) })
-  return enabled
 }

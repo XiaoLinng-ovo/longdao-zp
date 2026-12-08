@@ -34,6 +34,10 @@ test('预留先获取跨进程事务锁，队列已满时拒绝', async () => {
   const db = { async query(sql: string) {
     calls.push(sql)
     if (sql.includes('organization_schemas')) return { rows: [] }
+    if (sql.includes('system_settings')) return { rows: Object.entries({
+      'runtime.resume_upload_concurrency': 6, 'runtime.resume_upload_workspace_concurrency': 3,
+      'runtime.resume_analysis_queue_limit': 2000, 'runtime.resume_analysis_workspace_queue_limit': 500,
+    }).map(([key, value]) => ({ key, value })) }
     return { rows: [{ total: 1000000000, workspace: 1000000000 }] }
   } } as unknown as RepositoryQueryExecutor
   await assert.rejects(reserveAnalysisCapacity(db, org), { status: 429, code: 'RESUME_ANALYSIS_QUEUE_FULL' })

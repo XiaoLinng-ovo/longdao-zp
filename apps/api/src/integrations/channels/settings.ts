@@ -1,4 +1,3 @@
-import { readEnvValues, resolveEnvFilePath, writeEnvFile } from '../../admin/env-file.js'
 import { CHANNEL_PROVIDERS, channelEnvKeys, channelProviderDefinition } from './providers.js'
 import type { ChannelConnectionInput, ChannelEnvKey, ChannelProvider } from './types.js'
 
@@ -70,8 +69,7 @@ function validatePatch(patch: Record<string, string>): void {
   }
 }
 
-export async function readChannelSettings(filePath = resolveEnvFilePath()): Promise<ChannelSettings> {
-  const values = await readEnvValues(filePath)
+export function channelSettingsFromValues(values: ReadonlyMap<string, string>): ChannelSettings {
   return Object.fromEntries(CHANNEL_PROVIDERS.map((provider) => {
     const definition = channelProviderDefinition(provider.id)
     const enabled = parseEnabled(values.get(`CHANNEL_${provider.prefix}_ENABLED`))
@@ -101,20 +99,11 @@ export async function readChannelSettings(filePath = resolveEnvFilePath()): Prom
   })) as ChannelSettings
 }
 
-export async function updateChannelSettings(
-  filePath = resolveEnvFilePath(),
-  patch: Record<string, string>,
-): Promise<ChannelSettings> {
+export function validateChannelSettingsPatch(patch: Record<string, string>): void {
   validatePatch(patch)
-  await writeEnvFile(filePath, patch)
-  return readChannelSettings(filePath)
 }
 
-export async function readChannelConnectionInput(
-  filePath: string | undefined,
-  provider: ChannelProvider,
-): Promise<ChannelConnectionInput> {
-  const values = await readEnvValues(filePath ?? resolveEnvFilePath())
+export function channelConnectionInputFromValues(values: ReadonlyMap<string, string>, provider: ChannelProvider): ChannelConnectionInput {
   const definition = channelProviderDefinition(provider)
   const value = (connectionKey: string): string => {
     const field = definition.fields.find((item) => item.connectionKey === connectionKey)

@@ -9,7 +9,7 @@ export function meteredOcrClient(client: OcrClient | undefined, resolveEnv: () =
   return { recognize: async input => meterOcrOperation(await resolveEnv(), input.content, input.pages, () => client.recognize(input)) }
 }
 
-export function createHttpOcrClient(baseUrl = process.env.OCR_SERVICE_URL ?? '', options: { fetch?: typeof fetch; timeoutMs?: number } = {}): OcrClient | undefined {
+export function createHttpOcrClient(baseUrl = '', options: { fetch?: typeof fetch; timeoutMs?: number } = {}): OcrClient | undefined {
   if (!baseUrl.trim()) return undefined
   return {
     async recognize(input) {

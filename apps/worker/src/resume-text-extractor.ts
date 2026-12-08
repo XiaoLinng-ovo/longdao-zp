@@ -9,8 +9,8 @@ import { EnterpriseAiError, meterOcrOperation } from '@smartrecruit-pro/enterpri
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 const PDFJS_ROOT = dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json')).replaceAll('\\', '/')
 
-async function recognizeWithOcr(content: Buffer, filename: string, mimeType?: string, originalPages?: string[], requiredPages?: number[], resolveBillingEnv?: () => Promise<NodeJS.ProcessEnv>): Promise<string> {
-  const baseUrl = process.env.OCR_SERVICE_URL?.trim()
+async function recognizeWithOcr(content: Buffer, filename: string, mimeType?: string, originalPages?: string[], requiredPages?: number[], resolveBillingEnv?: () => Promise<NodeJS.ProcessEnv>, resolveOcrBaseUrl?: () => Promise<string>): Promise<string> {
+  const baseUrl = (await resolveOcrBaseUrl?.())?.trim() ?? ''
   if (!baseUrl) throw new WorkerFailure('简历包含图片正文，需要 OCR 识别，但 OCR_SERVICE_URL 未配置。', { category: 'dependency_unavailable', code: 'OCR_NOT_CONFIGURED', retryable: false })
   const form = new FormData()
   form.append('file', new Blob([Uint8Array.from(content)], { type: mimeType ?? 'application/octet-stream' }), filename)
@@ -36,7 +36,7 @@ async function recognizeWithOcr(content: Buffer, filename: string, mimeType?: st
   }
 }
 
-export async function extractResumeText(content: Buffer, filename: string, mimeType?: string, resolveBillingEnv?: () => Promise<NodeJS.ProcessEnv>): Promise<string> {
+export async function extractResumeText(content: Buffer, filename: string, mimeType?: string, resolveBillingEnv?: () => Promise<NodeJS.ProcessEnv>, resolveOcrBaseUrl?: () => Promise<string>): Promise<string> {
   const extension = filename.toLowerCase().split('.').pop() ?? ''
   if (extension === 'txt' || extension === 'md') {
     if (mimeType && !mimeType.startsWith('text/')) throw new Error(`Resume MIME/extension mismatch: ${mimeType}`)
@@ -75,11 +75,11 @@ export async function extractResumeText(content: Buffer, filename: string, mimeT
           images: resumePdfImageRegions(operators, OPS, viewport.transform), width: viewport.width, height: viewport.height })) requiredPages.push(index)
       }
       const text = pages.join('\n\n')
-      return !requiredPages.length && resumeBodyCharacterCount(text) >= 20 ? text : await recognizeWithOcr(content, filename, mimeType, pages, requiredPages.length ? requiredPages : pages.map((_,index)=>index+1), resolveBillingEnv)
+      return !requiredPages.length && resumeBodyCharacterCount(text) >= 20 ? text : await recognizeWithOcr(content, filename, mimeType, pages, requiredPages.length ? requiredPages : pages.map((_,index)=>index+1), resolveBillingEnv, resolveOcrBaseUrl)
     } finally { await task.destroy() }
   }
   if (['png', 'jpg', 'jpeg', 'webp', 'tif', 'tiff'].includes(extension) || mimeType?.startsWith('image/')) {
-    return recognizeWithOcr(content, filename, mimeType, undefined, undefined, resolveBillingEnv)
+    return recognizeWithOcr(content, filename, mimeType, undefined, undefined, resolveBillingEnv, resolveOcrBaseUrl)
   }
   throw new Error(`Unsupported resume format: .${extension || 'unknown'}`)
 }

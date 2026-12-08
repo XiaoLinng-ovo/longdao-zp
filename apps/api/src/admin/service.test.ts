@@ -23,7 +23,7 @@ describe('AdminService departments', () => {
       },
     } as never
 
-    const departments = await new AdminService(pool, undefined, organizationId).listDepartments(false)
+    const departments = await new AdminService(pool, organizationId).listDepartments(false)
 
     assert.equal(departments[0]?.name, '技术部')
     assert.match(calls[0]?.sql ?? '', /WHERE organization_id = \$1::uuid/u)
@@ -134,7 +134,7 @@ describe('AdminService departments', () => {
       },
     } as never
 
-    await new AdminService(pool, undefined, organizationId).deleteDepartment('d1', 'member-1')
+    await new AdminService(pool, organizationId).deleteDepartment('d1', 'member-1')
 
     const blockers = calls.find((call) => call.sql.includes('FROM users u'))
     assert.match(blockers?.sql ?? '', /organization_members/u)
@@ -154,7 +154,7 @@ describe('AdminService departments', () => {
         return { rows: [] }
       },
     } as never
-    const service = new AdminService(pool, undefined, organizationId)
+    const service = new AdminService(pool, organizationId)
 
     await assert.rejects(() => service.updateDepartment('other-department', { name: '越权改名' }, 'member-1'), AdminNotFoundError)
     await assert.rejects(() => service.deleteDepartment('other-department', 'member-1'), AdminNotFoundError)
@@ -165,6 +165,40 @@ describe('AdminService departments', () => {
       assert.deepEqual(call.values, ['other-department', organizationId])
     }
   })
+})
+
+describe('AdminService settings transaction', () => {
+  for (const failure of [undefined, 'audit', 'read'] as const) {
+    it(`returns its transactional snapshot or rolls back before commit: ${failure ?? 'success'}`, async () => {
+      const calls: string[] = []
+      let released = false
+      const pool = {
+        query: async () => { throw new Error('pool unavailable after commit') },
+        connect: async () => ({
+          query: async (sql: string) => {
+            calls.push(sql)
+            if (failure === 'audit' && sql.includes('INSERT INTO audit_logs')) throw new Error('audit failure')
+            if (sql.startsWith('SELECT key, value')) {
+              if (failure === 'read') throw new Error('read failure')
+              return { rows: [{ key: 'runtime.idempotency_enabled', value: true }] }
+            }
+            return { rows: [] }
+          },
+          release: () => { released = true },
+        }),
+      } as never
+      const saving = new AdminService(pool).updateSettings({ 'runtime.idempotency_enabled': true }, 'admin')
+      if (failure) {
+        await assert.rejects(saving, new RegExp(failure + ' failure'))
+        assert.equal(calls.includes('COMMIT'), false)
+        assert.equal(calls.at(-1), 'ROLLBACK')
+      } else {
+        assert.deepEqual(await saving, { 'runtime.idempotency_enabled': true })
+        assert.equal(calls.at(-1), 'COMMIT')
+      }
+      assert.equal(released, true)
+    })
+  }
 })
 
 describe('AdminService recruitment reports setting', () => {

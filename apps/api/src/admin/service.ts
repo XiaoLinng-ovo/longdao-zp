@@ -2,10 +2,12 @@ import { EnterpriseAiStore, PlatformAiStore, PlatformAiMaintenance, EnterpriseAi
 import { randomInt, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { hashPassword } from '../auth/password.js';
-import { readDingTalkEnvSettings, readResumeVirusScanSetting, updateDingTalkEnvSettings, updateResumeVirusScanSetting, type DingTalkEnvPatch } from './dingtalk-env-settings.js';
+import { DINGTALK_ENV_KEYS, readDingTalkSettings, validateDingTalkSettingsPatch, type DingTalkEnvPatch } from './dingtalk-env-settings.js';
 import { testAiConnection, testAiGeneration, type AiConnectionTestInput, type AiConnectionTestResult, type AiEnvPatch, type AiSettingsResponse } from './ai-settings.js';
-import { resolveEnvFilePath } from './env-file.js';
-import { readChannelConnectionInput, readChannelSettings, updateChannelSettings, type ChannelSettings } from '../integrations/channels/settings.js';
+import { channelConnectionInputFromValues, channelSettingsFromValues, validateChannelSettingsPatch, type ChannelSettings } from '../integrations/channels/settings.js';
+import { CHANNEL_PROVIDERS } from '../integrations/channels/providers.js';
+import { PlatformRuntimeSettingsStore } from './platform-runtime-settings.js';
+import { readSmtpSettings, smtpValues, testSmtpConnection, validateSmtpSettingsPatch, validateSmtpConfiguration, type SmtpEnvPatch } from '../integrations/email/smtp.js';
 import { createChannelConnector } from '../integrations/channels/registry.js';
 import type { ChannelProvider } from '../integrations/channels/types.js';
 import { testDingTalkConnection, type DingTalkConnectionTestResult } from '../integrations/dingtalk/approval-client.js';
@@ -231,11 +233,14 @@ function normalizeDepartmentName(value: unknown): string {
  * 与业务链路的 workflow_events（领域事件）区分开。
  */
 export class AdminService {
-  constructor(private readonly pool: Pool, private readonly envFilePath?: string, private readonly organizationId?: string) {}
+  private readonly runtimeSettings: PlatformRuntimeSettingsStore;
+  constructor(private readonly pool: Pool, private readonly organizationId?: string) {
+    this.runtimeSettings = new PlatformRuntimeSettingsStore(pool);
+  }
 
   forOrganization(organizationId: string | undefined): AdminService {
     if (!organizationId) throw new AdminValidationError("请先选择企业工作空间");
-    return new AdminService(this.pool, this.envFilePath, organizationId);
+    return new AdminService(this.pool, organizationId);
   }
 
   async listUsers(): Promise<AdminUserRecord[]> {
@@ -639,7 +644,7 @@ export class AdminService {
   }
 
   async getSettings(): Promise<Record<string, unknown>> {
-    const result = await this.pool.query('SELECT key, value FROM system_settings ORDER BY key');
+    const result = await this.pool.query("SELECT key, value FROM system_settings WHERE key NOT LIKE 'platform_runtime:%' ORDER BY key");
     return Object.fromEntries(result.rows.map((row) => [String(row.key), row.value]));
   }
 
@@ -651,46 +656,102 @@ export class AdminService {
   }
 
   async updateSettings(patch: Record<string, unknown>, actorId: string, requestId?: string): Promise<Record<string, unknown>> {
-    for (const [key, value] of Object.entries(patch)) {
-      await this.pool.query(
-        `INSERT INTO system_settings (key, value, updated_by)
-         VALUES ($1, $2::jsonb, $3)
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`,
-        [key, JSON.stringify(value ?? null), actorId]
-      );
+    if (Object.keys(patch).some(key => key.startsWith('platform_runtime:'))) {
+      throw new AdminValidationError('平台运行凭据必须通过对应的专用设置接口维护');
     }
-    await this.appendAudit(actorId, 'admin.settings.update', 'system_settings', null, requestId, { keys: Object.keys(patch) });
-    return this.getSettings();
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const [key, value] of Object.entries(patch)) {
+        await client.query(
+          `INSERT INTO system_settings (key, value, updated_by)
+           VALUES ($1, $2::jsonb, $3)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+          [key, JSON.stringify(value ?? null), actorId]
+        );
+      }
+      await this.appendAudit(actorId, 'admin.settings.update', 'system_settings', null, requestId, { keys: Object.keys(patch) }, client);
+      const saved = await client.query("SELECT key, value FROM system_settings WHERE key NOT LIKE 'platform_runtime:%' ORDER BY key");
+      const settings = Object.fromEntries(saved.rows.map(row => [String(row.key), row.value]));
+      await client.query('COMMIT');
+      return settings;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
-  async getDingTalkSettings(): ReturnType<typeof readDingTalkEnvSettings> {
-    return readDingTalkEnvSettings()
+  async getDingTalkSettings() {
+    return readDingTalkSettings(await this.runtimeSettings.get('dingtalk'))
   }
 
-  async updateDingTalkSettings(patch: DingTalkEnvPatch, actorId: string, requestId?: string): ReturnType<typeof updateDingTalkEnvSettings> {
-    const result = await updateDingTalkEnvSettings(resolveEnvFilePath(), patch)
-    await this.appendAudit(actorId, 'admin.dingtalk_settings.update', 'env_file', null, requestId, { keys: Object.keys(patch) })
-    return result
+  async getAuthSecuritySettings() {
+    const values = await this.runtimeSettings.get('auth_security')
+    return { turnstileSecretConfigured: typeof values.TURNSTILE_SECRET_KEY === 'string' && values.TURNSTILE_SECRET_KEY.length > 0 }
+  }
+
+  async updateAuthSecuritySettings(patch: Record<string, unknown>, actorId: string, requestId?: string) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch) ||
+      Object.keys(patch).some(key => key !== 'TURNSTILE_SECRET_KEY') ||
+      typeof patch.TURNSTILE_SECRET_KEY !== 'string' || patch.TURNSTILE_SECRET_KEY.length > 4096) {
+      throw new AdminValidationError('仅允许设置字符串类型的 Turnstile 服务端密钥')
+    }
+    const values = await this.runtimeSettings.update('auth_security',
+      { TURNSTILE_SECRET_KEY: patch.TURNSTILE_SECRET_KEY.trim() }, ['TURNSTILE_SECRET_KEY'], actorId, requestId)
+    return { turnstileSecretConfigured: typeof values.TURNSTILE_SECRET_KEY === 'string' && values.TURNSTILE_SECRET_KEY.length > 0 }
+  }
+
+  async getDingTalkRuntimeSettings(): Promise<Record<string, unknown>> {
+    return this.runtimeSettings.get('dingtalk')
+  }
+
+  async updateDingTalkSettings(patch: DingTalkEnvPatch, actorId: string, requestId?: string) {
+    validateDingTalkSettingsPatch(patch)
+    const secrets = DINGTALK_ENV_KEYS.filter(key => key !== 'DINGTALK_APP_KEY')
+    return readDingTalkSettings(await this.runtimeSettings.update('dingtalk', patch, secrets, actorId, requestId))
   }
 
   /** 只测试 OAuth2 凭据；未提交的新 AppKey/AppSecret 可随请求传入，密钥不会写日志或回传。 */
-  testDingTalkConnection(input: { appKey?: string; appSecret?: string } = {}): Promise<DingTalkConnectionTestResult> {
+  async testDingTalkConnection(input: { appKey?: string; appSecret?: string } = {}): Promise<DingTalkConnectionTestResult> {
     const testInput: { appKey?: string; appSecret?: string } = {}
-    const appKey = input.appKey?.trim() || process.env.DINGTALK_APP_KEY?.trim()
-    const appSecret = input.appSecret?.trim() || process.env.DINGTALK_APP_SECRET?.trim()
+    const saved = await this.runtimeSettings.get('dingtalk')
+    const appKey = input.appKey?.trim() || String(saved.DINGTALK_APP_KEY ?? '').trim()
+    const appSecret = input.appSecret?.trim() || String(saved.DINGTALK_APP_SECRET ?? '').trim()
     if (appKey) testInput.appKey = appKey
     if (appSecret) testInput.appSecret = appSecret
     return testDingTalkConnection(testInput)
   }
 
   async getResumeVirusScanSetting(): Promise<{ enabled: boolean }> {
-    return { enabled: await readResumeVirusScanSetting(resolveEnvFilePath()) }
+    const setting = await this.runtimeSettings.get('resume_security')
+    return { enabled: setting.virusScanEnabled === true }
   }
 
   async updateResumeVirusScanSetting(enabled: boolean, actorId: string, requestId?: string): Promise<{ enabled: boolean }> {
-    const result = await updateResumeVirusScanSetting(resolveEnvFilePath(), enabled)
-    await this.appendAudit(actorId, 'admin.resume_virus_scan.update', 'env_file', null, requestId, { enabled })
-    return { enabled: result }
+    const result = await this.runtimeSettings.update('resume_security', { virusScanEnabled: enabled }, [], actorId, requestId)
+    return { enabled: result.virusScanEnabled === true }
+  }
+
+  async getSmtpSettings() {
+    return readSmtpSettings(await this.runtimeSettings.get('smtp'))
+  }
+
+  async getSmtpRuntimeEnv(): Promise<NodeJS.ProcessEnv> {
+    return smtpValues(await this.runtimeSettings.get('smtp')) as NodeJS.ProcessEnv
+  }
+
+  async updateSmtpSettings(patch: SmtpEnvPatch, actorId: string, requestId?: string) {
+    validateSmtpSettingsPatch(patch)
+    try { validateSmtpConfiguration({ ...(await this.runtimeSettings.get('smtp')), ...patch }) }
+    catch (error) { throw new AdminValidationError(error instanceof Error ? error.message : 'SMTP 配置无效') }
+    const values = await this.runtimeSettings.update('smtp', patch, ['SMTP_PASSWORD'], actorId, requestId)
+    return readSmtpSettings(values)
+  }
+
+  async testSmtpSettings(patch: SmtpEnvPatch = {}) {
+    return testSmtpConnection(patch, await this.getSmtpRuntimeEnv())
   }
 
   /**
@@ -796,19 +857,22 @@ export class AdminService {
   }
 
   async getChannelSettings(): Promise<ChannelSettings> {
-    return readChannelSettings(this.envFilePath)
+    const settings = await this.runtimeSettings.get('channel_integrations')
+    return channelSettingsFromValues(new Map(Object.entries(settings).map(([key, value]) => [key, String(value)])))
   }
 
   async updateChannelSettings(patch: Record<string, string>, actorId: string, requestId?: string): Promise<ChannelSettings> {
-    const result = await updateChannelSettings(this.envFilePath, patch)
-    await this.appendAudit(actorId, 'admin.channel_settings.update', 'env_file', null, requestId, { keys: Object.keys(patch) })
-    return result
+    validateChannelSettingsPatch(patch)
+    const secretKeys = CHANNEL_PROVIDERS.flatMap(provider => provider.fields.filter(field => field.secret).map(field => field.key))
+    const result = await this.runtimeSettings.update('channel_integrations', patch, secretKeys, actorId, requestId)
+    return channelSettingsFromValues(new Map(Object.entries(result).map(([key, value]) => [key, String(value)])))
   }
 
   async testChannelConnection(provider: ChannelProvider) {
     const settings = await this.getChannelSettings()
     if (!settings[provider]) throw new AdminValidationError(`未知招聘渠道：${provider}`)
-    const input = await readChannelConnectionInput(this.envFilePath, provider)
+    const values = await this.runtimeSettings.get('channel_integrations')
+    const input = channelConnectionInputFromValues(new Map(Object.entries(values).map(([key, value]) => [key, String(value)])), provider)
     return createChannelConnector(provider).test(input)
   }
 

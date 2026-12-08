@@ -1,4 +1,5 @@
 import os from 'node:os'
+import type { Pool } from 'pg'
 
 export interface WorkerConfig {
   appName: string
@@ -59,20 +60,54 @@ export function loadConfig(
     nodeEnv: env.NODE_ENV?.trim() || 'development',
     workerId: env.WORKER_ID?.trim() || `${hostname}-${process.pid}`,
     queueName: env.WORKER_QUEUE_NAME?.trim() || 'smartrecruit.tasks',
-    maxAttempts: readInteger(env, 'WORKER_MAX_ATTEMPTS', 3, { minimum: 1 }),
+    maxAttempts: 3,
     // Resume parsing can invoke PDF extraction/OCR and an LLM at the same time.
     // Keep the single-machine default conservative; deployments can opt into more.
-    concurrency: readInteger(env, 'WORKER_CONCURRENCY', 3, { minimum: 1, maximum: 20 }),
-    pollIntervalMs: readInteger(env, 'WORKER_POLL_INTERVAL_MS', 1000, { minimum: 0 }),
-    leaseDurationMs: readInteger(env, 'WORKER_LEASE_DURATION_MS', env.WORKER_DB_POLL?.trim() === 'true' ? 360_000 : 60_000, { minimum: env.WORKER_DB_POLL?.trim() === 'true' ? 330_000 : 1 }),
+    concurrency: 3,
+    pollIntervalMs: 1000,
+    leaseDurationMs: 360_000,
     healthHost: env.WORKER_HEALTH_HOST?.trim() || '127.0.0.1',
     healthPort: readPort(env, 'WORKER_HEALTH_PORT', 4001),
     shutdownTimeoutMs: readInteger(env, 'WORKER_SHUTDOWN_TIMEOUT_MS', 10_000, { minimum: 1, maximum: 600000 }),
-    pollPostgres: env.WORKER_DB_POLL?.trim() === 'true',
-    useLlmAnalysis: env.WORKER_USE_LLM_ANALYSIS?.trim() !== 'false',
+    pollPostgres: false,
+    useLlmAnalysis: true,
     ...(clamavHost === undefined ? {} : { clamavHost }),
     clamavPort: readPort(env, 'CLAMAV_PORT', 3310),
     clamavTimeoutMs: readInteger(env, 'CLAMAV_TIMEOUT_MS', 30_000, { minimum: 1 }),
     ...(quarantineRoot === undefined ? {} : { quarantineRoot }),
+  }
+}
+
+export async function loadWorkerRuntimeConfig(pool: Pool, base: WorkerConfig): Promise<WorkerConfig> {
+  const keys = ['poll_postgres', 'use_llm_analysis', 'max_attempts', 'concurrency', 'poll_interval_ms', 'lease_duration_ms'] as const
+  const result = await pool.query<{ key: string; value: unknown }>(
+    "SELECT key,value FROM public.system_settings WHERE key LIKE 'runtime.worker.%'",
+  )
+  const values = new Map(result.rows.map(row => [row.key, row.value]))
+  const read = (key: typeof keys[number]): unknown => {
+    const fullKey = 'runtime.worker.' + key
+    if (!values.has(fullKey)) throw new Error('WORKER_RUNTIME_SETTING_MISSING:' + fullKey)
+    return values.get(fullKey)
+  }
+  const boolean = (key: 'poll_postgres' | 'use_llm_analysis'): boolean => {
+    const value = read(key)
+    if (typeof value !== 'boolean') throw new Error('WORKER_RUNTIME_SETTING_INVALID:' + key)
+    return value
+  }
+  const integer = (key: 'max_attempts' | 'concurrency' | 'poll_interval_ms' | 'lease_duration_ms', min: number, max: number): number => {
+    const value = Number(read(key))
+    if (!Number.isInteger(value) || value < min || value > max) throw new Error('WORKER_RUNTIME_SETTING_INVALID:' + key)
+    return value
+  }
+  const pollPostgres = boolean('poll_postgres')
+  const leaseDurationMs = integer('lease_duration_ms', pollPostgres ? 330_000 : 1, 3_600_000)
+  return {
+    ...base,
+    pollPostgres,
+    useLlmAnalysis: boolean('use_llm_analysis'),
+    maxAttempts: integer('max_attempts', 1, 20),
+    concurrency: integer('concurrency', 1, 20),
+    pollIntervalMs: integer('poll_interval_ms', 100, 60_000),
+    leaseDurationMs,
   }
 }

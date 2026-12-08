@@ -19,12 +19,13 @@ import { PostgresSessionRepository } from './session-repository.js'
 import { createDatabasePool } from '../db/connection.js'
 import { loadDatabaseConfig } from '../db/config.js'
 import type { Pool } from 'pg'
-import { EmailVerificationService } from './verification-service.js'
+import { EmailVerificationService, type VerificationMailer } from './verification-service.js'
 import { hashPassword, verifyPassword } from './password.js'
 import { normalizeRegistrationInput } from './registration.js'
 import { assertVerificationSecret, hashVerificationCode, normalizeVerificationCode, normalizeVerificationEmail, safeHashEqual } from './verification-code.js'
 import { buildTotpUri, consumeRecoveryCode, createRecoveryCodes, decryptMfaSecret, encryptMfaSecret, generateTotpSecret, verifyTotp } from './totp.js'
-import { loadTurnstileConfig, verifyTurnstile } from './turnstile.js'
+import { verifyTurnstile } from './turnstile.js'
+import type { AuthSecurityPolicy } from './security-policy.js'
 
 import { isSystemAdministrator, requireSystemAdministrator } from './system-administrator.js'
 
@@ -64,8 +65,10 @@ export type AuthSessionStore = Pick<
 >
 
 export interface AuthServiceOptions {
+  resolveSecurityPolicy?: () => Promise<AuthSecurityPolicy>
   env?: NodeJS.ProcessEnv
   verificationService?: EmailVerificationService
+  verificationMailer?: VerificationMailer
   turnstileFetcher?: typeof fetch
 }
 export function createAuthSessionStore(env: NodeJS.ProcessEnv = process.env, sharedPool?: Pool): AuthSessionStore {
@@ -89,12 +92,17 @@ export class AuthService {
   private readonly env: NodeJS.ProcessEnv
   private readonly verificationService: EmailVerificationService
   private readonly turnstileFetcher: typeof fetch
+  private readonly resolveSecurityPolicy: () => Promise<AuthSecurityPolicy>
 
   constructor(sessionStore: AuthSessionStore = createAuthSessionStore(), options: AuthServiceOptions = {}) {
     this.sessionStore = sessionStore
     this.env = options.env ?? process.env
-    this.verificationService = options.verificationService ?? new EmailVerificationService(this.sessionStore, undefined, this.env)
+    this.verificationService = options.verificationService ?? new EmailVerificationService(this.sessionStore, options.verificationMailer, this.env)
     this.turnstileFetcher = options.turnstileFetcher ?? fetch
+    this.resolveSecurityPolicy = options.resolveSecurityPolicy ?? (async () => {
+      if (this.env.NODE_ENV === 'production') throw authError('认证安全策略未配置', 'AUTH_SECURITY_CONFIG_INVALID', 503)
+      return { mfaRequired: false, mfaExemptEmails: [], turnstile: { enabled: false, siteKey: '', secretKey: '' } }
+    })
   }
 
   private async assertHuman(input: { token?: string; ipAddress?: string; expectedAction: string }): Promise<void> {
@@ -102,7 +110,7 @@ export class AuthService {
       token: input.token ?? '',
       ...(input.ipAddress ? { remoteIp: input.ipAddress } : {}),
       expectedAction: input.expectedAction,
-      config: loadTurnstileConfig(this.env),
+      config: (await this.resolveSecurityPolicy()).turnstile,
       fetcher: this.turnstileFetcher,
     })
   }
@@ -145,24 +153,24 @@ export class AuthService {
     await this.proveCurrentPassword(auth, password, ipAddress)
   }
 
-  private newLoginEmail(value: unknown, currentEmail: string): string {
+  private async newLoginEmail(value: unknown, currentEmail: string): Promise<string> {
     const email = normalizeVerificationEmail(value)
     if (email === currentEmail) throw authError('新邮箱不能与当前登录邮箱相同', 'VALIDATION_ERROR', 400)
-    // Email-based MFA exceptions are reserved by deployment configuration.
-    if (this.isMfaExempt(email)) throw authError('该邮箱不能用于换绑，请使用其他邮箱', 'EMAIL_NOT_AVAILABLE', 409)
+    // Prevent email changes from claiming an administrator's MFA exception.
+    if ((await this.resolveSecurityPolicy()).mfaExemptEmails.includes(email)) throw authError('该邮箱不能用于换绑，请使用其他邮箱', 'EMAIL_NOT_AVAILABLE', 409)
     return email
   }
 
   async requestEmailChangeCode(auth: AuthContext | undefined, input: { newEmail: unknown; currentPassword?: unknown; ipAddress?: string }): Promise<{ accepted: true; retryAfterSeconds: number }> {
     const proof = input.currentPassword === undefined ? await this.proveAccountSession(auth) : await this.proveCurrentPassword(auth, input.currentPassword, input.ipAddress)
-    const email = this.newLoginEmail(input.newEmail, proof.email)
+    const email = await this.newLoginEmail(input.newEmail, proof.email)
     if (await this.sessionStore.isLoginEmailTaken(email)) throw authError('新邮箱已被其他账号使用', 'EMAIL_ALREADY_EXISTS', 409)
     return this.verificationService.requestCode({ purpose: 'email_change', userId: proof.userId, email, ...(input.ipAddress ? { requestIp: input.ipAddress } : {}) })
   }
 
   async confirmEmailChange(auth: AuthContext | undefined, input: { newEmail: unknown; currentPassword?: unknown; verificationCode: unknown; ipAddress?: string }): Promise<{ ok: true }> {
     const proof = input.currentPassword === undefined ? await this.proveAccountSession(auth) : await this.proveCurrentPassword(auth, input.currentPassword, input.ipAddress)
-    const newEmail = this.newLoginEmail(input.newEmail, proof.email)
+    const newEmail = await this.newLoginEmail(input.newEmail, proof.email)
     const code = normalizeVerificationCode(input.verificationCode)
     assertVerificationSecret(this.env)
     await this.sessionStore.changeAccountCredentials({ ...proof, newEmail, codeHash: hashVerificationCode('email_change', newEmail, code, this.env.AUTH_OTP_HMAC_SECRET, proof.userId) })
@@ -249,7 +257,8 @@ export class AuthService {
       throw authError('邮箱或密码错误', 'INVALID_CREDENTIALS', 401)
     }
     const user = this.withSystemAdministratorStatus(authenticated.user)
-    if (this.mfaRequired() && !this.isMfaExempt(user.email)) {
+    const policy = await this.resolveSecurityPolicy()
+    if (policy.mfaRequired && !policy.mfaExemptEmails.includes(user.email.trim().toLowerCase())) {
       if (authenticated.mfaEnabled) {
         const challengeToken = issueChallengeToken()
         const challenge = await this.sessionStore.createMfaChallenge({
@@ -272,18 +281,6 @@ export class AuthService {
     await this.sessionStore.finishLoginAttempt(attempt.id, true)
     const session = await this.sessionStore.createSession(user, undefined, { expectedPasswordHash: authenticated.passwordHash, ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}) })
     return { kind: 'authenticated', ...session }
-  }
-
-  private mfaRequired(): boolean {
-    return this.env.AUTH_MFA_REQUIRED?.trim().toLowerCase() === 'true'
-  }
-
-  private isMfaExempt(email: string): boolean {
-    const exemptEmails = (this.env.AUTH_MFA_EXEMPT_EMAILS ?? '')
-      .split(',')
-      .map((value) => value.trim().toLowerCase())
-      .filter(Boolean)
-    return exemptEmails.includes(email.trim().toLowerCase())
   }
 
   private isAdministrator(user: SessionUser): boolean {
@@ -443,9 +440,9 @@ export class AuthService {
     return { ...session, ...(recoveryCodes ? { recoveryCodes } : {}) }
   }
 
-  getSecurityConfig(): { turnstileEnabled: boolean; turnstileSiteKey: string; adminMfaRequired: boolean } {
-    const turnstile = loadTurnstileConfig(this.env)
-    return { turnstileEnabled: turnstile.enabled, turnstileSiteKey: turnstile.siteKey, adminMfaRequired: this.mfaRequired() }
+  async getSecurityConfig(): Promise<{ turnstileEnabled: boolean; turnstileSiteKey: string; adminMfaRequired: boolean }> {
+    const policy = await this.resolveSecurityPolicy()
+    return { turnstileEnabled: policy.turnstile.enabled, turnstileSiteKey: policy.turnstile.siteKey, adminMfaRequired: policy.mfaRequired }
   }
 
   async logout(sessionId: string): Promise<void> {

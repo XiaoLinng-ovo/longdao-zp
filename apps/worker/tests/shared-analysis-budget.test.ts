@@ -5,7 +5,7 @@ import { loadSharedAnalysisBudget, reserveSharedAnalysisSlot } from '../src/db/s
 
 test('shared limits are explicitly bounded and default conservatively',()=>{
   assert.deepEqual(loadSharedAnalysisBudget({}),{platform:4,workspace:2})
-  for(const value of ['0','101','1.2','bad','']) assert.throws(()=>loadSharedAnalysisBudget({WORKER_SHARED_CONCURRENCY:value}))
+  for(const value of ['0','101','1.2','bad','']) assert.throws(()=>loadSharedAnalysisBudget({platform:value}))
 })
 test('all ready companies participate and fairness can choose the second company',async()=>{
   const calls:Array<{sql:string;values:unknown[]}>=[]

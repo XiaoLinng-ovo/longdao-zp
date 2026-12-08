@@ -175,7 +175,9 @@ const contexts = new WeakMap()
 export function bindBillingEnv(env, pool, organizationId) { contexts.set(env, { pool, organizationId }); return env }
 async function executeMetered(env, context, input, action, channel) {
   const store = new BillingStore(context.pool)
-  if ((env.AI_CHANNEL_ISOLATION ?? process.env.AI_CHANNEL_ISOLATION) === 'off') return store.execute(input, action)
+  const isolation = (await context.pool.query("SELECT value FROM public.system_settings WHERE key='runtime.ai_channel_isolation'")).rows[0]?.value
+  if (typeof isolation !== 'boolean') throw new EnterpriseAiError('AI_EXECUTION_CONFIG_INVALID','AI执行通道配置缺失，请联系管理员',503)
+  if (!isolation) return store.execute(input, action)
   const execute = () => store.execute({ ...input, [executionAdmitted]: true }, action)
   // Realtime has already passed session admission in the authenticated gateway.
   if (channel === 'realtime') return execute()
@@ -190,7 +192,10 @@ export async function meterAiOperation(env, operation, key, input, action, amoun
 // Internal stages share admission limits without charging another business operation.
 export async function withAiExecutionPermit(env, channel, action) {
   const context = contexts.get(env)
-  if (!context || (env.AI_CHANNEL_ISOLATION ?? process.env.AI_CHANNEL_ISOLATION) === 'off') return action()
+  if (!context) return action()
+  const isolation = (await context.pool.query("SELECT value FROM public.system_settings WHERE key='runtime.ai_channel_isolation'")).rows[0]?.value
+  if (typeof isolation !== 'boolean') throw new EnterpriseAiError('AI_EXECUTION_CONFIG_INVALID','AI执行通道配置缺失，请联系管理员',503)
+  if (!isolation) return action()
   const policy = await new BillingStore(context.pool).policy()
   return withExecutionPermit(context.pool, context.organizationId, channel, env, policy.config.limits.maxConcurrent, action)
 }

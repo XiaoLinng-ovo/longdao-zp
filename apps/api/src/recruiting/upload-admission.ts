@@ -1,4 +1,5 @@
 import { HttpError, type Middleware } from '../http.js'
+import type { Pool } from 'pg'
 
 export interface ResumeUploadLimits {
   concurrency: number
@@ -7,24 +8,35 @@ export interface ResumeUploadLimits {
   workspaceQueueLimit: number
 }
 
-export function loadResumeUploadLimits(env: NodeJS.ProcessEnv = process.env): ResumeUploadLimits {
+export function loadResumeUploadLimits(env: Record<string, unknown> = {}): ResumeUploadLimits {
   const integer = (key: string, fallback: number, maximum: number) => {
-    const value = env[key]?.trim()
-    if (!value) return fallback
+    const value = env[key]
+    if (value === undefined) return fallback
     const parsed = Number(value)
     if (!Number.isInteger(parsed) || parsed < 1 || parsed > maximum) throw new Error(`${key} must be an integer between 1 and ${maximum}`)
     return parsed
   }
   return {
-    concurrency: integer('RESUME_UPLOAD_CONCURRENCY', 6, 100),
-    workspaceConcurrency: integer('RESUME_UPLOAD_WORKSPACE_CONCURRENCY', 3, 100),
-    queueLimit: integer('RESUME_ANALYSIS_QUEUE_LIMIT', 2000, 100000),
-    workspaceQueueLimit: integer('RESUME_ANALYSIS_WORKSPACE_QUEUE_LIMIT', 500, 100000),
+    concurrency: integer('concurrency', 6, 100),
+    workspaceConcurrency: integer('workspaceConcurrency', 3, 100),
+    queueLimit: integer('queueLimit', 2000, 100000),
+    workspaceQueueLimit: integer('workspaceQueueLimit', 500, 100000),
   }
+}
+
+export async function loadResumeUploadLimitsFromPostgres(database: unknown): Promise<ResumeUploadLimits> {
+  const pool = database as Pool
+  const result = await pool.query<{key:string;value:unknown}>("SELECT key,value FROM public.system_settings WHERE key LIKE 'runtime.resume_%'")
+  const values = new Map(result.rows.map(row=>[row.key,row.value]))
+  const keys = ['concurrency','workspaceConcurrency','queueLimit','workspaceQueueLimit']
+  const names = ['runtime.resume_upload_concurrency','runtime.resume_upload_workspace_concurrency','runtime.resume_analysis_queue_limit','runtime.resume_analysis_workspace_queue_limit']
+  if (names.some(key=>!values.has(key))) throw new Error('RESUME_UPLOAD_RUNTIME_SETTINGS_MISSING')
+  return loadResumeUploadLimits(Object.fromEntries(keys.map((key,index)=>[key,values.get(names[index]!)])))
 }
 
 export function createResumeUploadAdmission(options: {
   limits?: ResumeUploadLimits
+  resolveLimits?: () => Promise<ResumeUploadLimits>
   queueDepth?: (workspaceId: string) => Promise<{ total: number; workspace: number }>
 } = {}): Middleware {
   const limits = options.limits ?? loadResumeUploadLimits()
@@ -40,6 +52,7 @@ export function createResumeUploadAdmission(options: {
     const workspace = context.auth?.user.workspaceId
     if (!upload || !context.auth) { await next(); return }
     const key = workspace ?? context.auth.user.id
+    const limits = options.resolveLimits ? await options.resolveLimits() : options.limits ?? loadResumeUploadLimits()
     const workspaceActive = activeByWorkspace.get(key) ?? 0
     const busy = (code: string, message: string, retryAfterSeconds = 2): never => {
       context.res.setHeader('retry-after', String(retryAfterSeconds))

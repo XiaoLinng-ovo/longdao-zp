@@ -1,4 +1,3 @@
-import '../apps/api/dist/src/env.js'
 import { readChannelLoginConfig } from '../apps/api/dist/src/integrations/channels/automation/login-config.js'
 import { desktopLoginOptions } from '../apps/api/dist/src/integrations/channels/automation/desktop-login-child.js'
 import { preflightDesktop } from '../apps/api/dist/src/integrations/channels/automation/desktop-broker.js'

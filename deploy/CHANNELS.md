@@ -10,8 +10,8 @@
 
 | 配置 | 本地 | 公网 API |
 | --- | --- | --- |
-| `CHANNEL_CONNECTION_MANAGEMENT` | `on` | `on` |
-| `CHANNEL_LOGIN_ENABLED` | `on` | `on` |
+| `runtime.channel_connection_management`（PostgreSQL） | `true` | `true` |
+| `runtime.channel_publication_enabled`（PostgreSQL） | 按验收结果启用 | 按验收结果启用 |
 | `CHANNEL_DESKTOP_TRANSPORT` | `docker` 或 `remote` | `remote` |
 | `CHANNEL_DESKTOP_ENDPOINT` | remote 时填回环 HTTP 或 HTTPS | 私有 HTTPS；原生同主机允许回环 HTTP |
 | `CHANNEL_DESKTOP_TOKEN_FILE` | remote 时配置 | 长期秘密文件，与执行器共享 |
@@ -19,7 +19,7 @@
 | `CHANNEL_CREDENTIAL_KEYS_JSON_FILE` | 持久秘密文件 | 持久秘密文件，仅 API 可读 |
 | `ALLOWED_ORIGINS` | 本地来源 | 逗号分隔的精确 HTTPS 来源，不带路径或尾部斜线 |
 
-旧 `CHANNEL_BROWSER_LOGIN_PILOT` 仅在非 production 且新开关未设置时兼容。
+旧 `CHANNEL_CONNECTION_MANAGEMENT`、`CHANNEL_LOGIN_ENABLED`、`CHANNEL_PUBLICATION_ENABLED` 与 `CHANNEL_BROWSER_LOGIN_PILOT` 环境变量均不再控制业务开关；数据库迁移 0128 默认关闭渠道管理和发布，需通过管理员设置显式启用。
 密钥、endpoint、token、容量错误导致启动/预检失败，不自动生成替代秘密。
 认证 token 与资料加密主密钥必须分别生成，不得复用。
 

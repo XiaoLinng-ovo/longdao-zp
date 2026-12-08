@@ -25,7 +25,6 @@ process.env.WORKER_HEALTH_HOST = '127.0.0.1'
 process.env.WORKER_HEALTH_PORT = '0'
 
 // 载入 .env（AI/OCR/SMTP 等平台配置），已存在的环境变量优先，便于用 DATABASE_URL 指向隔离 schema。
-await import('../apps/api/dist/src/env.js')
 
 const { loadConfig } = await import('../apps/api/dist/src/config.js')
 const { createHttpServer } = await import('../apps/api/dist/src/server.js')

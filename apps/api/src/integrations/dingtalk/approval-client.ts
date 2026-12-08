@@ -168,9 +168,9 @@ export function createDingTalkApprovalClient(config: DingTalkApprovalClientConfi
   }
 }
 
-export function createConfiguredDingTalkApprovalClient(): DingTalkApprovalClient | undefined {
-  const appKey = process.env.DINGTALK_APP_KEY?.trim()
-  const appSecret = process.env.DINGTALK_APP_SECRET?.trim()
+export function createConfiguredDingTalkApprovalClient(settings: { appKey: string; appSecret: string }): DingTalkApprovalClient | undefined {
+  const appKey = settings.appKey.trim()
+  const appSecret = settings.appSecret.trim()
   if (!appKey || !appSecret) return undefined
   return createDingTalkApprovalClient({ appKey, appSecret })
 }

@@ -24,7 +24,7 @@
 按需安装（不装也能跑通主流程）：
 
 - **OCR 服务（PP-StructureV3）**：只有扫描版 PDF、图片简历需要。`deploy/docker-compose.yml` 已内置 `ocr` 服务，首次启动会下载 Paddle 模型，体积较大、耗时较长。
-- **ClamAV**：只有把 `RESUME_VIRUS_SCAN_ENABLED` 设为 `true`、需要简历病毒隔离时才用，默认关闭；Compose 中通过 `virus-scan` profile 按需启动。
+- **ClamAV**：在管理后台启用简历病毒扫描后才会隔离新上传的简历；Compose 中通过 `virus-scan` profile 按需启动。
 - **大模型服务**：只有启用 AI 简历分析时才需要，准备一个 OpenAI 兼容服务的 Base URL 与 API Key（DeepSeek、通义千问、OpenAI 等均可）。密钥只保存在服务端。
 
 如果只用 Docker 部署，本机可以不装 Node 与 pnpm，见下方「Docker 部署」。
@@ -71,7 +71,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 默认通过 `http://127.0.0.1:5174` 访问 Web，API 在 `http://127.0.0.1:3100`。对外暴露时建议在前面配置 Nginx/Caddy 的 HTTPS 反向代理，网页和 `/api` 使用同一网站入口即可自动校验来源，无需添加域名白名单；`ALLOWED_ORIGINS` 仅用于额外的跨域前端。当前默认简历主流程不依赖 ClamAV；OCR 用于扫描版 PDF 与图片简历，首次启动会下载模型。
 
-ClamAV 默认不随主服务启动。需要启用简历病毒扫描时，先设置 `RESUME_VIRUS_SCAN_ENABLED=true` 和 `CLAMAV_HOST=clamav`，再执行：
+ClamAV 默认不随主服务启动。需要启用简历病毒扫描时，在管理后台打开扫描开关，并执行：
 
 ```bash
 docker compose -f deploy/docker-compose.yml --profile virus-scan up -d clamav
@@ -110,8 +110,7 @@ docker compose -f deploy/docker-compose.yml --profile virus-scan up -d clamav
 - `HOST`：API 监听地址，默认 `127.0.0.1`
 - `ALLOWED_ORIGINS`：额外允许的跨域前端来源（逗号分隔，可留空）；网页和 API 经同一网站入口访问时自动校验来源，切换域名无需添加白名单，仍保留登录、权限和 CSRF 保护
 - `REQUIRE_CSRF`：设为 `false` 可关闭 CSRF 校验，默认开启
-- `WORKER_DB_POLL`：Worker 是否轮询数据库任务，默认关闭
-- `RESUME_VIRUS_SCAN_ENABLED`：是否启用 ClamAV 隔离门禁，默认 `false`
+- `runtime.worker.poll_postgres`：Worker 数据库轮询开关，在 PostgreSQL 中维护；不读取 `WORKER_DB_POLL`
 
 ### 面试语音转写
 
@@ -133,11 +132,11 @@ python -m venv .venv
 
 ### 招聘渠道接入
 
-管理后台的「招聘渠道接入」支持分别配置 BOSS直聘、猎聘、前程无忧和公司官网。配置写入服务端 `.env`，密钥只保存原文，读取接口只返回掩码。
+管理后台的「招聘渠道接入」支持分别配置 BOSS直聘、猎聘、前程无忧和公司官网。配置写入 PostgreSQL；密钥加密保存，读取接口只返回掩码，不再写入服务端 `.env`。
 
 当前一期已经提供渠道定义、配置校验、连接测试、公司官网 Webhook HMAC 验签，以及数据库中的渠道连接、岗位发布、简历回流和同步运行预留表。BOSS直聘、猎聘和前程无忧在取得企业开放平台接口文档前，测试会返回「适配器尚未接入」，不会伪造连接成功。拿到官方文档后，只需在对应适配器内补签名算法、请求路径、响应映射和状态回传。
 
-环境变量统一使用 `CHANNEL_<PROVIDER>_<FIELD>` 命名，完整键名见 `.env.example`。
+渠道配置保留 `CHANNEL_<PROVIDER>_<FIELD>` 键名，但仅作为数据库配置字段使用，不读取同名环境变量。配置来源、事务边界与验收方式见 [PostgreSQL 运行配置](docs/postgresql-runtime-settings.md)。
 
 ## API
 

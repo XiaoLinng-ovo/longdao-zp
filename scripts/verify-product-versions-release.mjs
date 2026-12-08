@@ -5,7 +5,6 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import '../apps/api/dist/src/env.js';
 import { createDatabasePool, loadDatabaseConfig, inspectMigrations } from '../apps/api/dist/src/db/index.js';
 import { PostgresSessionRepository } from '../apps/api/dist/src/auth/session-repository.js';
 

@@ -75,29 +75,14 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD:-change-me-in-development}
       PGDATABASE: ${POSTGRES_DB:-smartrecruit}
       RECRUITING_QUARANTINE_ROOT: /data/object-storage
-      OCR_SERVICE_URL: http://ocr:8090
-      RESUME_VIRUS_SCAN_ENABLED: ${RESUME_VIRUS_SCAN_ENABLED:-false}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-https://zhaopin.longdaoec.com,http://127.0.0.1:5174,http://localhost:5174}
-      ENV_FILE_PATH: /config/runtime.env
       AUTH_OTP_HMAC_SECRET: ${AUTH_OTP_HMAC_SECRET:?Set AUTH_OTP_HMAC_SECRET in .env}
       AUTH_MFA_ENCRYPTION_KEY: ${AUTH_MFA_ENCRYPTION_KEY:?Set AUTH_MFA_ENCRYPTION_KEY in .env}
-      AUTH_MFA_REQUIRED: ${AUTH_MFA_REQUIRED:-false}
-      AUTH_MFA_EXEMPT_EMAILS: ${AUTH_MFA_EXEMPT_EMAILS:-admin@smartrecruit.local}
       AUTH_TRUSTED_PROXY_IPS: ${AUTH_TRUSTED_PROXY_IPS:-172.16.0.0/12}
-      TURNSTILE_ENABLED: ${TURNSTILE_ENABLED:-false}
-      TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
-      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
-      SMTP_HOST: ${SMTP_HOST:-}
-      SMTP_PORT: ${SMTP_PORT:-}
-      SMTP_SECURE: ${SMTP_SECURE:-}
-      SMTP_USER: ${SMTP_USER:-}
-      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
-      SMTP_FROM: ${SMTP_FROM:-}
     ports:
       - "${API_PORT:-3100}:3100"
     volumes:
       - resume_data:/data/object-storage
-      - ../.env:/config/runtime.env
       - ../db/migrations:/app/db/migrations:ro
     depends_on:
       postgres: { condition: service_healthy }
@@ -116,7 +101,6 @@ services:
       PGUSER: ${POSTGRES_USER:-smartrecruit}
       PGPASSWORD: ${POSTGRES_PASSWORD:-change-me-in-development}
       PGDATABASE: ${POSTGRES_DB:-smartrecruit}
-      WORKER_DB_POLL: "true"
       TENANT_SCHEMA_ROUTING: "on"
       WORKER_HEALTH_HOST: 0.0.0.0
       WORKER_HEALTH_PORT: 4001

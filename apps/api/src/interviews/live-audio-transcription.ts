@@ -120,7 +120,7 @@ export function createConfiguredLiveAudioTranscriptionService(providedPool?: Ret
 }
 
 export function startLiveAudioTranscriptionPoll(service: Pick<LiveAudioTranscriptionService, 'processPending'> & Partial<Pick<LiveAudioTranscriptionService, 'close'>>, intervalMs = 1000,
-  concurrency = Number(process.env.AI_AUDIO_GLOBAL_CONCURRENT ?? 1)): () => Promise<void> {
+  concurrency = 1): () => Promise<void> {
   if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 32) throw new Error('Invalid audio worker concurrency')
   // Match local workers to provider capacity; cross-process admission still uses database locks.
   const stop = startBackgroundPoll({ intervalMs, concurrency, run: async stopped => {

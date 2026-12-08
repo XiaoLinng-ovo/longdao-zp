@@ -332,7 +332,21 @@ test('F/static only: sensitive file categories have exclusions, with no later al
 
 test('F/static only: API/Worker, Web and OCR COPY sources are restricted and exist', () => {
   for (const [path, context, allowed] of [
-    ['deploy/Dockerfile.api', root, ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'apps/api/package.json', 'apps/worker/package.json', 'web/package.json', 'packages/contracts/package.json', 'packages/database-readiness/package.json', 'packages/runtime-lifecycle/package.json', 'packages/resume-intelligence/package.json', 'packages/object-storage/package.json', 'packages/enterprise-ai/package.json', 'apps/api/src', 'apps/api/tsconfig*.json', 'apps/worker/src', 'apps/worker/scripts', 'apps/worker/tsconfig*.json', 'packages/contracts/tsconfig*.json', 'packages/contracts/src', 'packages/contracts/scripts', 'packages/resume-intelligence/tsconfig*.json', 'packages/resume-intelligence/src', 'packages/resume-intelligence/scripts', 'packages/object-storage/tsconfig.json', 'packages/object-storage/src', 'packages/enterprise-ai/index.js', 'packages/enterprise-ai/billing.js', 'packages/enterprise-ai/execution.js', 'packages/enterprise-ai/errors.js', 'packages/enterprise-ai/index.d.ts', 'packages/database-readiness/index.js', 'packages/database-readiness/index.d.ts', 'packages/database-readiness/structure-contract.js', 'packages/database-readiness/structure-contract.json', 'packages/runtime-lifecycle/index.js', 'packages/runtime-lifecycle/index.d.ts']],
+    ['deploy/Dockerfile.api', root, [
+      'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'apps/api/package.json', 'apps/worker/package.json',
+      'apps/channel-worker/package.json', 'web/package.json', 'packages/contracts/package.json',
+      'packages/database-readiness/package.json', 'packages/runtime-lifecycle/package.json',
+      'packages/resume-intelligence/package.json', 'packages/object-storage/package.json', 'packages/enterprise-ai/package.json',
+      'apps/api/src', 'apps/api/tsconfig*.json', 'apps/channel-desktop-agent/seccomp-browser.json',
+      'scripts/check-channel-runtime.mjs', 'apps/worker/src', 'apps/worker/scripts', 'apps/worker/tsconfig*.json',
+      'packages/contracts/tsconfig*.json', 'packages/contracts/src', 'packages/contracts/scripts',
+      'packages/resume-intelligence/tsconfig*.json', 'packages/resume-intelligence/src', 'packages/resume-intelligence/scripts',
+      'packages/object-storage/tsconfig.json', 'packages/object-storage/src', 'packages/enterprise-ai/index.js',
+      'packages/enterprise-ai/billing.js', 'packages/enterprise-ai/execution.js', 'packages/enterprise-ai/errors.js',
+      'packages/enterprise-ai/index.d.ts', 'packages/database-readiness/index.js', 'packages/database-readiness/index.d.ts',
+      'packages/database-readiness/structure-contract.js', 'packages/database-readiness/structure-contract.json',
+      'packages/runtime-lifecycle/index.js', 'packages/runtime-lifecycle/index.d.ts',
+    ]],
     ['deploy/Dockerfile.web', root, ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'web/package.json', 'web/index.html', 'web/tsconfig.json', 'web/vite.config.ts', 'web/src', 'web/public']],
     ['ocr-service/Dockerfile', resolve(root, 'ocr-service'), ['requirements.txt', 'main.py']],
   ]) {

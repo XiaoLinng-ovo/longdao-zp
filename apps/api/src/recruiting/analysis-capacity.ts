@@ -1,7 +1,7 @@
 import { HttpError } from '../http.js'
 import { organizationSchemaName } from '../db/tenant-context.js'
 import type { RepositoryQueryExecutor } from './repositories/types.js'
-import { loadResumeUploadLimits } from './upload-admission.js'
+import { loadResumeUploadLimitsFromPostgres } from './upload-admission.js'
 
 export async function analysisQueueDepth(db: RepositoryQueryExecutor, organizationId: string, routed = process.env.TENANT_SCHEMA_ROUTING === 'on') {
   const schemas: { organization_id: string; schema_name: string }[] = routed
@@ -27,7 +27,7 @@ export async function analysisQueueDepth(db: RepositoryQueryExecutor, organizati
 /** The caller must insert/requeue on this same transaction before releasing the lock. */
 export async function reserveAnalysisCapacity(db: RepositoryQueryExecutor, organizationId: string) {
   await db.query("SELECT pg_advisory_xact_lock(hashtext('smartrecruit:analysis-capacity'))")
-  const depth = await analysisQueueDepth(db, organizationId), limits = loadResumeUploadLimits()
+  const depth = await analysisQueueDepth(db, organizationId), limits = await loadResumeUploadLimitsFromPostgres(db)
   if (depth.total >= limits.queueLimit || depth.workspace >= limits.workspaceQueueLimit) {
     throw new HttpError(429, 'RESUME_ANALYSIS_QUEUE_FULL', '简历解析队列已满，请稍后重试', { retryable: true, retryAfterSeconds: 10 })
   }

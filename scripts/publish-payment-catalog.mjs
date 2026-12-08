@@ -1,4 +1,3 @@
-import '../apps/api/dist/src/env.js'
 import { parseArgs } from 'node:util'
 import { loadDatabaseConfig, createDatabasePool } from '../apps/api/dist/src/db/index.js'
 import { PaymentService } from '../apps/api/dist/src/payments/service.js'

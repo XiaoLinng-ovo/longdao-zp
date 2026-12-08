@@ -14,8 +14,8 @@ function context(workspace = 'company-a', path = '/api/v1/resume-import-batches/
 
 test('upload limits default to 6 global / 3 per workspace and reject invalid configuration', () => {
   assert.deepEqual(loadResumeUploadLimits({}), { concurrency: 6, workspaceConcurrency: 3, queueLimit: 2000, workspaceQueueLimit: 500 })
-  for (const value of ['0', '-1', '1.5', 'NaN', '101']) assert.throws(() => loadResumeUploadLimits({ RESUME_UPLOAD_CONCURRENCY: value }), /RESUME_UPLOAD_CONCURRENCY/)
-  assert.equal(loadResumeUploadLimits({ RESUME_UPLOAD_CONCURRENCY: '20' }).concurrency, 20)
+  for (const value of ['0', '-1', '1.5', 'NaN', '101']) assert.throws(() => loadResumeUploadLimits({ concurrency: value }), /concurrency/)
+  assert.equal(loadResumeUploadLimits({ concurrency: '20' }).concurrency, 20)
 })
 
 test('admission caps workspace and global uploads before body reading without blocking normal requests', async () => {

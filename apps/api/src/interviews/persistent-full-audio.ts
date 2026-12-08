@@ -27,9 +27,9 @@ function view(task: Task): FullAudioTranscriptionJob {
     progress: task.progress, text: task.text, updatedAt: new Date(task.updated_at).toISOString(), ...(task.last_error ? { error: task.last_error } : {}) }
 }
 
-export function loadFullAudioBudget(env: NodeJS.ProcessEnv = process.env): {platform:number;workspace:number} {
+export function loadFullAudioBudget(values: Record<string, unknown> = {}): {platform:number;workspace:number} {
   const read=(key:string,fallback:number)=>{
-    const value=Number(env[key] ?? fallback)
+    const value=Number(values[key] ?? fallback)
     if (!Number.isInteger(value) || value<1 || value>16) throw new Error(key+' 必须在 1 到 16 之间')
     return value
   }
@@ -43,7 +43,7 @@ export class PersistentFullAudioTranscription {
   cancel() { this.lifetime.abort() }
   constructor(private readonly pool: Pool, private readonly runtime: Runtime,
     private readonly transcribe = transcribeInterviewChunk, private readonly split: AudioSplitter = (audio, signal) => splitFullInterviewAudio(audio, undefined, signal),
-    private readonly budget = loadFullAudioBudget(), private readonly closeResources: () => Promise<void> = async () => {}) {}
+    private readonly budget: {platform:number;workspace:number} | undefined = undefined, private readonly closeResources: () => Promise<void> = async () => {}) {}
 
   close(): Promise<void> {
     this.cancel()
@@ -73,7 +73,7 @@ export class PersistentFullAudioTranscription {
     finally { client.release() }
   }
 
-  private async claim(): Promise<Task | undefined> {
+  private async claim(budget: {platform:number;workspace:number}): Promise<Task | undefined> {
     const client = await this.pool.connect()
     try {
       await client.query('BEGIN')
@@ -81,7 +81,7 @@ export class PersistentFullAudioTranscription {
       await client.query("UPDATE public.full_audio_transcription_tasks SET status=CASE WHEN inference_pending THEN 'unknown' WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,last_error=CASE WHEN inference_pending THEN '进程在识别调用期间中断，结果与费用待管理员核对，未自动重试' ELSE '处理租约过期，等待恢复' END,lease_token=NULL,lease_until=NULL,updated_at=now() WHERE status='processing' AND lease_until<now()")
       const token = randomUUID()
       const result = await client.query<Task>(
-        "UPDATE public.full_audio_transcription_tasks SET status='processing',attempts=attempts+1,lease_token=$1,lease_until=now()+interval '90 seconds',last_claimed_at=now(),last_error=NULL,updated_at=now() WHERE id=(SELECT t.id FROM public.full_audio_transcription_tasks t WHERE t.status='queued' AND (SELECT count(*) FROM public.full_audio_transcription_tasks a WHERE a.status='processing')<$2 AND (SELECT count(*) FROM public.full_audio_transcription_tasks a WHERE a.organization_id=t.organization_id AND a.status='processing')<$3 ORDER BY (SELECT max(a.last_claimed_at) FROM public.full_audio_transcription_tasks a WHERE a.organization_id=t.organization_id) NULLS FIRST,t.created_at,t.id FOR UPDATE OF t SKIP LOCKED LIMIT 1) RETURNING *", [token,this.budget.platform,this.budget.workspace])
+        "UPDATE public.full_audio_transcription_tasks SET status='processing',attempts=attempts+1,lease_token=$1,lease_until=now()+interval '90 seconds',last_claimed_at=now(),last_error=NULL,updated_at=now() WHERE id=(SELECT t.id FROM public.full_audio_transcription_tasks t WHERE t.status='queued' AND (SELECT count(*) FROM public.full_audio_transcription_tasks a WHERE a.status='processing')<$2 AND (SELECT count(*) FROM public.full_audio_transcription_tasks a WHERE a.organization_id=t.organization_id AND a.status='processing')<$3 ORDER BY (SELECT max(a.last_claimed_at) FROM public.full_audio_transcription_tasks a WHERE a.organization_id=t.organization_id) NULLS FIRST,t.created_at,t.id FOR UPDATE OF t SKIP LOCKED LIMIT 1) RETURNING *", [token,budget.platform,budget.workspace])
       await client.query('COMMIT')
       return result.rows[0]
     } catch (error) { await client.query('ROLLBACK').catch(() => undefined); throw error }
@@ -97,7 +97,14 @@ export class PersistentFullAudioTranscription {
 
   private async processOnce(): Promise<boolean> {
     if (this.lifetime.signal.aborted) return false
-    const task = await this.claim()
+    let budget = this.budget
+    if (!budget) {
+      const settings = await this.pool.query<{ key: string; value: unknown }>("SELECT key,value FROM public.system_settings WHERE key IN ('runtime.full_audio_shared_concurrency','runtime.full_audio_workspace_concurrency')")
+      if (settings.rows.length !== 2) throw new Error('FULL_AUDIO_RUNTIME_SETTINGS_MISSING')
+      const values = Object.fromEntries(settings.rows.map(row => [row.key.endsWith('shared_concurrency') ? 'FULL_AUDIO_SHARED_CONCURRENCY' : 'FULL_AUDIO_WORKSPACE_CONCURRENCY', row.value]))
+      budget = loadFullAudioBudget(values)
+    }
+    const task = await this.claim(budget)
     if (!task) return false
     const scoped = async () => {
       if (task.schema_name !== 'public') await requireReadyWorkspaceSchema(this.pool, task.organization_id)

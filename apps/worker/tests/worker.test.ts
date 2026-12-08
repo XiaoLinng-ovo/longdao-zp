@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { after, describe, it } from 'node:test'
-import { loadConfig } from '../src/config.js'
+import { loadConfig, loadWorkerRuntimeConfig } from '../src/config.js'
 import { classifyFailure, shouldRetryFailure, WorkerFailure } from '../src/errors.js'
 import { createResumeAnalysisHandler, type ResumeAnalysisResult } from '../src/handlers/resume-analysis.js'
 import { InMemoryIdempotencyStore, createTaskExecutor } from '../src/runner.js'
@@ -16,6 +16,20 @@ const basePayload = {
   mimeType: 'text/plain',
   text: '张三\nTypeScript Node.js PostgreSQL',
   source: 'test' as const,
+}
+
+function runtimeConfig(overrides: Record<string, unknown> = {}, env: NodeJS.ProcessEnv = {}) {
+  const values: Record<string, unknown> = {
+    poll_postgres: true,
+    use_llm_analysis: true,
+    max_attempts: 3,
+    concurrency: 3,
+    poll_interval_ms: 1000,
+    lease_duration_ms: 360_000,
+    ...overrides,
+  }
+  const pool = { query: async () => ({ rows: Object.entries(values).map(([key, value]) => ({ key: `runtime.worker.${key}`, value })) }) } as unknown as Pool
+  return loadWorkerRuntimeConfig(pool, loadConfig(env, 'test-host'))
 }
 
 void describe('worker task runtime', () => {
@@ -201,29 +215,30 @@ void describe('worker health', () => {
     assert.equal(state.snapshot().externalDependencies.clamav, 'not_configured')
   })
 
-  it('ignores legacy model environment settings', () => {
+  it('loads task policy from PostgreSQL and ignores legacy business environment settings', async () => {
     const disabled = loadConfig({ OPENAI_BASE_URL: 'https://llm.example/v1' }, 'test-host')
     const enabled = loadConfig({
       OPENAI_BASE_URL: 'https://llm.example/v1/',
       OPENAI_API_KEY: 'secret',
       OPENAI_MODEL: 'resume-model',
       OPENAI_TIMEOUT_MS: '45000',
+      WORKER_USE_LLM_ANALYSIS: 'false',
+      WORKER_LEASE_DURATION_MS: '200000',
     }, 'test-host')
     assert.equal('openai' in disabled, false)
     assert.equal('openai' in enabled, false)
-    assert.equal(enabled.leaseDurationMs, 60_000)
+    assert.equal(enabled.leaseDurationMs, 360_000)
     assert.equal(enabled.useLlmAnalysis, true)
-    assert.equal(loadConfig({ WORKER_USE_LLM_ANALYSIS: 'true' }, 'test-host').useLlmAnalysis, true)
-    assert.equal(loadConfig({ OPENAI_BASE_URL: 'https://llm.example/v1', OPENAI_API_KEY: 'secret', OPENAI_MODEL: 'resume-model', WORKER_USE_LLM_ANALYSIS: 'false' }, 'test-host').useLlmAnalysis, false)
-    assert.equal(loadConfig({ WORKER_LEASE_DURATION_MS: '200000' }, 'test-host').leaseDurationMs, 200_000)
+    assert.equal((await runtimeConfig({ poll_postgres: false, use_llm_analysis: false, lease_duration_ms: 60_000 })).useLlmAnalysis, false)
+    assert.equal((await runtimeConfig({ lease_duration_ms: 350_000 })).leaseDurationMs, 350_000)
   })
 
-  it('loads bounded worker concurrency from environment', () => {
+  it('loads bounded worker concurrency from PostgreSQL', async () => {
     assert.equal(loadConfig({}, 'test-host').concurrency, 3)
-    assert.equal(loadConfig({ WORKER_CONCURRENCY: '8' }, 'test-host').concurrency, 8)
-    assert.throws(() => loadConfig({ WORKER_CONCURRENCY: '0' }, 'test-host'), /WORKER_CONCURRENCY/)
-    assert.equal(loadConfig({ WORKER_CONCURRENCY: '20' }, 'test-host').concurrency, 20)
-    assert.throws(() => loadConfig({ WORKER_CONCURRENCY: '21' }, 'test-host'), /WORKER_CONCURRENCY/)
+    assert.equal((await runtimeConfig({ concurrency: 8 }, { WORKER_CONCURRENCY: '2' })).concurrency, 8)
+    await assert.rejects(runtimeConfig({ concurrency: 0 }), /WORKER_RUNTIME_SETTING_INVALID:concurrency/)
+    assert.equal((await runtimeConfig({ concurrency: 20 })).concurrency, 20)
+    await assert.rejects(runtimeConfig({ concurrency: 21 }), /WORKER_RUNTIME_SETTING_INVALID:concurrency/)
   })
 
   it('reports selected object storage readiness when the worker starts', async () => {

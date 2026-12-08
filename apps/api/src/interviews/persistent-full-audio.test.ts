@@ -14,6 +14,10 @@ function fixture(fail=false, inspectEnvironment?: (env: NodeJS.ProcessEnv) => vo
   const task={id:'task',organization_id:'org',interview_id:'interview',session_id:'session',schema_name:'public',storage_key:'key',source:'all' as const,fingerprint:'version',status:'processing',progress:0,text:'',next_chunk:0,lease_token:'token',updated_at:new Date(),last_error:null}
   const query=async(sql:string,values:unknown[]=[])=>{
     calls.push({sql,values})
+    if(sql.includes('system_settings')) return {rows:[
+      {key:'runtime.full_audio_shared_concurrency',value:2},
+      {key:'runtime.full_audio_workspace_concurrency',value:1},
+    ]}
     if(sql.startsWith('UPDATE') && sql.includes('last_claimed_at=now()')) return {rows:[task]}
     if(sql.startsWith('SELECT public.organization_service_available')) return {rows:[{available:true}]}
     if(sql.includes('RETURNING id')) return {rows:[{id:'task'}]}

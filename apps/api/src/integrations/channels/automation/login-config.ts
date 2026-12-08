@@ -19,17 +19,16 @@ export function readSecret(env: Environment, name: string): string {
 
 export function readChannelLoginConfig(enabled: boolean, env: Environment = process.env) {
   const production = env.NODE_ENV === 'production'
-  const flag = env.CHANNEL_LOGIN_ENABLED ?? (production ? 'off' : env.CHANNEL_BROWSER_LOGIN_PILOT ?? 'off')
-  if (!['on', 'off'].includes(flag)) throw invalid()
-  if (!enabled || flag === 'off') return undefined
+  if (!enabled) return undefined
   const mode = env.CHANNEL_DESKTOP_TRANSPORT ?? (production ? 'remote' : 'docker')
   if (!['docker', 'remote'].includes(mode) || (production && mode !== 'remote')) throw invalid()
   const capacity = Number(env.CHANNEL_LOGIN_CAPACITY ?? '2')
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 8) throw invalid()
   const activeKeyId = env.CHANNEL_CREDENTIAL_KEY_ID ?? ''
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(activeKeyId)) throw invalid()
   const encoded = readSecret(env, 'CHANNEL_CREDENTIAL_KEY_BASE64')
   const keyring = readSecret(env, 'CHANNEL_CREDENTIAL_KEYS_JSON')
+  if (!encoded && !keyring) return undefined
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(activeKeyId)) throw invalid()
   if (encoded && keyring) throw invalid()
   let values: unknown
   try { values = keyring ? JSON.parse(keyring) : { [activeKeyId]: encoded } } catch { throw invalid() }

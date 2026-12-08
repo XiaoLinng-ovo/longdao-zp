@@ -1,5 +1,4 @@
 /** Provision once. Never prints the value; keep the server .env or secret-manager version backed up. */
-import '../apps/api/dist/src/env.js'
 import { randomBytes } from 'node:crypto'
 import { resolveEnvFilePath, readEnvValues, writeEnvFile } from '../apps/api/dist/src/admin/env-file.js'
 

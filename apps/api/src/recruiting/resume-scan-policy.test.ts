@@ -4,10 +4,10 @@ import { initialResumeScanStatus } from './resume-scan-policy.js'
 
 describe('resume scan policy', () => {
   it('allows analysis by default when virus scanning is disabled', () => {
-    assert.equal(initialResumeScanStatus({}), 'clean')
+    assert.equal(initialResumeScanStatus(false), 'clean')
   })
 
   it('quarantines uploads only when virus scanning is explicitly enabled', () => {
-    assert.equal(initialResumeScanStatus({ RESUME_VIRUS_SCAN_ENABLED: 'true' }), 'quarantined')
+    assert.equal(initialResumeScanStatus(true), 'quarantined')
   })
 })

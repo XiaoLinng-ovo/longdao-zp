@@ -109,26 +109,18 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/modelscope/runtime.env}
       PGDATABASE: ${POSTGRES_DB:-smartrecruit}
       RECRUITING_QUARANTINE_ROOT: /data/object-storage
-      OCR_SERVICE_URL: http://ocr:8090
       FUNASR_BASE_URL: http://funasr:10095/transcribe
       FUNASR_TIMEOUT_MS: ${FUNASR_TIMEOUT_MS:-120000}
       FASTER_WHISPER_BASE_URL: http://faster-whisper:10096/transcribe
       FASTER_WHISPER_TIMEOUT_MS: ${FASTER_WHISPER_TIMEOUT_MS:-120000}
-      RESUME_VIRUS_SCAN_ENABLED: "false"
       ALLOWED_ORIGINS: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN to the ModelScope proxy origin in deploy/modelscope/runtime.env}
       AI_CONFIG_ENCRYPTION_KEY: ${AI_CONFIG_ENCRYPTION_KEY:?Set AI_CONFIG_ENCRYPTION_KEY in deploy/modelscope/runtime.env}
       PAYMENT_ENCRYPTION_KEY: ${PAYMENT_ENCRYPTION_KEY:-}
       AUTH_OTP_HMAC_SECRET: ${AUTH_OTP_HMAC_SECRET:?Set AUTH_OTP_HMAC_SECRET in deploy/modelscope/runtime.env}
       AUTH_MFA_ENCRYPTION_KEY: ${AUTH_MFA_ENCRYPTION_KEY:?Set AUTH_MFA_ENCRYPTION_KEY in deploy/modelscope/runtime.env}
-      AUTH_MFA_EXEMPT_EMAILS: ${AUTH_MFA_EXEMPT_EMAILS:-admin@smartrecruit.local}
       AUTH_TRUSTED_PROXY_IPS: ${AUTH_TRUSTED_PROXY_IPS:-172.16.0.0/12}
-      TURNSTILE_ENABLED: ${TURNSTILE_ENABLED:-false}
-      TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
-      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
-      ENV_FILE_PATH: /config/runtime.env
     volumes:
       - ${SMARTRECRUIT_DATA_ROOT:-/mnt/workspace/smartrecruit-data}/object-storage:/data/object-storage
-      - ./modelscope/runtime.env:/config/runtime.env
     depends_on:
       postgres: { condition: service_healthy }
       ocr: { condition: service_healthy }
@@ -149,16 +141,11 @@ services:
       PGUSER: ${POSTGRES_USER:-smartrecruit}
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/modelscope/runtime.env}
       PGDATABASE: ${POSTGRES_DB:-smartrecruit}
-      WORKER_DB_POLL: "true"
       WORKER_HEALTH_HOST: 0.0.0.0
       WORKER_HEALTH_PORT: 4001
-      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-3}
       RECRUITING_QUARANTINE_ROOT: /data/object-storage
-      RESUME_VIRUS_SCAN_ENABLED: "false"
-      ENV_FILE_PATH: /config/runtime.env
     volumes:
       - ${SMARTRECRUIT_DATA_ROOT:-/mnt/workspace/smartrecruit-data}/object-storage:/data/object-storage
-      - ./modelscope/runtime.env:/config/runtime.env
     depends_on:
       postgres: { condition: service_healthy }
       api: { condition: service_started }

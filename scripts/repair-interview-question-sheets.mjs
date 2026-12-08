@@ -1,4 +1,3 @@
-import '../apps/api/dist/src/env.js'
 import assert from 'node:assert/strict'
 import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'

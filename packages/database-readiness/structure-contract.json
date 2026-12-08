@@ -632,6 +632,26 @@
       "version": "0126",
       "name": "0126_channel_publication_executions.sql",
       "sha256": "a9adf6556f333d6eb02f118a07ef250211db8444cb1fd3515c376b764d90b282"
+    },
+    {
+      "version": "0127",
+      "name": "0127_platform_runtime_settings.sql",
+      "sha256": "ea042893ff476c49f40ff8a08652a09b724a19385097762e03f1cfd1d0ebfa16"
+    },
+    {
+      "version": "0128",
+      "name": "0128_database_runtime_defaults.sql",
+      "sha256": "ea242d8ba931e02613ce6c6a4ed42e7b32ff41588907fd0e0eb9c92a22250ab7"
+    },
+    {
+      "version": "0129",
+      "name": "0129_auth_runtime_policy.sql",
+      "sha256": "702f7a9494efc19c29fef141d99a66286cc3a3475f362fc96cb9d0555785bc2c"
+    },
+    {
+      "version": "0130",
+      "name": "0130_payment_runtime_policy.sql",
+      "sha256": "05c16c0d3afe701393e7fcb0bef76ea06947998870c99f2e2d4aac0f4c8a6225"
     }
   ],
   "public": [

@@ -1,6 +1,6 @@
 # SmartRecruit Pro Worker
 
-`apps/worker` 是 SmartRecruit Pro 的异步任务运行时。启用 `WORKER_DB_POLL=true` 后使用 PostgreSQL 租约领取持久化任务；同时配置 `CLAMAV_HOST` 后，会先扫描隔离区简历，只有 `clean` 文件才允许进入分析。
+`apps/worker` 是 SmartRecruit Pro 的异步任务运行时。Worker 启动时从 PostgreSQL 读取运行参数，并使用数据库租约领取持久化任务；同时配置 `CLAMAV_HOST` 后，会先扫描隔离区简历，只有 `clean` 文件才允许进入分析。
 
 ## 当前能力
 
@@ -42,18 +42,15 @@ Worker 不会因为分析结果自动淘汰、录用或发放 Offer。
 | `NODE_ENV` | `development` | 运行环境 |
 | `WORKER_ID` | `${hostname}-${pid}` | Worker 实例标识 |
 | `WORKER_QUEUE_NAME` | `smartrecruit.tasks` | 预留队列名称 |
-| `WORKER_MAX_ATTEMPTS` | `3` | 默认最大尝试次数 |
-| `WORKER_CONCURRENCY` | `1` | 同时处理的分析任务数，范围 1–20；PDF/OCR 场景建议保持 1 |
-| `WORKER_POLL_INTERVAL_MS` | `1000` | 预留轮询间隔 |
-| `WORKER_LEASE_DURATION_MS` | `60000` | 预留任务租约时间 |
 | `WORKER_HEALTH_HOST` | `127.0.0.1` | 健康检查监听地址 |
 | `WORKER_HEALTH_PORT` | `4001` | 健康检查监听端口，`0` 表示随机端口 |
 | `WORKER_SHUTDOWN_TIMEOUT_MS` | `10000` | 预留优雅停止超时 |
-| `WORKER_DB_POLL` | `false` | 是否从 PostgreSQL 领取持久化分析及扫描任务 |
 | `CLAMAV_HOST` | 未配置 | clamd 主机；未配置时不启动扫描循环 |
 | `CLAMAV_PORT` | `3310` | clamd TCP 端口 |
 | `CLAMAV_TIMEOUT_MS` | `30000` | 单次扫描超时 |
 | `RECRUITING_QUARANTINE_ROOT` | `data/resumes/quarantine` | API 与 Worker 共享的隔离文件绝对路径 |
+
+任务最大尝试次数、并发数、轮询周期、租约时长、OCR 地址和任务开关的默认值保存在 PostgreSQL 的 `system_settings` 中，由系统管理端维护。缺少数据库默认设置时 Worker 会拒绝启动，不回退到 `.env`。
 
 ## 独立运行
 

@@ -4,6 +4,7 @@ import { HttpError } from "../http.js";
 import { decryptConfig, uuid, type MerchantConfig } from "./security.js";
 import { createProvider, downloadAlipayBill, type PaymentProvider } from "./providers.js";
 import { parseBill, type BillEntry } from "./bill-format.js";
+import { readSystemSetting } from '../admin/platform-runtime-settings.js';
 type Row=Record<string,any>;
 export interface BillDifference { type:string; outTradeNo:string; transactionId?:string; refundId?:string; expectedFen?:number; actualFen?:number; localStatus?:string }
 export function compareBill(entries:BillEntry[],orders:Row[],date:string) {
@@ -81,7 +82,7 @@ export class AlipayBills {
     }
   }
   async sweep() {
-    if(this.env.PAYMENT_BILL_AUTO_ENABLED==='false')return;
+    if(!await readSystemSetting(this.pool, 'runtime.payment_bill_auto_enabled', true))return;
     // Run at 10:00 China time, leaving a buffer after the normal next-morning bill generation window.
     const hour=Number(new Date(Date.now()+8*3600000).toISOString().slice(11,13));
     if(hour<10)return;

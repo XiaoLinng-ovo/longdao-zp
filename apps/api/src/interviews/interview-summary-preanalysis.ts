@@ -31,7 +31,10 @@ export function classificationCache(pool: Pool, sessionId: string, claim?: strin
 export class InterviewSummaryPreanalysisService {
  constructor(private readonly pool: Pool, private readonly fetchImpl: typeof fetch = fetch) {}
  async processPending(): Promise<boolean> {
-  const orgs=summaryOptimizationOrganizations()
+  const settingRows = await this.pool.query<{key:string;value:unknown}>("SELECT key,value FROM public.system_settings WHERE key IN ('runtime.interview_summary_optimization_organizations','runtime.interview_summary_provisional_evidence')")
+  const settingValues = new Map(settingRows.rows.map(item=>[item.key,item.value]))
+  const organizations = typeof settingValues.get('runtime.interview_summary_optimization_organizations') === 'string' ? settingValues.get('runtime.interview_summary_optimization_organizations') as string : ''
+  const orgs=summaryOptimizationOrganizations(organizations)
   if(!orgs.length) return false
   const claim=randomUUID()
   const found=await this.pool.query(`UPDATE interview_live_sessions SET summary_preanalysis_claim=$1::uuid,
@@ -78,7 +81,7 @@ export class InterviewSummaryPreanalysisService {
    await createInterviewSummaryGenerator({...config,timeoutMs:45000},guardedFetch,undefined,undefined,{
     signal:AbortSignal.timeout(90000),maxRequestAttempts:1,classificationBatchSize:12,
     classificationOnly:true,classificationCache:cache,
-    provisionalEvidence:summaryOptimizationFlags(String(row.organization_id)).provisionalEvidence,
+    provisionalEvidence:summaryOptimizationFlags(String(row.organization_id), {organizations, provisionalEvidence:settingValues.get('runtime.interview_summary_provisional_evidence') === true}).provisionalEvidence,
     stages:summaryStages(this.pool,String(row.id),claim),
    }).generate(base,context)
    if(!dispatched) delay=60

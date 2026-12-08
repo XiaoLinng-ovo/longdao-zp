@@ -1,4 +1,3 @@
-import { readEnvValues, resolveEnvFilePath, writeEnvFile } from '../../admin/env-file.js'
 import nodemailer from 'nodemailer'
 import sanitizeHtml from 'sanitize-html'
 import postcss from 'postcss'
@@ -21,9 +20,8 @@ function parsePort(value: string): number { const port = Number(value); if (!Num
 function parseBoolean(value: string): boolean { if (value.toLowerCase() === 'true') return true; if (value.toLowerCase() === 'false') return false; throw new Error('SMTP_SECURE 必须为 true 或 false') }
 function validateNoNewline(value: string, key: string): void { if (/\r|\n/u.test(value)) throw new Error(`${key} 不能包含换行符`) }
 
-async function savedValues(filePath: string, env: NodeJS.ProcessEnv = process.env): Promise<Record<SmtpEnvKey, string>> {
-  const fileValues = await readEnvValues(filePath)
-  return Object.fromEntries(SMTP_ENV_KEYS.map((key) => [key, text(fileValues.get(key)) || text(env[key])])) as Record<SmtpEnvKey, string>
+export function smtpValues(input: Record<string, unknown>): Record<SmtpEnvKey, string> {
+  return Object.fromEntries(SMTP_ENV_KEYS.map((key) => [key, text(input[key])])) as Record<SmtpEnvKey, string>
 }
 function settingsFrom(values: Record<SmtpEnvKey, string>): { host: string; port: number; secure: boolean; user: string; password: string; from: string } {
   for (const key of SMTP_ENV_KEYS) if (!values[key]) throw new Error(`请先配置 ${key}`)
@@ -31,23 +29,26 @@ function settingsFrom(values: Record<SmtpEnvKey, string>): { host: string; port:
   if (!/^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/u.test(from) && !/<[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+>$/u.test(from)) throw new Error('SMTP_FROM 必须是有效的发件邮箱或“显示名 <邮箱>”')
   return { host: values.SMTP_HOST, port: parsePort(values.SMTP_PORT), secure: parseBoolean(values.SMTP_SECURE), user: values.SMTP_USER, password: values.SMTP_PASSWORD, from }
 }
+export function validateSmtpConfiguration(input: Record<string, unknown>): void {
+  settingsFrom(smtpValues(input))
+}
 function createTransport(values: Record<SmtpEnvKey, string>) { const settings = settingsFrom(values); return nodemailer.createTransport({ host: settings.host, port: settings.port, secure: settings.secure, connectionTimeout: 15_000, greetingTimeout: 15_000, socketTimeout: 30_000, auth: { user: settings.user, pass: settings.password } }) }
 
-export async function readSmtpEnvSettings(filePath = resolveEnvFilePath()): Promise<SmtpEnvSettings> {
-  const values = await savedValues(filePath)
+export function readSmtpSettings(input: Record<string, unknown>): SmtpEnvSettings {
+  const values = smtpValues(input)
   return Object.fromEntries(SMTP_ENV_KEYS.map((key) => { const value = text(values[key]); return [key, { value: SECRET_KEYS.has(key) ? mask(value) : value, configured: Boolean(value), masked: SECRET_KEYS.has(key) }] })) as SmtpEnvSettings
 }
 
-export async function updateSmtpEnvSettings(filePath = resolveEnvFilePath(), patch: SmtpEnvPatch): Promise<SmtpEnvSettings> {
-  for (const [key, value] of Object.entries(patch)) { if (!(SMTP_ENV_KEYS as readonly string[]).includes(key)) throw new Error(`不支持的 SMTP 配置项：${key}`); if (typeof value !== 'string') throw new Error(`${key} 必须是字符串`); validateNoNewline(value, key) }
-  settingsFrom({ ...(await savedValues(filePath)), ...patch } as Record<SmtpEnvKey, string>)
-  await writeEnvFile(filePath, patch)
-  for (const [key, value] of Object.entries(patch)) process.env[key] = value
-  return readSmtpEnvSettings(filePath)
+export function validateSmtpSettingsPatch(patch: SmtpEnvPatch): void {
+  for (const [key, value] of Object.entries(patch)) {
+    if (!(SMTP_ENV_KEYS as readonly string[]).includes(key)) throw new Error('不支持的 SMTP 配置项：' + key)
+    if (typeof value !== 'string') throw new Error(key + ' 必须是字符串')
+    validateNoNewline(value, key)
+  }
 }
 
-export async function testSmtpConnection(patch: SmtpEnvPatch = {}, env: NodeJS.ProcessEnv = process.env, filePath = resolveEnvFilePath()): Promise<SmtpConnectionResult> {
-  try { await createTransport({ ...(await savedValues(filePath, env)), ...patch } as Record<SmtpEnvKey, string>).verify(); return { ok: true, message: 'SMTP 连接正常' } }
+export async function testSmtpConnection(patch: SmtpEnvPatch = {}, env: NodeJS.ProcessEnv = {}): Promise<SmtpConnectionResult> {
+  try { await createTransport({ ...smtpValues(env), ...patch } as Record<SmtpEnvKey, string>).verify(); return { ok: true, message: 'SMTP 连接正常' } }
   catch (error) { return { ok: false, message: `SMTP 连接失败：${error instanceof Error ? error.message : '未知错误'}` } }
 }
 
@@ -209,7 +210,7 @@ function htmlToPlainText(html: string): string {
     .trim()
 }
 
-export async function sendSmtpMail(input: { to: string; subject: string; markdown?: string; html?: string; messageId?: string; attachment?: PdfMailAttachment }, env: NodeJS.ProcessEnv = process.env, filePath = resolveEnvFilePath()): Promise<void> {
+export async function sendSmtpMail(input: { to: string; subject: string; markdown?: string; html?: string; messageId?: string; attachment?: PdfMailAttachment }, env: NodeJS.ProcessEnv = {}): Promise<void> {
   const to = text(input.to); const subject = text(input.subject)
   const markdown = text(input.markdown); const html = text(input.html)
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(to)) throw new Error('收件人邮箱格式无效')
@@ -217,7 +218,7 @@ export async function sendSmtpMail(input: { to: string; subject: string; markdow
   if (!html && !markdown) throw new Error('邮件正文不能为空')
   if ((html || markdown).length > 50_000) throw new Error('邮件正文不能超过 50000 个字符')
   if (input.messageId && !/^<[a-zA-Z0-9.@-]+>$/u.test(input.messageId)) throw new Error('邮件标识无效')
-  const values = await savedValues(filePath, env); const from = settingsFrom(values).from
+  const values = smtpValues(env); const from = settingsFrom(values).from
   const renderedHtml = html ? renderRichEmailHtml(html) : renderMarkdownEmail(markdown)
   const plainText = html ? htmlToPlainText(html) : markdown
   const result = await createTransport(values).sendMail({ from, to, subject, ...(input.messageId ? { messageId: input.messageId } : {}), text: plainText, html: renderedHtml, ...(input.attachment ? { attachments: [{ filename: input.attachment.filename, content: input.attachment.content, contentType: 'application/pdf' }] } : {}) })

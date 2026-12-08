@@ -26,7 +26,6 @@ const DEFAULT_USERS = [
 
 try {
   assertDevelopmentSeedAllowed()
-  await import('../apps/api/dist/src/env.js')
   assertDevelopmentSeedAllowed()
   const passwordOverride = process.env.SEED_PASSWORD?.trim()
   const { loadDatabaseConfig, createDatabasePool } = await import('../apps/api/dist/src/db/index.js')

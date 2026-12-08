@@ -21,7 +21,9 @@ test('password dialog requires delivered current-email OTP and consumes it only 
     destination = input.to
     if (rejectMail) throw new Error('private SMTP error')
   } }, env)
-  const service = new AuthService(store, { env, verificationService })
+  const service = new AuthService(store, { env, verificationService, resolveSecurityPolicy: async () => ({
+    mfaRequired: false, mfaExemptEmails: ['reserved@example.invalid'], turnstile: { enabled: false, siteKey: '', secretKey: '' },
+  }) })
   const user = (await store.findUserByEmailPassword('admin@smartrecruit.local', 'admin123'))!
   const login = await store.createSession(user)
   const auth: AuthContext = { user, method: 'session', sessionId: login.session.sessionId }
@@ -73,7 +75,9 @@ test('account credential changes preserve identity, require delivered account-bo
     if (rejectMail) throw new Error('SMTP secret must never appear in the API error')
     if (holdMail) { notifyMailStarted?.(); await holdMail }
   } }, env)
-  const service = new AuthService(store, { env, verificationService })
+  const service = new AuthService(store, { env, verificationService, resolveSecurityPolicy: async () => ({
+    mfaRequired: false, mfaExemptEmails: ['reserved@example.invalid'], turnstile: { enabled: false, siteKey: '', secretKey: '' },
+  }) })
   const original = (await store.findUserByEmailPassword('admin@smartrecruit.local', 'admin123'))!
   const originalPasswordHash = (await store.findUserForPasswordAuthentication(original.email, 'admin123'))!.passwordHash
   await store.createWorkspace(original.id, { name: '合成安全测试企业', kind: 'test' })

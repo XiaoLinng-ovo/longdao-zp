@@ -20,6 +20,7 @@ import { validateResumeUpload } from './file-security.js'
 import { extractResumeText } from './resume-text-extractor.js'
 import { bindBillingEnv } from '@smartrecruit-pro/enterprise-ai'
 import { createHttpOcrClient, meteredOcrClient } from './ocr-client.js'
+import { readSystemSetting } from '../admin/platform-runtime-settings.js'
 import mammoth from 'mammoth'
 import { resumeExperienceView } from './resume-experience-view.js'
 import { createObjectStorageFromEnv, type ObjectStorage } from '@smartrecruit-pro/object-storage'
@@ -641,6 +642,7 @@ export class RecruitingService {
     objectStorage?: ObjectStorage,
     repository?: NormalizedRecruitingRepository,
     private readonly resolveBillingEnv?: () => Promise<NodeJS.ProcessEnv>,
+    private readonly resolveResumeScanStatus?: () => Promise<'clean' | 'quarantined'>,
   ) {
     this.ownsObjectStorage = !objectStorage
     this.objectStorage = objectStorage ?? createObjectStorageFromEnv(process.env, quarantineRoot)
@@ -668,11 +670,12 @@ export class RecruitingService {
   /** 为当前请求创建企业级数据视图，共享连接池和对象存储，不跨请求泄露租户范围。 */
   forOrganization(organizationId?: string): RecruitingService {
     if (!this.repository || !organizationId?.trim()) return this
-    return new RecruitingService(undefined, process.env.RECRUITING_QUARANTINE_ROOT || resolve(process.cwd(), '../../data/resumes/quarantine'), this.objectStorage, this.repository.withOrganization(organizationId.trim()), async () => bindBillingEnv({}, this.repository!.pool, organizationId.trim()))
+    return new RecruitingService(undefined, process.env.RECRUITING_QUARANTINE_ROOT || resolve(process.cwd(), '../../data/resumes/quarantine'), this.objectStorage, this.repository.withOrganization(organizationId.trim()), async () => bindBillingEnv({}, this.repository!.pool, organizationId.trim()), this.resolveResumeScanStatus)
   }
 
-  private extractText(content: Buffer, filename: string, mimeType?: string): Promise<string> {
-    const client = createHttpOcrClient()
+  private async extractText(content: Buffer, filename: string, mimeType?: string): Promise<string> {
+    const baseUrl = this.repository ? await readSystemSetting(this.repository.pool, 'runtime.ocr_service_url', '') : ''
+    const client = createHttpOcrClient(baseUrl)
     return extractResumeText(content, filename, mimeType, this.resolveBillingEnv ? meteredOcrClient(client, this.resolveBillingEnv) : client)
   }
 
@@ -2046,7 +2049,8 @@ export class RecruitingService {
     const attempt = await this.repository.registerResumeWrite(candidateId, storageKey, locationId, validatedUpload.contentHash)
     const plan: PreparedResumeUpload = {
       input: { id, candidateId, ...(input.applicationId ? { applicationId: input.applicationId } : {}), storageKey,
-        originalFilename: filename, mimeType, sizeBytes: payload.length, contentHash: validatedUpload.contentHash, scanStatus: initialResumeScanStatus() },
+        originalFilename: filename, mimeType, sizeBytes: payload.length, contentHash: validatedUpload.contentHash,
+        scanStatus: this.resolveResumeScanStatus ? await this.resolveResumeScanStatus() : initialResumeScanStatus() },
       attempt, locationId, acknowledged: false,
       write: async () => { await this.putResumeObject(storageKey, payload, mimeType); plan.acknowledged = true },
     }

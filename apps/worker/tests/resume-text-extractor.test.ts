@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { extractResumeText } from '../src/resume-text-extractor.js'
+import { extractResumeText as extractResumeTextWithConfig } from '../src/resume-text-extractor.js'
+
+const extractResumeText = (content: Buffer, filename: string, mimeType?: string) =>
+  extractResumeTextWithConfig(content, filename, mimeType, undefined, async () => process.env.OCR_SERVICE_URL ?? '')
 
 function positionedPdf(customStream?: string, extraPage?: 'image' | 'blank' | 'header-image' | 'portrait', cjk = false, rasterBody = false): Buffer {
   // Draw headings last, reproducing template PDFs whose content-stream order

@@ -41,6 +41,13 @@ export function startPersistedPoll(options: PersistedPollOptions): () => Promise
     ...(options.now === undefined ? {} : { now: options.now }),
   })
   const resolver = createResumePayloadResolver(store, {
+    resolveOcrBaseUrl: async () => {
+      const db = await options.pool.connect()
+      try {
+        const result = await db.query<{ value: string }>("SELECT value FROM public.system_settings WHERE key='runtime.ocr_service_url'")
+        return typeof result.rows[0]?.value === 'string' ? result.rows[0].value : ''
+      } finally { db.release() }
+    },
     resolveBillingEnv: async task => {
       const billingPool = {connect: () => options.pool.connect(), query: async (text: string, values?: unknown[]) => { const db = await options.pool.connect(); try { return await db.query(text, values) } finally { db.release() } }}
       const result = await billingPool.query('SELECT t.organization_id FROM analysis_tasks t JOIN resumes r ON r.id=t.resume_id AND r.organization_id=t.organization_id WHERE t.id=$1 AND t.resume_id=$2 AND public.organization_service_available(t.organization_id)', [task.id,task.resumeId])

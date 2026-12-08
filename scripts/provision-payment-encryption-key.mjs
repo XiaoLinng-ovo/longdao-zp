@@ -1,5 +1,4 @@
 /** Never prints or replaces an existing payment master key. Back up the protected server env. */
-import "../apps/api/dist/src/env.js";
 import { randomBytes } from "node:crypto";
 import {
   resolveEnvFilePath,

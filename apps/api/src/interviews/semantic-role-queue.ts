@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { roleReviewOrganizations } from './semantic-role-flags.js'
+import { readSystemSetting } from '../admin/platform-runtime-settings.js'
 import type { Pool, PoolClient } from 'pg'
 import { correctedContentFingerprint, transcriptRoleReviewWarning, type CorrectedTranscriptTurn } from './transcript-postprocessing.js'
 import { loadRoleManifest } from './completion-review.js'
@@ -44,7 +45,7 @@ export class SemanticRoleQueue {
   constructor(private readonly pool: Pool) {}
 
   async claim(): Promise<RoleQueueClaim | null> {
-    const organizations = roleReviewOrganizations()
+    const organizations = roleReviewOrganizations(await readSystemSetting(this.pool, 'runtime.semantic_role_review_organizations', ''))
     if (organizations?.length === 0) return null
     const claim = randomUUID()
     const result = await this.pool.query(

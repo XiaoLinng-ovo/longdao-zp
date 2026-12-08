@@ -8,12 +8,13 @@ import { PlatformService } from './platform/service.js';
 import { PlatformUsersService } from './platform/users/service.js';
 import { PlatformOperatorsService } from './admin/platform-operators.js';
 import { OperationalRecoveryService } from './admin/operational-recovery.js';
+import { PlatformRuntimeSettingsStore, readSystemSetting } from './admin/platform-runtime-settings.js';
 
 import { mapTrialQuotaError, TrialQuotaService } from './platform/trial-quota.js';
 import { EnterpriseAiStore, PlatformAiStore, EnterpriseAiError, validateEnterpriseAiPatch, validateSelfServiceAiPatch, SELF_SERVICE_AI_BASE_URL, assertAiEndpointAllowed, meterAiOperation, createBillingFetch } from '@smartrecruit-pro/enterprise-ai';
 import { TodoNotifications } from './recruiting/todo-notifications.js';
 import { testAiConnection } from './admin/ai-settings.js';
-import { decodePdfAttachment, readSmtpEnvSettings, renderRichEmailHtml, renderMarkdownEmail, sendSmtpMail, testSmtpConnection, updateSmtpEnvSettings } from './integrations/email/smtp.js';
+import { decodePdfAttachment, renderRichEmailHtml, renderMarkdownEmail, sendSmtpMail } from './integrations/email/smtp.js';
 import type { Middleware } from './http.js';
 import { HttpError } from './http.js';
 import { OfferEmailDeliveryStore } from './integrations/email/delivery-store.js';
@@ -97,7 +98,8 @@ function originIsStrict(): boolean {
 export function createRouteMiddleware(pool: Pool, authService: AuthService): { middleware: Middleware; close(): Promise<void> } {
 const roleReviewQueue = new SemanticRoleQueue(pool);
 const recruitingService = new RecruitingService(undefined, undefined, undefined,
-  process.env.NODE_ENV === 'test' ? undefined : new NormalizedRecruitingRepository(pool));
+  process.env.NODE_ENV === 'test' ? undefined : new NormalizedRecruitingRepository(pool), undefined,
+  async () => (await new PlatformRuntimeSettingsStore(pool).get('resume_security')).virusScanEnabled === true ? 'quarantined' : 'clean');
 const resumeImportPool = process.env.NODE_ENV === 'test' ? undefined : pool;
 const memoryResumeImports = new MemoryResumeImportStore();
 const liveInterviewSessions = new LiveInterviewSessionRepository(pool);
@@ -133,11 +135,9 @@ const dingTalkJobSync = new DingTalkJobSyncService(
   { platformBaseUrl: process.env.PLATFORM_BASE_URL || 'http://127.0.0.1:5174' },
 );
 const usePostgres = process.env.NODE_ENV !== 'test';
-const channelManagementEnabled = usePostgres && process.env.CHANNEL_CONNECTION_MANAGEMENT === 'on';
-const channelLogin = createConfiguredChannelLogin(pool, channelManagementEnabled);
-const publicationFlag = process.env.CHANNEL_PUBLICATION_ENABLED ?? 'off';
-if (!['on', 'off'].includes(publicationFlag)) throw new Error('CHANNEL_PUBLICATION_CONFIGURATION_INVALID');
-if (publicationFlag === 'on' && !channelLogin?.publication) throw new Error('CHANNEL_PUBLICATION_DESKTOP_REQUIRED');
+const channelLogin = createConfiguredChannelLogin(pool, usePostgres);
+const channelManagementEnabled = async () => usePostgres && await readSystemSetting<boolean>(pool, 'runtime.channel_connection_management', false);
+const channelPublicationEnabled = async () => usePostgres && await readSystemSetting<boolean>(pool, 'runtime.channel_publication_enabled', false);
 const emailDeliveries = usePostgres ? new OfferEmailDeliveryStore(pool) : undefined;
 const AUTH_COOKIE = 'smartrecruit_session';
 const SESSION_COOKIE_MAX_AGE = 60 * 60 * 12;
@@ -307,8 +307,8 @@ function withoutOfferApproval<T extends object>(value: T): Omit<T, 'approval'> {
   return result
 }
 
-function requireDingTalkToken(context: Parameters<Middleware>[0]): void {
-  const configured = process.env.DINGTALK_INTEGRATION_TOKEN?.trim()
+function requireDingTalkToken(context: Parameters<Middleware>[0], configuredValue: string): void {
+  const configured = configuredValue.trim()
   const authorization = Array.isArray(context.req.headers.authorization) ? '' : context.req.headers.authorization?.trim()
   const match = authorization?.match(/^Bearer\s+(.+)$/i)
   const provided = match?.[1]?.trim()
@@ -362,7 +362,8 @@ const routeMiddleware: Middleware = async (context, next) => {
   if (path === '/api/v1/ready') {
     const voice = await probeVoiceHealth()
     const funasrStatus = voice.funasr, fasterWhisperStatus = voice.fasterWhisper
-    const ocrStatus = process.env.OCR_SERVICE_URL?.trim() ? 'ok' : 'unavailable'
+    const ocrUrl = usePostgres ? await readSystemSetting<string>(pool, 'runtime.ocr_service_url', '') : ''
+    const ocrStatus = ocrUrl.trim() ? 'ok' : 'unavailable'
     let llmStatus = 'not_configured'
     if (usePostgres) {
       try {
@@ -436,7 +437,7 @@ const routeMiddleware: Middleware = async (context, next) => {
 
   if (path === '/api/v1/auth/security-config' && method === 'GET') {
     context.res.setHeader('cache-control', 'no-store');
-    sendSuccess(context, authService.getSecurityConfig());
+    sendSuccess(context, await authService.getSecurityConfig());
     return;
   }
 
@@ -733,7 +734,8 @@ const routeMiddleware: Middleware = async (context, next) => {
     if (!/^application\/json(?:\s*;|\s*$)/i.test(contentType.trim())) {
       throw new HttpError(415, 'UNSUPPORTED_MEDIA_TYPE', '钉钉岗位同步仅支持 application/json');
     }
-    requireDingTalkToken(context)
+    const dingtalkSettings = await adminService.getDingTalkRuntimeSettings()
+    requireDingTalkToken(context, String(dingtalkSettings.DINGTALK_INTEGRATION_TOKEN ?? ''))
     try {
       const result = await dingTalkJobSync.publish(await readJson(context) as never)
       sendSuccess(context, result, result.status === 'draft' ? 201 : 200)
@@ -785,8 +787,10 @@ const routeMiddleware: Middleware = async (context, next) => {
   try {
     if (shouldProtectCsrf(method, process.env.REQUIRE_CSRF)) {
       const origin = Array.isArray(context.req.headers.origin) ? undefined : context.req.headers.origin;
-      if ((origin || originIsStrict()) && !isAllowedRequestOrigin(context.req) &&
-          !isAllowedResumeUploadOrigin(origin, [], path, method, process.env.RESUME_UPLOAD_RELAX_ORIGIN)) throw new HttpError(403, 'CSRF_ORIGIN_MISMATCH', '请求来源不受信任');
+      if ((origin || originIsStrict()) && !isAllowedRequestOrigin(context.req)) {
+        const relaxed = usePostgres && await readSystemSetting(pool, 'runtime.resume_upload_relax_origin', false)
+        if (!isAllowedResumeUploadOrigin(origin, [], path, method, relaxed ? 'true' : 'false')) throw new HttpError(403, 'CSRF_ORIGIN_MISMATCH', '请求来源不受信任');
+      }
       const headerToken = Array.isArray(context.req.headers['x-csrf-token']) ? undefined : context.req.headers['x-csrf-token'];
       const cookieHeader = Array.isArray(context.req.headers.cookie) ? undefined : context.req.headers.cookie;
       const cookieToken = readCookie(cookieHeader, 'smartrecruit_csrf', { production: process.env.NODE_ENV === 'production' });
@@ -808,7 +812,7 @@ const routeMiddleware: Middleware = async (context, next) => {
       const allowedProviders = (['boss', 'liepin', '51job'] as BrowserChannelProvider[]).filter(provider => channelSettings[provider].enabled);
       await handleChannelConnectionRequest(context,
         (organizationId, ownerUserId) => new ChannelFoundationStore(pool, organizationId, ownerUserId),
-        usePostgres, channelLogin, publicationFlag === 'on', allowedProviders);
+        await channelManagementEnabled(), channelLogin, await channelPublicationEnabled(), allowedProviders);
       return;
     }
     const isWorkspaceAdmin = async () => {
@@ -1110,6 +1114,13 @@ const routeMiddleware: Middleware = async (context, next) => {
     const adminRoleMatch = path.match(/^\/api\/v1\/admin\/roles\/([^/]+)$/);
     if (adminRoleMatch && method === 'PATCH') { requireSystemAdministrator(auth); sendSuccess(context, await adminService.updateRole(adminRoleMatch[1]!, await readJson(context) as never, auth.user.id, context.requestId)); return; }
     if (path === '/api/v1/admin/settings' && method === 'GET') { requireSystemAdministrator(auth); sendSuccess(context, await adminService.getSettings()); return; }
+    if (path === '/api/v1/admin/auth-security-settings' && (method === 'GET' || method === 'PATCH')) {
+      requireSystemAdministrator(auth)
+      context.res.setHeader('cache-control', 'no-store')
+      sendSuccess(context, method === 'GET' ? await adminService.getAuthSecuritySettings()
+        : await adminService.updateAuthSecuritySettings(await readJson(context) as Record<string, unknown>, auth.user.id, context.requestId))
+      return
+    }
     if (path === '/api/v1/admin/settings' && method === 'PATCH') { requireSystemAdministrator(auth); sendSuccess(context, await adminService.updateSettings(await readJson(context) as never, auth.user.id, context.requestId)); return; }
     if (path === '/api/v1/admin/dingtalk-settings' && method === 'GET') { requireSystemAdministrator(auth); sendSuccess(context, await adminService.getDingTalkSettings()); return; }
     if (path === '/api/v1/admin/dingtalk-settings' && method === 'PATCH') { requireSystemAdministrator(auth); sendSuccess(context, await adminService.updateDingTalkSettings(await readJson(context) as never, auth.user.id, context.requestId)); return; }
@@ -1164,16 +1175,15 @@ const routeMiddleware: Middleware = async (context, next) => {
       sendSuccess(context, { resolved: true })
       return
     }
-    if (path === '/api/v1/admin/smtp-settings' && method === 'GET') { requireSystemAdministrator(auth); context.res.setHeader('cache-control', 'no-store'); sendSuccess(context, await readSmtpEnvSettings()); return; }
+    if (path === '/api/v1/admin/smtp-settings' && method === 'GET') { requireSystemAdministrator(auth); context.res.setHeader('cache-control', 'no-store'); sendSuccess(context, await adminService.getSmtpSettings()); return; }
     if (path === '/api/v1/admin/smtp-settings' && method === 'PATCH') {
       requireSystemAdministrator(auth)
-      try { sendSuccess(context, await updateSmtpEnvSettings(undefined, await readJson(context) as never)) }
-      catch (error) { throw new HttpError(400, 'VALIDATION_ERROR', error instanceof Error ? error.message : 'SMTP 配置保存失败') }
+      sendSuccess(context, await adminService.updateSmtpSettings(await readJson(context) as never, auth.user.id, context.requestId))
       return
     }
     if (path === '/api/v1/admin/smtp-connection-test' && method === 'POST') {
       requireSystemAdministrator(auth)
-      const result = await testSmtpConnection(await readJson(context) as never)
+      const result = await adminService.testSmtpSettings(await readJson(context) as never)
       sendSuccess(context, result, result.ok ? 200 : 400)
       return
     }
@@ -1186,7 +1196,7 @@ const routeMiddleware: Middleware = async (context, next) => {
           to: body.to,
           subject: '智能招聘平台 SMTP 测试邮件',
           markdown: '# SMTP 配置验证\n\n这是一封由智能招聘平台发送的测试邮件。若您能收到此邮件，说明 SMTP 配置已可用于发送 Offer 邮件。',
-        })
+        }, await adminService.getSmtpRuntimeEnv())
         sendSuccess(context, { ok: true, message: '测试邮件已提交给 SMTP 服务，请检查收件箱' })
       } catch (error) {
         throw new HttpError(400, 'SMTP_TEST_EMAIL_FAILED', error instanceof Error ? `发送测试邮件失败：${error.message}` : '发送测试邮件失败')
@@ -1459,7 +1469,7 @@ const routeMiddleware: Middleware = async (context, next) => {
           ...(delivery ? { messageId: delivery.messageId } : {}),
           ...(html ? { html } : { markdown }),
           ...(attachment ? { attachment } : {}),
-        })
+        }, await adminService.getSmtpRuntimeEnv())
         if (delivery) await emailDeliveries!.setStatus(delivery.id, 'accepted')
         } catch {
           if (delivery) await emailDeliveries!.setStatus(delivery.id, 'unknown').catch(() => undefined)
@@ -2041,7 +2051,7 @@ const routeMiddleware: Middleware = async (context, next) => {
           throw new HttpError(403, 'CHANNEL_PROVIDER_DISABLED', '管理员已停用该招聘渠道');
         await handleChannelPublicationRequest(context, job,
           (organizationId, ownerUserId) => new ChannelPublicationStore(pool, organizationId, ownerUserId),
-          usePostgres && channelManagementEnabled, publicationFlag === 'on' && channelLogin
+          await channelManagementEnabled(), await channelPublicationEnabled() && channelLogin
             ? new ChannelPublicationExecutionService({ organizationId: auth.user.workspaceId!, ownerUserId: auth.user.id, provider: 'boss' },
               new ChannelPublicationExecutionStore(pool, auth.user.workspaceId!, auth.user.id),
               new ChannelPublicationStore(pool, auth.user.workspaceId!, auth.user.id), channelLogin,

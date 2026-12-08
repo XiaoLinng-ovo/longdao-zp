@@ -7,6 +7,11 @@ import { AuthService } from './auth-service.js'
 import { LocalAuthSessionStore } from './session-store.js'
 import { encryptMfaSecret, generateTotpSecret } from './totp.js'
 import { hashVerificationCode } from './verification-code.js'
+import type { AuthSecurityPolicy } from './security-policy.js'
+
+const securityPolicy = (patch: Partial<AuthSecurityPolicy> = {}) => async (): Promise<AuthSecurityPolicy> => ({
+  mfaRequired: false, mfaExemptEmails: [], turnstile: { enabled: false, siteKey: '', secretKey: '' }, ...patch,
+})
 
 const verificationSecret = 'test-verification-secret-at-least-32-characters'
 
@@ -79,6 +84,7 @@ test('password reset confirmation rejects a Turnstile token from the request ste
           headers: { 'content-type': 'application/json' },
         })
       },
+      resolveSecurityPolicy: securityPolicy({ turnstile: { enabled: true, siteKey: 'test-site-key', secretKey: 'test-secret-key' } }),
     })
 
     await assert.rejects(
@@ -130,7 +136,7 @@ test('repeated MFA failures consume the persistent login attempt limit', async (
     })
     await writeFile(storePath, JSON.stringify(stored), 'utf8')
 
-    const service = new AuthService(store, { env })
+    const service = new AuthService(store, { env, resolveSecurityPolicy: securityPolicy({ mfaRequired: true }) })
     for (let index = 0; index < 5; index += 1) {
       const login = await service.login({ email: registration.user.email, password: 'strong-password' })
       assert.equal(login.kind, 'mfa_required')
@@ -184,6 +190,7 @@ test('password login ignores enrolled MFA and Turnstile while MFA is disabled', 
     let turnstileCalled = false
     const service = new AuthService(store, {
       env,
+      resolveSecurityPolicy: securityPolicy({ turnstile: { enabled: true, siteKey: 'test-site-key', secretKey: 'test-secret-key' } }),
       turnstileFetcher: async () => {
         turnstileCalled = true
         throw new Error('login must not call Turnstile')
@@ -193,7 +200,7 @@ test('password login ignores enrolled MFA and Turnstile while MFA is disabled', 
 
     assert.equal(login.kind, 'authenticated')
     assert.equal(turnstileCalled, false)
-    assert.equal(service.getSecurityConfig().adminMfaRequired, false)
+    assert.equal((await service.getSecurityConfig()).adminMfaRequired, false)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -210,6 +217,7 @@ test('AUTH_MFA_REQUIRED does not treat historical hr_admin accounts as system ad
         AUTH_MFA_REQUIRED: 'true',
         AUTH_MFA_EXEMPT_EMAILS: 'admin@smartrecruit.local',
       } as NodeJS.ProcessEnv,
+      resolveSecurityPolicy: securityPolicy({ mfaRequired: true, mfaExemptEmails: ['admin@smartrecruit.local'] }),
     })
 
     const login = await service.login({
@@ -251,7 +259,7 @@ test('configured MFA-exempt administrator signs in with a password only', async 
     })
     await writeFile(storePath, JSON.stringify(stored), 'utf8')
 
-    const service = new AuthService(store, { env })
+    const service = new AuthService(store, { env, resolveSecurityPolicy: securityPolicy({ mfaRequired: true, mfaExemptEmails: ['admin@smartrecruit.local'] }) })
     const login = await service.login({ email: 'ADMIN@SMARTRECRUIT.LOCAL', password: 'admin123' })
     assert.equal(login.kind, 'authenticated')
 
@@ -304,7 +312,7 @@ test('password reset clears an unrecognized MFA binding so an administrator can 
       expiresInMs: 10 * 60_000,
       maxAttempts: 5,
     })
-    const service = new AuthService(store, { env })
+    const service = new AuthService(store, { env, resolveSecurityPolicy: securityPolicy({ mfaRequired: true }) })
     await service.confirmPasswordReset({
       email: registration.user.email,
       verificationCode: code,

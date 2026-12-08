@@ -3,9 +3,7 @@
 services:
   api:
     environment:
-      CHANNEL_CONNECTION_MANAGEMENT: 'on'
-      CHANNEL_LOGIN_ENABLED: 'on'
-      CHANNEL_PUBLICATION_ENABLED: ${CHANNEL_PUBLICATION_ENABLED:-off}
+      # Management and publication policies are stored in PostgreSQL.
       CHANNEL_DESKTOP_TRANSPORT: remote
       CHANNEL_DESKTOP_TOKEN_FILE: /run/secrets/channel-executor-token
       CHANNEL_CREDENTIAL_KEYS_JSON_FILE: /run/secrets/channel-keys.json

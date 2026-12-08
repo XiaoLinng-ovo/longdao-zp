@@ -2,34 +2,32 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { roleReviewOrganizations } from './semantic-role-flags.js'
 import { SemanticRoleQueue } from './semantic-role-queue.js'
-import { createConfiguredSemanticRoleService } from './semantic-role-service.js'
 
 const organization = '00000000-0000-0000-0000-00000000000a'
-test('role rollout preserves omission, supports explicit pause and validates the entire allowlist', () => {
-  assert.equal(roleReviewOrganizations({}), null)
-  assert.equal(roleReviewOrganizations({ INTERVIEW_ROLE_REVIEW_ORGS: ' * ' }), null)
-  assert.deepEqual(roleReviewOrganizations({ INTERVIEW_ROLE_REVIEW_ORGS: ' ' }), [])
-  assert.deepEqual(roleReviewOrganizations({ INTERVIEW_ROLE_REVIEW_ORGS: organization.toUpperCase() + ',' + organization }), [organization])
+test('role rollout parses database values and validates the entire allowlist', () => {
+  assert.equal(roleReviewOrganizations('* '), null)
+  assert.deepEqual(roleReviewOrganizations(' '), [])
+  assert.deepEqual(roleReviewOrganizations(organization.toUpperCase() + ',' + organization), [organization])
   for (const value of ['typo', '*,' + organization, organization + ',invalid']) {
-    assert.throws(() => roleReviewOrganizations({ INTERVIEW_ROLE_REVIEW_ORGS: value }), /INVALID_INTERVIEW_ROLE_REVIEW_ORGS/u)
+    assert.throws(() => roleReviewOrganizations(value), /INVALID_INTERVIEW_ROLE_REVIEW_ORGS/u)
   }
 })
-test('empty rollout never claims work and tenant selection is applied before taking a lease', async t => {
+test('database allowlist controls tenant selection before taking a lease', async () => {
   let queries = 0
-  const queue = new SemanticRoleQueue({ async query(sql: string, values: unknown[]) {
+  let configured = ''
+  const queue = new SemanticRoleQueue({ async query(sql: string, values: unknown[] = []) {
     queries++
+    if (sql.includes('system_settings')) return { rows: [{ value: configured }] }
     assert.ok(sql.includes('s.organization_id=ANY($2::uuid[])'))
-    assert.deepEqual(values[1], [organization])
+    assert.deepEqual(values[1], configured ? [organization] : [])
     return { rows: [] }
   } } as never)
-  const previous = process.env.INTERVIEW_ROLE_REVIEW_ORGS
-  t.after(() => { if (previous === undefined) delete process.env.INTERVIEW_ROLE_REVIEW_ORGS; else process.env.INTERVIEW_ROLE_REVIEW_ORGS = previous })
-  process.env.INTERVIEW_ROLE_REVIEW_ORGS = ''
-  assert.equal(await queue.claim(), null)
-  assert.equal(queries, 0)
-  process.env.INTERVIEW_ROLE_REVIEW_ORGS = organization
+  configured = ''
   assert.equal(await queue.claim(), null)
   assert.equal(queries, 1)
-  process.env.INTERVIEW_ROLE_REVIEW_ORGS = 'invalid'
-  assert.throws(() => createConfiguredSemanticRoleService({} as never), /INVALID_INTERVIEW_ROLE_REVIEW_ORGS/u)
+  configured = organization
+  assert.equal(await queue.claim(), null)
+  assert.equal(queries, 3)
+  configured = 'invalid'
+  await assert.rejects(queue.claim(), /INVALID_INTERVIEW_ROLE_REVIEW_ORGS/u)
 })

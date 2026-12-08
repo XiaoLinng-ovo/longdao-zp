@@ -1,9 +1,9 @@
-export function summaryOptimizationOrganizations(env: NodeJS.ProcessEnv = process.env): string[] {
- return (env.INTERVIEW_SUMMARY_OPTIMIZATION_ORGS ?? '').split(',').map(id=>id.trim().toLowerCase()).filter(id=>id==='*' || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(id))
+export function summaryOptimizationOrganizations(value = ''): string[] {
+ return value.split(',').map(id=>id.trim().toLowerCase()).filter(id=>id==='*' || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(id))
 }
-export function summaryOptimizationFlags(organizationId: string, env: NodeJS.ProcessEnv = process.env) {
- const orgs=summaryOptimizationOrganizations(env)
+export function summaryOptimizationFlags(organizationId: string, config: { organizations?: string; provisionalEvidence?: boolean; compactEvaluation?: boolean } = {}) {
+ const orgs=summaryOptimizationOrganizations(config.organizations)
  const allowed=orgs.includes('*') || orgs.includes(organizationId.toLowerCase())
- return {provisionalEvidence:allowed && env.INTERVIEW_SUMMARY_EVIDENCE_PREANALYSIS==='on',
-  compactEvaluation:allowed && env.INTERVIEW_SUMMARY_COMPACT_EVALUATION==='on'}
+ return {provisionalEvidence:allowed && config.provisionalEvidence === true,
+  compactEvaluation:allowed && config.compactEvaluation === true}
 }

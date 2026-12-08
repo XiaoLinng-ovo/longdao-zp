@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict'
 import { createServer, type Socket } from 'node:net'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { test } from 'node:test'
 import { sendSmtpMail, testSmtpConnection } from './smtp.js'
 
@@ -32,25 +29,22 @@ test('local SMTP verifies authentication, MIME attachments, stable IDs and rejec
       }
     })
   })
-  const directory = await mkdtemp(join(tmpdir(), 'smtp-protocol-'))
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const address = server.address() as {port: number}
   const env = {SMTP_HOST: '127.0.0.1', SMTP_PORT: String(address.port), SMTP_SECURE: 'false', SMTP_USER: 'sender@example.invalid', SMTP_PASSWORD: 'local-only', SMTP_FROM: 'sender@example.invalid'}
-  const missingFile = join(directory, '.env')
   try {
-    assert.equal((await testSmtpConnection({}, env, missingFile)).ok, true)
-    await sendSmtpMail({to: 'candidate@example.invalid', subject: 'Offer', markdown: 'Local fixture', messageId: '<stable-id@smartrecruit.local>', attachment: {filename: 'offer.pdf', content: Buffer.from('%PDF-1.7\nfixture')}}, env, missingFile)
+    assert.equal((await testSmtpConnection({}, env)).ok, true)
+    await sendSmtpMail({to: 'candidate@example.invalid', subject: 'Offer', markdown: 'Local fixture', messageId: '<stable-id@smartrecruit.local>', attachment: {filename: 'offer.pdf', content: Buffer.from('%PDF-1.7\nfixture')}}, env)
     assert.equal(messages.length, 1)
     assert.match(messages[0]!, /Message-ID: <stable-id@smartrecruit.local>/i)
     assert.match(messages[0]!, /Content-Type: application\/pdf/i)
     assert.match(messages[0]!, /filename=offer.pdf/i)
     rejectRecipient = true
-    await assert.rejects(sendSmtpMail({to: 'candidate@example.invalid', subject: 'Rejected', markdown: 'fixture'}, env, missingFile), /550|recipient rejected/i)
+    await assert.rejects(sendSmtpMail({to: 'candidate@example.invalid', subject: 'Rejected', markdown: 'fixture'}, env), /550|recipient rejected/i)
     assert.equal(messages.length, 1)
     assert.ok(authenticated >= 3)
   } finally {
     for (const socket of sockets) socket.destroy()
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
-    await rm(directory, {recursive: true, force: true})
   }
 })

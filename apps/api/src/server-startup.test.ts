@@ -14,7 +14,12 @@ function runProbe(body: string): Probe {
     const pg = createRequire(import.meta.url)(fileURLToPath(${JSON.stringify(import.meta.resolve('pg'))}));
     let queries = 0, closedPools = 0, createdPools = 0;
     const ended = new Set();
-    pg.Pool.prototype.query = async () => { queries++; return {rows: []}; };
+    const settings = new Map([['runtime.background.question_sheet', true], ['runtime.question_sheet_poll_interval_ms', 60000]]);
+    pg.Pool.prototype.query = async (sql, values) => {
+      if (sql.includes('system_settings')) return {rows: [{value: settings.get(values[0]) ?? false}]};
+      if (sql.includes('set_config') || sql.startsWith('RESET')) return {rows: []};
+      queries++; return {rows: []};
+    };
     pg.Pool.prototype.connect = async () => ({query: pg.Pool.prototype.query, release() {}});
     pg.Pool.prototype.end = async function() { assert.equal(ended.has(this), false, 'pool ended twice'); ended.add(this); closedPools++; };
     const {startServer, createHttpServer, createApp} = await import(${JSON.stringify(new URL('./server.js', import.meta.url).href)});
@@ -131,8 +136,7 @@ it('连续创建和关闭应用50次，重复关闭不重复释放或跨实例�
 
 it('后台核对使用请求侧注入的支付服务，关闭等待正在执行的核对', () => {
   const result = runProbe(`
-    process.env.QUESTION_SHEET_POLL = 'off';
-    process.env.OBJECT_CLEANUP_POLL = 'off';
+    settings.set('runtime.background.question_sheet', false);
     const interval = globalThis.setInterval;
     const ticks = [];
     globalThis.setInterval = (callback, ms, ...args) => {
@@ -178,7 +182,9 @@ it('关闭等待已开始的数据库后台任务，然后才结束连接池', (
     let finish, entered;
     const started = new Promise(resolve => { entered = resolve; });
     const waiting = new Promise(resolve => { finish = resolve; });
-    pg.Pool.prototype.connect = async () => ({query: async () => {
+    const configuredQuery = pg.Pool.prototype.query;
+    pg.Pool.prototype.connect = async () => ({query: async (sql, values) => {
+      if (sql.includes('system_settings') || sql.includes('set_config') || sql.startsWith('RESET')) return configuredQuery(sql, values);
       queries++; entered(); await waiting;
       assert.equal(closedPools, 0, 'pool closed during work');
       return {rows: []};
@@ -204,6 +210,15 @@ it('启动服务构造中途失败也回收连接池，不留下轮询', () => {
     await sleep(20);
   `)
   assert.equal(result.queries, 0)
+  assert.equal(result.closedPools, result.createdPools)
+})
+
+it('数据库后台配置缺失时启动失败并回收资源，不返回虚假的启动成功', () => {
+  const result = runProbe(`
+    const query = pg.Pool.prototype.query;
+    pg.Pool.prototype.query = async (sql, values) => sql.includes('system_settings') ? {rows: []} : query(sql, values);
+    await assert.rejects(startServer(loadConfig({PORT: '0', HOST: '127.0.0.1'}), options), error => error.code === 'RUNTIME_SETTING_MISSING');
+  `)
   assert.equal(result.closedPools, result.createdPools)
 })
 

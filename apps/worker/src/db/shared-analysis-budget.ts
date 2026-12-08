@@ -1,13 +1,20 @@
 import type { PgClient } from './analysis-task-store.js'
 
 export interface SharedAnalysisBudget { platform: number; workspace: number }
-export function loadSharedAnalysisBudget(env: NodeJS.ProcessEnv = process.env): SharedAnalysisBudget {
+export function loadSharedAnalysisBudget(values: { platform?: unknown; workspace?: unknown } = {}): SharedAnalysisBudget {
   const limit = (key: string, fallback: number) => {
-    const value = Number(env[key] ?? fallback)
+    const value = Number(values[key as 'platform' | 'workspace'] ?? fallback)
     if (!Number.isInteger(value) || value < 1 || value > 100) throw new Error(key + ' 必须在 1 到 100 之间')
     return value
   }
-  return {platform:limit('WORKER_SHARED_CONCURRENCY',4),workspace:limit('WORKER_WORKSPACE_CONCURRENCY',2)}
+  return {platform:limit('platform',4),workspace:limit('workspace',2)}
+}
+
+export async function loadSharedAnalysisBudgetFromPostgres(db: { query<T = any>(text: string, values?: unknown[]): Promise<{rows: T[]}> }): Promise<SharedAnalysisBudget> {
+  const result = await db.query<{key:string;value:unknown}>("SELECT key,value FROM public.system_settings WHERE key IN ('runtime.worker.shared_analysis_platform_concurrency','runtime.worker.shared_analysis_workspace_concurrency')")
+  const settings = new Map(result.rows.map(row=>[row.key,row.value]))
+  if (!settings.has('runtime.worker.shared_analysis_platform_concurrency') || !settings.has('runtime.worker.shared_analysis_workspace_concurrency')) throw new Error('WORKER_SHARED_ANALYSIS_SETTINGS_MISSING')
+  return loadSharedAnalysisBudget({platform:settings.get('runtime.worker.shared_analysis_platform_concurrency'),workspace:settings.get('runtime.worker.shared_analysis_workspace_concurrency')})
 }
 
 /** Must run in the same transaction as task claim and lease insertion. */

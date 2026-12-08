@@ -5,7 +5,15 @@ import { withExecutionPermit, executionSignal, isExecutionBusy } from './executi
 
 function fixture() {
   const locks = new Map(), clients = []
-  const pool = { async connect() {
+  const settings = new Map(Object.entries({
+    'runtime.ai_text_global_concurrency': 2,
+    'runtime.ai_audio_global_concurrency': 1,
+    'runtime.ai_audio_organization_concurrency': 1,
+    'runtime.ai_channel_isolation': true,
+  }))
+  const pool = { options: { max: 10 }, async query() {
+    return { rows: [...settings].map(([key, value]) => ({ key, value })) }
+  }, async connect() {
     const client = new EventEmitter()
     client.query = async (sql, args) => {
       const key = args.join(':')
@@ -22,7 +30,7 @@ function fixture() {
     }
     clients.push(client); return client
   } }
-  return { pool, clients, locks, run: (channel, action, org = 'org', env = {}) => withExecutionPermit(pool, org, channel, env, 2, action) }
+  return { pool, clients, locks, settings, run: (channel, action, org = 'org') => withExecutionPermit(pool, org, channel, {}, 2, action) }
 }
 const gate = () => { let release; const wait = new Promise(resolve => { release = resolve }); return { wait, release } }
 
@@ -75,7 +83,8 @@ test('connection loss aborts owned fetch context and destroys the client', async
 
 test('invalid limits fail closed before acquiring database resources', async () => {
   const f = fixture()
-  await assert.rejects(f.run('audio', () => assert.fail(), 'org', { AI_AUDIO_GLOBAL_CONCURRENT: '0' }), { code: 'AI_EXECUTION_CONFIG_INVALID' })
+  f.settings.set('runtime.ai_audio_global_concurrency', 0)
+  await assert.rejects(f.run('audio', () => assert.fail()), { code: 'AI_EXECUTION_CONFIG_INVALID' })
   assert.equal(f.clients.length, 0)
 })
 
@@ -88,9 +97,10 @@ test('insufficient pool headroom fails before dispatch or acquisition', async ()
 
 test('interactive waits for a busy slot and resumes after its owner exits', async () => {
   const f = fixture(), ready = gate(), done = gate()
-  const first = f.run('interactive', async () => { ready.release(); await done.wait }, 'org', { AI_TEXT_GLOBAL_CONCURRENT: '1' })
+  f.settings.set('runtime.ai_text_global_concurrency', 1)
+  const first = f.run('interactive', async () => { ready.release(); await done.wait })
   await ready.wait
-  const waiting = f.run('interactive', async () => 'resumed', 'org', { AI_TEXT_GLOBAL_CONCURRENT: '1' })
+  const waiting = f.run('interactive', async () => 'resumed')
   setTimeout(done.release, 200)
   await first
   assert.equal(await waiting, 'resumed')

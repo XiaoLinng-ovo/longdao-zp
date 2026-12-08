@@ -4,28 +4,18 @@ export interface TurnstileConfig {
   secretKey: string
 }
 
-export function loadTurnstileConfig(env: NodeJS.ProcessEnv = process.env): TurnstileConfig {
-  const enabled = env.TURNSTILE_ENABLED?.trim().toLowerCase() === 'true'
-  const siteKey = env.TURNSTILE_SITE_KEY?.trim() || ''
-  const secretKey = env.TURNSTILE_SECRET_KEY?.trim() || ''
-  if (enabled && (!siteKey || !secretKey) && env.NODE_ENV === 'production') {
-    throw Object.assign(new Error('Turnstile 已启用但缺少站点密钥或服务端密钥'), {
-      code: 'AUTH_SECURITY_CONFIG_INVALID',
-      status: 503,
-    })
-  }
-  return { enabled, siteKey, secretKey }
-}
-
 export async function verifyTurnstile(input: {
   token: string
   remoteIp?: string
   expectedAction?: string
-  config?: TurnstileConfig
+  config: TurnstileConfig
   fetcher?: typeof fetch
 }): Promise<void> {
-  const config = input.config ?? loadTurnstileConfig()
+  const config = input.config
   if (!config.enabled) return
+  if (!config.siteKey.trim() || !config.secretKey.trim()) {
+    throw Object.assign(new Error('Turnstile 配置不完整'), { code: 'AUTH_SECURITY_CONFIG_INVALID', status: 503 })
+  }
   const token = input.token.trim()
   if (!token || token.length > 4096) {
     throw Object.assign(new Error('请完成人机验证'), { code: 'TURNSTILE_REQUIRED', status: 400 })

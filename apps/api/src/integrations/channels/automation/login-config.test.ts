@@ -15,15 +15,16 @@ const scope = { organizationId: '11111111-1111-4111-8111-111111111111', ownerUse
 test('local and public deployments use the same explicit login switch; legacy pilot never enables production', () => {
   assert.equal(readChannelLoginConfig(true, {})?.mode, undefined)
   assert.equal(readChannelLoginConfig(false, local), undefined)
-  assert.equal(readChannelLoginConfig(true, { ...local, CHANNEL_LOGIN_ENABLED: 'off' }), undefined)
+  assert.equal(readChannelLoginConfig(true, { ...local, CHANNEL_LOGIN_ENABLED: 'off' })?.mode, 'docker')
   assert.equal(readChannelLoginConfig(true, local)?.mode, 'docker')
   assert.equal(readChannelLoginConfig(true, production)?.mode, 'remote')
-  assert.equal(readChannelLoginConfig(true, { ...production, CHANNEL_LOGIN_ENABLED: undefined, CHANNEL_BROWSER_LOGIN_PILOT: 'on' }), undefined)
+  assert.equal(readChannelLoginConfig(true, { ...production, CHANNEL_LOGIN_ENABLED: undefined, CHANNEL_BROWSER_LOGIN_PILOT: 'on' })?.mode, 'remote')
 })
 test('production refuses missing stable keys, weak tokens, direct Docker, invalid capacity and insecure origins', () => {
-  for (const extra of [{ CHANNEL_CREDENTIAL_KEY_BASE64: '' }, { CHANNEL_DESKTOP_TOKEN: 'weak' }, { CHANNEL_DESKTOP_TRANSPORT: 'docker' },
+  assert.equal(readChannelLoginConfig(true, { ...production, CHANNEL_CREDENTIAL_KEY_BASE64: '' }), undefined)
+  for (const extra of [{ CHANNEL_DESKTOP_TOKEN: 'weak' }, { CHANNEL_DESKTOP_TRANSPORT: 'docker' },
     { CHANNEL_LOGIN_CAPACITY: '9' }, { ALLOWED_ORIGINS: 'http://example.test' }, { CHANNEL_DESKTOP_ENDPOINT: 'http://10.0.0.2:4010' },
-    { CHANNEL_LOGIN_ENABLED: 'yes' }, { CHANNEL_CREDENTIAL_KEY_ID: '../key' }, { ALLOWED_ORIGINS: 'https://recruit.example.test,http://other.test' }]) {
+    { CHANNEL_CREDENTIAL_KEY_ID: '../key' }, { ALLOWED_ORIGINS: 'https://recruit.example.test,http://other.test' }]) {
     assert.throws(() => readChannelLoginConfig(true, { ...production, ...extra }), /CONFIGURATION_INVALID/)
   }
   for (const endpoint of ['https://user:pass@executor.example', 'https://executor.example/path', 'https://executor.example/?token=x',

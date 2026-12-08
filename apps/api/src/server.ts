@@ -15,10 +15,13 @@ import { requestIdMiddleware } from './middleware.js'
 import { attachAuth } from './auth/middleware.js'
 import { createAccountWriteSecurityMiddleware } from './auth/account-write-security.js'
 import { AuthService, createAuthSessionStore } from './auth/auth-service.js'
+import { loadAuthSecurityPolicy } from './auth/security-policy.js'
 import { createWorkspaceContextMiddleware } from './auth/workspace-context.js'
 import { createIdempotencyMiddleware } from './idempotency.js'
 import { PostgresIdempotencyStore } from './idempotency-postgres.js'
 import { createDatabasePool } from './db/connection.js'
+import { PlatformRuntimeSettingsStore, readSystemSetting } from './admin/platform-runtime-settings.js'
+import { sendSmtpMail } from './integrations/email/smtp.js'
 import { checkReleaseReadiness } from './db/release-readiness.js'
 import { createRouteMiddleware, notFoundMiddleware } from './routes.js'
 import { startQuestionSheetPoll } from './interviews/question-sheet-service.js'
@@ -29,7 +32,7 @@ import { createConfiguredInterviewSummaryService, startInterviewSummaryPoll } fr
 import { createConfiguredInterviewTranscriptPostprocessService, startInterviewTranscriptPostprocessPoll } from './interviews/interview-transcript-postprocess-service.js'
 import { createConfiguredLiveAudioTranscriptionService, startLiveAudioTranscriptionPoll } from './interviews/live-audio-transcription.js'
 import { createConfiguredSemanticRoleService, startSemanticRolePoll } from './interviews/semantic-role-service.js'
-import { createResumeUploadAdmission } from './recruiting/upload-admission.js'
+import { createResumeUploadAdmission, loadResumeUploadLimitsFromPostgres } from './recruiting/upload-admission.js'
 import { analysisQueueDepth } from './recruiting/analysis-capacity.js'
 import { tenantBackgroundService } from './db/tenant-background.js'
 import { ObjectCleanupService } from './recruiting/object-cleanup.js'
@@ -60,10 +63,16 @@ function createScopedApp(config: AppConfig, options: AppOptions, budget: Shutdow
   let auth: AuthService
   let pipeline: ReturnType<typeof compose>
   try {
-    auth = new AuthService(createAuthSessionStore(process.env, pool))
+    auth = new AuthService(createAuthSessionStore(process.env, pool), {
+      ...(process.env.NODE_ENV === 'test' ? {} : { resolveSecurityPolicy: () => loadAuthSecurityPolicy(pool) }),
+      verificationMailer: { send: async input => sendSmtpMail(input, await new PlatformRuntimeSettingsStore(pool).get('smtp') as NodeJS.ProcessEnv) },
+    })
     routes = createRouteMiddleware(pool, auth)
     const uploadAdmission = createResumeUploadAdmission({
-      ...(process.env.NODE_ENV === 'test' ? {} : { queueDepth: (workspaceId: string) => analysisQueueDepth(pool, workspaceId) }),
+      ...(process.env.NODE_ENV === 'test' ? {} : {
+        resolveLimits: () => loadResumeUploadLimitsFromPostgres(pool),
+        queueDepth: (workspaceId: string) => analysisQueueDepth(pool, workspaceId),
+      }),
     })
     pipeline = compose([
       errorMiddleware, requestIdMiddleware,
@@ -74,7 +83,9 @@ function createScopedApp(config: AppConfig, options: AppOptions, budget: Shutdow
       createPlatformAccessMiddleware(new PlatformService(pool)),
       uploadAdmission,
       paymentRoutes(options.paymentService ?? new PaymentService(pool)),
-      createIdempotencyMiddleware(process.env.NODE_ENV === 'test' ? {} : { store: new PostgresIdempotencyStore(pool) }),
+      createIdempotencyMiddleware(process.env.NODE_ENV === 'test' ? {} : {
+        store: new PostgresIdempotencyStore(pool), resolveEnabled: () => readSystemSetting(pool, 'runtime.idempotency_enabled', true),
+      }),
       routes.middleware, notFoundMiddleware,
     ])
   } catch (error) {
@@ -164,10 +175,17 @@ export function createHttpServer(config: AppConfig = loadConfig(), options: AppO
   return buildHttpServer(config, options).server
 }
 
-function startBackgroundServices(pool: Pool, stoppers: Array<() => Promise<void>>, options: AppOptions): void {
+async function startBackgroundServices(pool: Pool, stoppers: Array<() => Promise<void>>, options: AppOptions): Promise<void> {
   if (process.env.NODE_ENV === 'test') return
-  const enabled = (key: string) => (process.env[key] ?? '').toLowerCase() !== 'off'
-  if (enabled('OBJECT_CLEANUP_POLL')) {
+  const settingNames: Record<string, string> = {
+    OBJECT_CLEANUP_POLL: 'object_cleanup', INTERVIEW_QUESTION_PREPARATION_POLL: 'interview_question_preparation',
+    QUESTION_SHEET_POLL: 'question_sheet', INTERVIEW_AUDIO_POLL: 'interview_audio',
+    INTERVIEW_TRANSCRIPT_POSTPROCESS_POLL: 'interview_transcript_postprocess', INTERVIEW_ROLE_REVIEW_POLL: 'interview_role_review',
+    INTERVIEW_SUMMARY_POLL: 'interview_summary', INTERVIEW_SUMMARY_RECOVERY_POLL: 'interview_summary_recovery',
+    INTERVIEW_SUMMARY_PREANALYSIS: 'interview_summary_preanalysis',
+  }
+  const enabled = async (key: string) => await readSystemSetting<boolean>(pool, 'runtime.background.' + settingNames[key], true) === true
+  if (await enabled('OBJECT_CLEANUP_POLL')) {
     const resumes = createObjectStorageFromEnv(process.env, process.env.RECRUITING_QUARANTINE_ROOT || resolve(process.cwd(), '../../data/resumes/quarantine'))
     const interviews = createInterviewObjectStorageFromEnv(process.env)
     const cleanup = new ObjectCleanupService(pool, resumes, interviews)
@@ -178,24 +196,27 @@ function startBackgroundServices(pool: Pool, stoppers: Array<() => Promise<void>
       try { await stop() } finally { await Promise.all([resumes.close?.(), interviews.close?.()]) }
     })())
   }
-  if (enabled('INTERVIEW_QUESTION_PREPARATION_POLL')) stoppers.push(startQuestionPreparationPoll(tenantBackgroundService(createConfiguredQuestionPreparationService({ pool }), 'processPending', pool)))
-  if (enabled('QUESTION_SHEET_POLL')) {
-    const interval = Number(process.env.QUESTION_SHEET_POLL_MS ?? '5000')
-    stoppers.push(startQuestionSheetPoll({ service: tenantBackgroundService(createConfiguredQuestionSheetService(pool), 'processPendingGeneration', pool), pollIntervalMs: Number.isFinite(interval) && interval > 0 ? interval : 5000 }))
+  if (await enabled('INTERVIEW_QUESTION_PREPARATION_POLL')) stoppers.push(startQuestionPreparationPoll(tenantBackgroundService(createConfiguredQuestionPreparationService({ pool }), 'processPending', pool)))
+  if (await enabled('QUESTION_SHEET_POLL')) {
+    const interval = await readSystemSetting<number>(pool, 'runtime.question_sheet_poll_interval_ms', 5000)
+    if (!Number.isSafeInteger(interval) || interval < 100 || interval > 60_000) throw new Error('RUNTIME_SETTING_INVALID:runtime.question_sheet_poll_interval_ms')
+    stoppers.push(startQuestionSheetPoll({ service: tenantBackgroundService(createConfiguredQuestionSheetService(pool), 'processPendingGeneration', pool), pollIntervalMs: interval }))
   }
-  if (enabled('INTERVIEW_AUDIO_POLL')) {
-    stoppers.push(startLiveAudioTranscriptionPoll(tenantBackgroundService(createConfiguredLiveAudioTranscriptionService(pool), 'processPending', pool)))
+  if (await enabled('INTERVIEW_AUDIO_POLL')) {
+    const audioConcurrency = await readSystemSetting<number>(pool, 'runtime.ai_audio_global_concurrency', 1)
+    if (!Number.isSafeInteger(audioConcurrency) || audioConcurrency < 1 || audioConcurrency > 32) throw new Error('RUNTIME_SETTING_INVALID:runtime.ai_audio_global_concurrency')
+    stoppers.push(startLiveAudioTranscriptionPoll(tenantBackgroundService(createConfiguredLiveAudioTranscriptionService(pool), 'processPending', pool), 1000, audioConcurrency))
     stoppers.push(startPersistentFullAudioPoll(createConfiguredPersistentFullAudioTranscription(pool)))
   }
-  if (enabled('INTERVIEW_TRANSCRIPT_POSTPROCESS_POLL')) stoppers.push(startInterviewTranscriptPostprocessPoll(tenantBackgroundService(createConfiguredInterviewTranscriptPostprocessService(pool), 'processPending', pool)))
-  if (enabled('INTERVIEW_ROLE_REVIEW_POLL')) stoppers.push(startSemanticRolePoll(tenantBackgroundService(createConfiguredSemanticRoleService(pool), 'processPending', pool)))
-  if (enabled('INTERVIEW_SUMMARY_POLL')) stoppers.push(startInterviewSummaryPoll(tenantBackgroundService(createConfiguredInterviewSummaryService(pool), 'processPending', pool)))
-  if (enabled('INTERVIEW_SUMMARY_POLL') && enabled('INTERVIEW_SUMMARY_RECOVERY_POLL')) {
+  if (await enabled('INTERVIEW_TRANSCRIPT_POSTPROCESS_POLL')) stoppers.push(startInterviewTranscriptPostprocessPoll(tenantBackgroundService(createConfiguredInterviewTranscriptPostprocessService(pool), 'processPending', pool)))
+  if (await enabled('INTERVIEW_ROLE_REVIEW_POLL')) stoppers.push(startSemanticRolePoll(tenantBackgroundService(createConfiguredSemanticRoleService(pool), 'processPending', pool)))
+  if (await enabled('INTERVIEW_SUMMARY_POLL')) stoppers.push(startInterviewSummaryPoll(tenantBackgroundService(createConfiguredInterviewSummaryService(pool), 'processPending', pool)))
+  if (await enabled('INTERVIEW_SUMMARY_POLL') && await enabled('INTERVIEW_SUMMARY_RECOVERY_POLL')) {
     const recovery = tenantBackgroundService(new InterviewSummaryRecovery(pool), 'processPending', pool)
     stoppers.push(startBackgroundPoll({ intervalMs: 10000, run: async () => { await recovery.processPending() },
       onError: () => console.warn('[interview-summary-recovery] poll failed') }))
   }
-  if (process.env.INTERVIEW_SUMMARY_PREANALYSIS === 'on') {
+  if (await enabled('INTERVIEW_SUMMARY_PREANALYSIS')) {
     const preanalysis = tenantBackgroundService(new InterviewSummaryPreanalysisService(pool), 'processPending', pool)
     stoppers.push(startBackgroundPoll({ intervalMs: 15000, run: async () => { await preanalysis.processPending() },
       onError: () => console.warn('[interview-summary-preanalysis] poll failed') }))
@@ -216,7 +237,7 @@ export async function startServer(config: AppConfig = loadConfig(), options: App
       server.once('listening', onListening)
       server.listen(config.port, config.host)
     })
-    runWithRuntimeSignal(app.shutdownBudget.signal, () => startBackgroundServices(app.pool, stoppers, options))
+    await runWithRuntimeSignal(app.shutdownBudget.signal, () => startBackgroundServices(app.pool, stoppers, options))
     return server
   } catch (error) {
     try { await server.closeAsync() }

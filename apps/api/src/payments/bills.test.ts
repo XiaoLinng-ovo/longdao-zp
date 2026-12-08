@@ -48,12 +48,15 @@ test("bill sweep respects Shanghai cutoff, retry delays, merchant deduplication 
   const provider=(sellerId:string)=>{const id=randomUUID();return {id,config_ciphertext:encryptConfig({sellerId},id,env)};};
   const providers=[provider('same'),provider('same'),provider('other')];
   let queryCount=0;
+  let enabled=false;
   const priors=new Map<string,any>();
-  const pool={query:async(sql:string,args?:string[])=>{queryCount++;return {rows:sql.includes('FROM public.payment_providers')?providers:priors.has(args![0]+':'+args![1])?[priors.get(args![0]+':'+args![1])]:[]};}} as unknown as Pool;
+  const pool={query:async(sql:string,args?:string[])=>{
+    if(sql.includes('system_settings')) return {rows:[{value:enabled}]};
+    queryCount++;return {rows:sql.includes('FROM public.payment_providers')?providers:priors.has(args![0]+':'+args![1])?[priors.get(args![0]+':'+args![1])]:[]};}} as unknown as Pool;
   const bills=new AlipayBills(pool,env), calls:string[][]=[];
   bills.run=async(id,date)=>{calls.push([id,date]);return undefined;};
-  env.PAYMENT_BILL_AUTO_ENABLED='false';await bills.sweep();assert.equal(queryCount,0);
-  delete env.PAYMENT_BILL_AUTO_ENABLED;
+  await bills.sweep();assert.equal(queryCount,0);
+  enabled=true;
   t.mock.method(Date,'now',()=>now-1);await bills.sweep();assert.equal(queryCount,0);
   t.mock.method(Date,'now',()=>now);
   priors.set(providers[0]!.id+':2026-11-09',{status:'succeeded'});

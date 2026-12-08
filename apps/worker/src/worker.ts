@@ -38,6 +38,7 @@ export interface StartWorkerOptions {
   /** Pool used when DB polling is enabled; creates one from env when omitted. */
   pool?: PgPool
   storage?: ObjectStorage
+  sharedBudget?: import('./db/shared-analysis-budget.js').SharedAnalysisBudget
   preflight?: (pool: PgPool) => Promise<void>
   logger?: Pick<Console, 'error' | 'warn' | 'log'>
 }
@@ -86,6 +87,7 @@ async function startScopedWorker(config: WorkerConfig, options: StartWorkerOptio
     finally { await tasks.pool.end() }
   })()
   const acquirePermit = createConcurrencyBudget(config.concurrency)
+  const sharedBudget = options.sharedBudget ?? loadSharedAnalysisBudget()
   let discoveryClosed = false
   let discoveryTask: Promise<void> | undefined
   let closing: Promise<void> | undefined
@@ -137,7 +139,7 @@ async function startScopedWorker(config: WorkerConfig, options: StartWorkerOptio
         ? createTaskExecutor({ now, handlers: { 'resume-analysis': createResumeAnalysisHandler({ analyze: createEnterpriseResumeAnalyzer(input => resolvePersistedEnterpriseAiEnv(tenantPool, tenantAiStore, input)) }) } })
         : executor
       const stop = startPersistedPoll({ pool: tenantPool, maxAttempts: config.maxAttempts, leaseDurationMs: config.leaseDurationMs,
-        pollIntervalMs: config.pollIntervalMs, concurrency: config.concurrency, acquirePermit, sharedBudget:loadSharedAnalysisBudget(), now, storage, executor: tenantExecutor, ...(options.logger ? { logger: options.logger } : {}) })
+        pollIntervalMs: config.pollIntervalMs, concurrency: config.concurrency, acquirePermit, sharedBudget, now, storage, executor: tenantExecutor, ...(options.logger ? { logger: options.logger } : {}) })
       const stopScan = config.clamavHost ? startResumeScanPoll({ store: createPostgresAnalysisTaskStore(tenantPool),
         scanner: new ClamdClient({ host: config.clamavHost, port: config.clamavPort, timeoutMs: config.clamavTimeoutMs }),
         storage, pollIntervalMs: config.pollIntervalMs }) : undefined
@@ -199,7 +201,7 @@ async function startScopedWorker(config: WorkerConfig, options: StartWorkerOptio
       leaseDurationMs: config.leaseDurationMs,
       pollIntervalMs: config.pollIntervalMs,
       concurrency: config.concurrency,
-      sharedBudget: loadSharedAnalysisBudget(),
+      sharedBudget,
       now,
       storage,
       executor,

@@ -132,7 +132,13 @@ export function createConfiguredInterviewSummaryService(providedPool?: ReturnTyp
     new QuestionSheetRepository(pool), createQuestionSheetAiResolver(pool, new EnterpriseAiStore(pool)), undefined,
     async () => { if (!providedPool) await pool.end() }, sessionId => classificationCache(pool, sessionId), job => summaryStages(pool,job.sessionId,job.claim,job.revision), async sessionId => {
       const row=(await pool.query('SELECT organization_id FROM interview_live_sessions WHERE id=$1::uuid',[sessionId])).rows[0]
-      return summaryOptimizationFlags(String(row?.organization_id ?? ''))
+      const settings = await pool.query<{ key: string; value: unknown }>("SELECT key,value FROM public.system_settings WHERE key IN ('runtime.interview_summary_optimization_organizations','runtime.interview_summary_provisional_evidence','runtime.interview_summary_compact_evaluation')")
+      const values = new Map(settings.rows.map(item => [item.key, item.value]))
+      return summaryOptimizationFlags(String(row?.organization_id ?? ''), {
+        organizations: typeof values.get('runtime.interview_summary_optimization_organizations') === 'string' ? values.get('runtime.interview_summary_optimization_organizations') as string : '',
+        provisionalEvidence: values.get('runtime.interview_summary_provisional_evidence') === true,
+        compactEvaluation: values.get('runtime.interview_summary_compact_evaluation') === true,
+      })
     })
 }
 

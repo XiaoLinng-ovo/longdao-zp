@@ -30,10 +30,10 @@ export function planTunnelOrigin(content, env, origin) {
     .flatMap(value => (value || '').split(',').map(item => item.trim()).filter(Boolean)))]
   if (origins.some(value => value.includes('*'))) throw new Error('TUNNEL_ORIGIN: Wildcard origins are not supported')
   const allowed = origins.join(',')
-  const nextEnv = { ...env, ALLOWED_ORIGINS: allowed, RESUME_UPLOAD_RELAX_ORIGIN: 'false' }
-  const nextContent = setProfileValue(setProfileValue(content, 'ALLOWED_ORIGINS', allowed), 'RESUME_UPLOAD_RELAX_ORIGIN', 'false')
+  const nextEnv = { ...env, ALLOWED_ORIGINS: allowed }
+  const nextContent = setProfileValue(content, 'ALLOWED_ORIGINS', allowed)
   return { env: nextEnv, content: nextContent,
-    reload: allowed !== env.ALLOWED_ORIGINS || env.RESUME_UPLOAD_RELAX_ORIGIN !== 'false' }
+    reload: allowed !== env.ALLOWED_ORIGINS }
 }
 
 export function selectTunnelRuntime(root, base, active, processes) {
@@ -52,7 +52,7 @@ export function selectTunnelRuntime(root, base, active, processes) {
   const env = { ...base, ...api.pm2_env.env }
   const configuration = readRuntimeConfig(root, env)
   for (const item of owned) {
-    for (const key of ['ALLOWED_ORIGINS', 'RESUME_UPLOAD_RELAX_ORIGIN', 'WEB_PORT', 'ENV_FILE_PATH']) {
+    for (const key of ['ALLOWED_ORIGINS', 'WEB_PORT', 'ENV_FILE_PATH']) {
       if (item.pm2_env.env?.[key] !== api.pm2_env.env?.[key]) throw new Error('TUNNEL_RUNTIME_CONFIG: Managed roles have different configuration')
     }
   }
@@ -127,8 +127,7 @@ export async function synchronizeTunnelOrigin(root, runtime, origin, { manage = 
     await lock.writeFile(JSON.stringify({ pid: process.pid, origin, startedAt: new Date().toISOString() }))
     const plan = planTunnelOrigin(content, runtime.env, origin)
     const capabilities = await identity(origin, runtime)
-    if (capabilities?.originPolicy === 'same-origin' && runtime.env.RESUME_UPLOAD_RELAX_ORIGIN !== 'true'
-        && parseRuntimeEnv(content).RESUME_UPLOAD_RELAX_ORIGIN !== 'true') {
+    if (capabilities?.originPolicy === 'same-origin') {
       await verify(origin)
       return { ready: true, origin, port: runtime.ports.web, reloaded: false, checkedWritePaths: tunnelWritePaths.length }
     }

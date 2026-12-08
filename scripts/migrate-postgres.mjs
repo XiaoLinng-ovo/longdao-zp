@@ -7,7 +7,6 @@ export async function migratePostgres({ args = [], database, log = console.log }
   if (args.length > 1 || (args.length === 1 && !['--status', '--check'].includes(args[0])))
     throw new Error('Usage: node scripts/migrate-postgres.mjs [--status | --check]')
   if (!database) {
-    await import('../apps/api/dist/src/env.js')
     database = await import('../apps/api/dist/src/db/index.js')
   }
   const config = database.loadDatabaseConfig()

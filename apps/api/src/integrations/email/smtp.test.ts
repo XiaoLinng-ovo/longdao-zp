@@ -1,21 +1,7 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterEach, describe, it } from 'node:test'
-import { decodePdfAttachment, renderMarkdownEmail, renderRichEmailHtml, sanitizeRichEmailHtml, updateSmtpEnvSettings } from './smtp.js'
+import { describe, it } from 'node:test'
+import { decodePdfAttachment, readSmtpSettings, renderMarkdownEmail, renderRichEmailHtml, sanitizeRichEmailHtml, validateSmtpConfiguration, validateSmtpSettingsPatch } from './smtp.js'
 import { OFFER_FONT_FAMILIES, OFFER_FONT_SIZES, OFFER_TEXT_COLORS } from '@smartrecruit-pro/contracts'
-
-const original = Object.fromEntries(['SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURE', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM'].map((key) => [key, process.env[key]]))
-const temporaryPaths: string[] = []
-
-afterEach(async () => {
-  for (const [key, value] of Object.entries(original)) {
-    if (value === undefined) delete process.env[key]
-    else process.env[key] = value
-  }
-  await Promise.all(temporaryPaths.splice(0).map((path) => rm(path, { recursive: true, force: true })))
-})
 
 describe('SMTP 邮件集成', () => {
   it('round-trips every selectable font, size and color', () => {
@@ -108,48 +94,16 @@ describe('SMTP 邮件集成', () => {
     assert.throws(() => decodePdfAttachment({ filename: 'offer.txt', mimeType: 'text/plain', content }), /PDF/u)
   })
 
-  it('writes SMTP settings without returning the password in the settings view', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'smartrecruit-smtp-'))
-    temporaryPaths.push(directory)
-    const filePath = join(directory, '.env')
-    const settings = await updateSmtpEnvSettings(filePath, {
-      SMTP_HOST: 'smtp.example.com', SMTP_PORT: '465', SMTP_SECURE: 'true',
-      SMTP_USER: 'sender@example.com', SMTP_PASSWORD: 'app-password', SMTP_FROM: '招聘团队 <sender@example.com>',
-    })
+  it('masks SMTP credentials in the settings view', () => {
+    const settings = readSmtpSettings({ SMTP_HOST: 'smtp.example.com', SMTP_PORT: '465', SMTP_SECURE: 'true',
+      SMTP_USER: 'sender@example.com', SMTP_PASSWORD: 'app-password', SMTP_FROM: '招聘团队 <sender@example.com>' })
     assert.equal(settings.SMTP_PASSWORD.value, 'ap••••rd')
     assert.equal(settings.SMTP_PASSWORD.configured, true)
-    const persisted = await readFile(filePath, 'utf8')
-    assert.match(persisted, /SMTP_HOST=smtp\.example\.com/u)
-    assert.match(persisted, /SMTP_PASSWORD=app-password/u)
   })
 
-  it('preserves the saved password when updating non-secret settings', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'smartrecruit-smtp-preserve-'))
-    temporaryPaths.push(directory)
-    const filePath = join(directory, '.env')
-    await updateSmtpEnvSettings(filePath, {
-      SMTP_HOST: 'smtp.example.com', SMTP_PORT: '465', SMTP_SECURE: 'true',
-      SMTP_USER: 'sender@example.com', SMTP_PASSWORD: 'app-password', SMTP_FROM: '招聘团队 <sender@example.com>',
-    })
-    const settings = await updateSmtpEnvSettings(filePath, { SMTP_FROM: '人力资源 <sender@example.com>' })
-    assert.equal(settings.SMTP_PASSWORD.configured, true)
-    const persisted = await readFile(filePath, 'utf8')
-    assert.match(persisted, /SMTP_PASSWORD=app-password/u)
-    assert.match(persisted, /SMTP_FROM=人力资源 <sender@example\.com>/u)
-  })
-  it('reports settings supplied directly by the process environment', async () => {
-    process.env.SMTP_HOST = 'smtp.example.com'
-    process.env.SMTP_PORT = '587'
-    process.env.SMTP_SECURE = 'false'
-    process.env.SMTP_USER = 'sender@example.com'
-    process.env.SMTP_PASSWORD = 'environment-password'
-    process.env.SMTP_FROM = '招聘团队 <sender@example.com>'
-    const directory = await mkdtemp(join(tmpdir(), 'smartrecruit-smtp-env-'))
-    temporaryPaths.push(directory)
-    const { readSmtpEnvSettings } = await import('./smtp.js')
-    const settings = await readSmtpEnvSettings(join(directory, '.env'))
-    assert.equal(settings.SMTP_HOST.value, 'smtp.example.com')
-    assert.equal(settings.SMTP_PASSWORD.configured, true)
-    assert.equal(settings.SMTP_PASSWORD.value, 'en••••rd')
+  it('validates complete SMTP settings and rejects malformed patches', () => {
+    assert.doesNotThrow(() => validateSmtpConfiguration({ SMTP_HOST: 'smtp.example.com', SMTP_PORT: '465', SMTP_SECURE: 'true',
+      SMTP_USER: 'sender@example.com', SMTP_PASSWORD: 'app-password', SMTP_FROM: 'sender@example.com' }))
+    assert.throws(() => validateSmtpSettingsPatch({ SMTP_PASSWORD: 'bad\nvalue' }), /不能包含换行符/u)
   })
 })

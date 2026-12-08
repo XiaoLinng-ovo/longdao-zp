@@ -1,4 +1,3 @@
-import '../apps/api/dist/src/env.js'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { createHash } from 'node:crypto'

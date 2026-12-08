@@ -1,6 +1,5 @@
 import { setDefaultResultOrder } from 'node:dns';
 import { fileURLToPath } from 'node:url';
-import './env.js';
 import { loadConfig } from './config.js';
 import { startServer } from './server.js';
 

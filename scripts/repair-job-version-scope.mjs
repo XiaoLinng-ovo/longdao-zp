@@ -2,7 +2,6 @@
 // Inspect one job: node scripts/repair-job-version-scope.mjs <job UUID>
 // Inspect all: node scripts/repair-job-version-scope.mjs --all [--include-test-fixtures]
 // Add --apply only after reviewing the plan. All changes and audits are one transaction.
-import '../apps/api/dist/src/env.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { createPostgresHealthPool } from '../apps/api/dist/src/recruiting/db-health.js'
 const args = process.argv.slice(2)

@@ -5,7 +5,6 @@ import { createQuestionSheetAiResolver } from './question-sheet-runtime.js'
 import { SemanticRoleReviewer, SEMANTIC_ROLE_PROMPT_VERSION, type SemanticRoleTurn } from './semantic-role-review.js'
 import { SemanticRoleQueue, type RoleQueueClaim, type PreparedRoleBatch } from './semantic-role-queue.js'
 import { roleSubrequestContext } from './semantic-role-plan.js'
-import { roleReviewOrganizations } from './semantic-role-flags.js'
 import { SemanticRoleAttempts } from './semantic-role-attempts.js'
 
 type Queue = Pick<SemanticRoleQueue, 'claim' | 'load' | 'prepare' | 'finish' | 'heartbeat' | 'defer'>
@@ -113,7 +112,6 @@ export class SemanticRoleService {
 }
 
 export function createConfiguredSemanticRoleService(pool: Pool): SemanticRoleService {
-  roleReviewOrganizations()
   return new SemanticRoleService(new SemanticRoleQueue(pool), createQuestionSheetAiResolver(pool, new EnterpriseAiStore(pool)), undefined, undefined, new SemanticRoleAttempts(pool))
 }
 export function startSemanticRolePoll(service: Pick<SemanticRoleService, 'processPending' | 'close'>): () => Promise<void> {

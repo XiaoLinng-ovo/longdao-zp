@@ -101,6 +101,7 @@ export class MemoryIdempotencyStore implements IdempotencyStore {
  * ------------------------------------------------------------------ */
 
 export interface IdempotencyOptions {
+  resolveEnabled?: () => Promise<boolean>;
   store?: IdempotencyStore;
   ttlMs?: number;
   /** 设为 false 可整体关闭（用于排障）。 */
@@ -176,12 +177,13 @@ function readKey(context: RequestContext): string | undefined {
 export function createIdempotencyMiddleware(options: IdempotencyOptions = {}): Middleware {
   const store = options.store ?? new MemoryIdempotencyStore();
   const ttlMs = options.ttlMs ?? DEFAULT_IDEMPOTENCY_TTL_MS;
-  const enabled = options.enabled ?? process.env.IDEMPOTENCY_ENABLED !== 'false';
+  const enabled = options.enabled ?? true;
 
   return async (context, next) => {
     const method = context.req.method ?? 'GET';
     if (!enabled || !IDEMPOTENT_METHODS.has(method)) return next();
     if (context.req.headers['idempotency-key'] === undefined) return next();
+    if (options.resolveEnabled && !await options.resolveEnabled()) return next();
     if (IDEMPOTENCY_EXEMPT_PREFIXES.some((prefix) => context.url.pathname.startsWith(prefix))) return next();
     // Login frames and typed credentials must not be cached/replayed as generic writes.
     if (/^\/api\/v1\/channel-connections\/[^/]+\/login(?:\/|$)/.test(context.url.pathname)) return next();

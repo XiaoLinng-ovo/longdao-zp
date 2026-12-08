@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { createRequire } from 'node:module';
 import { createConnection, createServer as createSmtpServer, type Server as SmtpServer } from 'node:net';
-import { after, before, describe, it } from 'node:test';
+import { after, before, describe, it, mock } from 'node:test';
+import { PlatformRuntimeSettingsStore } from '../src/admin/platform-runtime-settings.js';
 import { loadConfig } from '../src/config.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -219,7 +220,6 @@ function createTestSmtpServer(): SmtpServer {
 
 before(async () => {
   process.env.NODE_ENV = 'test';
-  process.env.DINGTALK_INTEGRATION_TOKEN = 'test-dingtalk-token';
   process.env.PLATFORM_BASE_URL = 'https://recruit.example.test';
   testDirectory = await mkdtemp(join(tmpdir(), 'recruiting-api-test-'));
   process.env.AUTH_STORE_PATH = join(testDirectory, 'auth-sessions.json');
@@ -229,9 +229,14 @@ before(async () => {
   await new Promise<void>((resolve) => smtpServer.listen(0, '127.0.0.1', resolve))
   const smtpAddress = smtpServer.address()
   assert.ok(smtpAddress && typeof smtpAddress !== 'string')
-  Object.assign(process.env, {
+  const smtp = {
     SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtpAddress.port), SMTP_SECURE: 'false',
     SMTP_USER: 'test-user', SMTP_PASSWORD: 'test-password', SMTP_FROM: '招聘团队 <recruiting@example.test>',
+  }
+  mock.method(PlatformRuntimeSettingsStore.prototype, 'get', async (key: string) => {
+    if (key === 'smtp') return smtp
+    if (key === 'dingtalk') return { DINGTALK_INTEGRATION_TOKEN: 'test-dingtalk-token', PLATFORM_BASE_URL: 'https://recruit.example.test' }
+    return {}
   })
   const { createHttpServer } = await import('../src/server.js');
   server = createHttpServer(loadConfig({ NODE_ENV: 'test', PORT: '0' }));
@@ -244,6 +249,7 @@ before(async () => {
 after(async () => {
   await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   await new Promise<void>((resolve, reject) => smtpServer.close((error) => (error ? reject(error) : resolve())));
+  mock.restoreAll()
   if (previousAuthPath === undefined) delete process.env.AUTH_STORE_PATH; else process.env.AUTH_STORE_PATH = previousAuthPath;
   if (previousQuarantineRoot === undefined) delete process.env.RECRUITING_QUARANTINE_ROOT; else process.env.RECRUITING_QUARANTINE_ROOT = previousQuarantineRoot;
   if (previousNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previousNodeEnv;
@@ -471,7 +477,7 @@ describe('Phase 1 API', { concurrency: false }, () => {
     }
   });
 
-  it('reports OCR configuration but never uses global model credentials as platform authorization', async () => {
+  it('ignores legacy OCR and global model environment settings', async () => {
     const keys = ['OCR_SERVICE_URL', 'OPENAI_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_MODEL'];
     const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
     process.env.OCR_SERVICE_URL = 'http://127.0.0.1:9/ocr';
@@ -483,7 +489,7 @@ describe('Phase 1 API', { concurrency: false }, () => {
       assert.equal(response.status, 200);
       assert.equal(response.body.data.checks.externalServices.llm, 'not_configured');
       assert.equal(response.body.data.status, 'degraded');
-      assert.equal(response.body.data.checks.externalServices.ocr, 'ok');
+      assert.equal(response.body.data.checks.externalServices.ocr, 'unavailable');
     } finally {
       for (const key of keys) {
         if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key] as string;

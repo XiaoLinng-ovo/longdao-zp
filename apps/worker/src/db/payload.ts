@@ -8,6 +8,7 @@ export interface ResumePayloadResolverOptions {
   quarantineRoot?: string
   storage?: ObjectStorage
   resolveBillingEnv?: (task: AnalysisTaskRecord) => Promise<NodeJS.ProcessEnv>
+  resolveOcrBaseUrl?: () => Promise<string>
 }
 
 /**
@@ -30,7 +31,8 @@ export function createResumePayloadResolver(
     const content = options.storage
       ? await options.storage.get(source.storageKey)
       : await createLocalObjectStorage(quarantineRoot).get(source.storageKey)
-    const text = await extractResumeText(content, source.originalFilename, source.mimeType, options.resolveBillingEnv ? () => options.resolveBillingEnv!(task) : undefined)
+    const text = await extractResumeText(content, source.originalFilename, source.mimeType,
+      options.resolveBillingEnv ? () => options.resolveBillingEnv!(task) : undefined, options.resolveOcrBaseUrl)
 
     return {
       ...(task.applicationId === undefined ? {} : { applicationId: task.applicationId }),

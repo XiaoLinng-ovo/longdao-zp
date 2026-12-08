@@ -111,7 +111,7 @@ it('never exposes raw configuration errors or credentials in diagnostics',async(
 
 it('requires explicit feature flags and organization allowlisting for canary rollout',()=>{
  const org='00000000-0000-0000-0000-000000000001'
- assert.deepEqual(summaryOptimizationFlags(org,{INTERVIEW_SUMMARY_EVIDENCE_PREANALYSIS:'on',INTERVIEW_SUMMARY_COMPACT_EVALUATION:'on'}),{provisionalEvidence:false,compactEvaluation:false})
- assert.deepEqual(summaryOptimizationFlags(org,{INTERVIEW_SUMMARY_OPTIMIZATION_ORGS:org,INTERVIEW_SUMMARY_EVIDENCE_PREANALYSIS:'on'}),{provisionalEvidence:true,compactEvaluation:false})
- assert.deepEqual(summaryOptimizationFlags(org,{INTERVIEW_SUMMARY_OPTIMIZATION_ORGS:'*',INTERVIEW_SUMMARY_COMPACT_EVALUATION:'on'}),{provisionalEvidence:false,compactEvaluation:true})
+ assert.deepEqual(summaryOptimizationFlags(org,{provisionalEvidence:true,compactEvaluation:true}),{provisionalEvidence:false,compactEvaluation:false})
+ assert.deepEqual(summaryOptimizationFlags(org,{organizations:org,provisionalEvidence:true}),{provisionalEvidence:true,compactEvaluation:false})
+ assert.deepEqual(summaryOptimizationFlags(org,{organizations:'*',compactEvaluation:true}),{provisionalEvidence:false,compactEvaluation:true})
 })

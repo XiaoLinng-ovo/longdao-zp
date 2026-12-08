@@ -1,5 +1,4 @@
 // Read-only local operations check. Never outputs credentials or customer records.
-import '../apps/api/dist/src/env.js'
 import {createDatabasePool} from '../apps/api/dist/src/db/connection.js'
 import {loadDatabaseConfig} from '../apps/api/dist/src/db/config.js'
 const checks=[]

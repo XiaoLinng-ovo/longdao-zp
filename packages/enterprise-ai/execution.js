@@ -6,19 +6,22 @@ import { EnterpriseAiError } from './errors.js'
 const namespace = 1397901641
 const ownership = new AsyncLocalStorage()
 const key = value => createHash('sha256').update(value).digest().readInt32BE()
-const limit = (env, name, fallback) => {
-  const configured = env[name] ?? process.env[name]
-  if (configured === undefined) return fallback
-  const value = Number(configured)
-  if (!Number.isSafeInteger(value) || value < 1 || value > 32) throw new EnterpriseAiError('AI_EXECUTION_CONFIG_INVALID', 'AI执行通道配置无效，请联系管理员', 503)
-  return value
+const runtimeConfig = async db => {
+  const result = await db.query("SELECT key,value FROM public.system_settings WHERE key IN ('runtime.ai_text_global_concurrency','runtime.ai_audio_global_concurrency','runtime.ai_audio_organization_concurrency','runtime.ai_channel_isolation')")
+  const values = new Map(result.rows.map(row => [row.key, row.value]))
+  const number = (key, name) => {
+    const value = Number(values.get(key))
+    if (!values.has(key) || !Number.isSafeInteger(value) || value < 1 || value > 32) throw new EnterpriseAiError('AI_EXECUTION_CONFIG_INVALID', 'AI执行通道配置缺失或无效，请联系管理员', 503)
+    return value
+  }
+  if (typeof values.get('runtime.ai_channel_isolation') !== 'boolean') throw new EnterpriseAiError('AI_EXECUTION_CONFIG_INVALID', 'AI执行通道配置缺失或无效，请联系管理员', 503)
+  return { textCap: number('runtime.ai_text_global_concurrency', 'text'), audioCap: number('runtime.ai_audio_global_concurrency', 'audio'), orgAudioCap: number('runtime.ai_audio_organization_concurrency', 'organizationAudio'), isolation: values.get('runtime.ai_channel_isolation') }
 }
 export const isExecutionBusy = error => ['AI_CHANNEL_BUSY', 'BILLING_CONCURRENCY_LIMIT', 'BILLING_AUDIO_BUSY'].includes(error?.code)
 export const executionSignal = () => ownership.getStore()?.signal
 
-export async function readExecutionStatus(db, organizationId, maxConcurrent, env = process.env) {
-  const textCap = limit(env, 'AI_TEXT_GLOBAL_CONCURRENT', 2), audioCap = limit(env, 'AI_AUDIO_GLOBAL_CONCURRENT', 1)
-  const orgAudioCap = limit(env, 'AI_AUDIO_ORG_CONCURRENT', 1)
+export async function readExecutionStatus(db, organizationId, maxConcurrent) {
+  const {textCap,audioCap,orgAudioCap,isolation} = await runtimeConfig(db)
   const ids = (scope, cap) => Array.from({ length: cap }, (_, slot) => key(scope + ':' + slot) >>> 0)
   const textIds = ids('org:' + organizationId + ':text', maxConcurrent), audioIds = ids('org:' + organizationId + ':audio', orgAudioCap)
   const rows = (await db.query(`SELECT objid::text AS id FROM pg_locks WHERE locktype='advisory' AND granted
@@ -26,7 +29,7 @@ export async function readExecutionStatus(db, organizationId, maxConcurrent, env
     AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`, [namespace, [...textIds, ...audioIds]])).rows
   const count = group => rows.filter(row => group.includes(Number(row.id))).length
   const live = (await db.query('SELECT count(DISTINCT session_id)::int AS active FROM public.billing_stream_sources WHERE organization_id=$1 AND lease_until>now()', [organizationId])).rows[0]
-  return { enabled: (env.AI_CHANNEL_ISOLATION ?? process.env.AI_CHANNEL_ISOLATION) !== 'off',
+  return { enabled: isolation,
     text: { active: count(textIds), limit: Math.min(maxConcurrent, textCap), reservedInteractive: Math.min(maxConcurrent, textCap) > 1 ? 1 : 0 },
     audio: { active: count(audioIds), limit: Math.min(orgAudioCap, audioCap) },
     realtime: { active: Number(live?.active ?? 0), limit: maxConcurrent } }
@@ -34,12 +37,13 @@ export async function readExecutionStatus(db, organizationId, maxConcurrent, env
 
 // Session locks outlive transactions, but never the owning connection. No timer
 // expires an in-flight provider call or makes its billing identity replayable.
-export async function withExecutionPermit(pool, organizationId, channel, env, maxConcurrent, action) {
+export async function withExecutionPermit(pool, organizationId, channel, _env, maxConcurrent, action) {
   if (!['interactive', 'background', 'audio'].includes(channel)) throw new TypeError('Invalid execution channel')
+  const {textCap,audioCap,orgAudioCap} = await runtimeConfig(pool)
   const audio = channel === 'audio'
-  const globalCap = limit(env, audio ? 'AI_AUDIO_GLOBAL_CONCURRENT' : 'AI_TEXT_GLOBAL_CONCURRENT', audio ? 1 : 2)
-  const orgCap = audio ? limit(env, 'AI_AUDIO_ORG_CONCURRENT', 1) : maxConcurrent
-  const required = limit(env, 'AI_TEXT_GLOBAL_CONCURRENT', 2) + limit(env, 'AI_AUDIO_GLOBAL_CONCURRENT', 1) + 2
+  const globalCap = audio ? audioCap : textCap
+  const orgCap = audio ? orgAudioCap : maxConcurrent
+  const required = textCap + audioCap + 2
   if (pool.options?.max < required) throw new EnterpriseAiError('AI_EXECUTION_CONFIG_INVALID', '数据库连接池需为AI执行与结算保留足够连接，请联系管理员', 503)
   const started = Date.now(), deadline = started + (channel === 'interactive' ? 3000 : 0)
   do {
