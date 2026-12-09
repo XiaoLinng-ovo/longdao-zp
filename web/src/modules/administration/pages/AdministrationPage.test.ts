@@ -124,7 +124,7 @@ describe('管理后台页面', () => {
     mockedChecks.mockResolvedValue([]); mockedEvents.mockResolvedValue([])
     mockedUsers.mockResolvedValue([{ id: 'u1', email: 'admin@example.com', displayName: '管理员', role: 'admin', departmentCode: 'HQ', isActive: true, lastLoginAt: null, createdAt: '2026-09-01T00:00:00Z' }])
     mockedRoles.mockResolvedValue([{ id: 'r1', code: 'admin', name: '系统管理员' }]); mockedDepartments.mockResolvedValue([{ id: 'd1', code: 'dept-tech', name: '技术部', isActive: true, createdAt: '2026-09-01T00:00:00Z', updatedAt: '2026-09-01T00:00:00Z' }])
-    mockedSettings.mockResolvedValue({ timezone: 'Asia/Shanghai' }); mockedDingTalkSettings.mockResolvedValue({}); mockedVirusScan.mockResolvedValue({ enabled: false })
+    mockedSettings.mockResolvedValue({ 'runtime.ocr_service_url': 'http://ocr:8090' }); mockedDingTalkSettings.mockResolvedValue({}); mockedVirusScan.mockResolvedValue({ enabled: false })
     mockedFailedTasks.mockResolvedValue([{ id: 't1', resumeId: 'res-1', status: 'failed', attempts: 2, idempotencyKey: 'k', lastError: '解析失败', availableAt: '2026-09-01T00:00:00Z', createdAt: '2026-09-01T00:00:00Z' }])
     mockedAuditLogs.mockResolvedValue([{ id: 'a1', actorId: 'u1', actorEmail: 'admin@example.com', action: 'admin.settings.update', resourceType: 'system_settings', resourceId: null, requestId: 'req-1', metadata: {}, createdAt: '2026-09-01T00:00:00Z' }])
 
@@ -140,7 +140,8 @@ describe('管理后台页面', () => {
     expect(updateAdminUser).toHaveBeenCalledWith('u1', { displayName: '管理员', isActive: true, departmentCode: 'HQ' })
 
     await mountAdmin('settings')
-    expect(root!.querySelector<HTMLInputElement>('#setting-timezone')?.value).toBe('Asia/Shanghai')
+    expect(root!.querySelector<HTMLInputElement>('[id="runtime-runtime.ocr_service_url"]')?.value).toBe('http://ocr:8090')
+    expect(root!.textContent).toContain('简历与识别服务')
     expect(root!.textContent).toContain('保存设置')
 
     await mountAdmin('failed-tasks')

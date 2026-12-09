@@ -127,6 +127,19 @@ async function acceptance(binDirectory, image) {
     const { AdminService } = await load('apps/api/dist/src/admin/service.js')
     const { PlatformRuntimeSettingsStore } = await load('apps/api/dist/src/admin/platform-runtime-settings.js')
     const service = new AdminService(pool), store = new PlatformRuntimeSettingsStore(pool)
+    const { validateSystemSetting } = await load('packages/contracts/dist/index.js')
+    for (const [key, value] of Object.entries(await service.getSettings())) {
+      assert.equal(validateSystemSetting(key, value), undefined, key)
+    }
+    const auditBefore = (await pool.query("SELECT count(*) FROM public.audit_logs WHERE action='admin.settings.update'")).rows[0].count
+    await assert.rejects(service.updateSettings({ 'runtime.worker.concurrency': '5' }, actor), /必须为/)
+    await assert.rejects(service.updateSettings({ 'runtime.worker.concurrency': 5, 'runtime.worker.lease_duration_ms': 1000 }, actor), /不能少于/)
+    await assert.rejects(service.updateSettings({ 'runtime.turnstile_enabled': true, 'runtime.turnstile_site_key': 'site-key' }, actor), /服务端密钥/)
+    assert.equal((await service.getSettings())['runtime.turnstile_enabled'], false)
+    assert.equal((await service.getSettings())['runtime.worker.concurrency'], 3)
+    assert.equal((await service.getSettings())['runtime.worker.lease_duration_ms'], 360000)
+    assert.equal((await pool.query("SELECT count(*) FROM public.audit_logs WHERE action='admin.settings.update'")).rows[0].count, auditBefore)
+    checks.push('typed defaults validate; invalid settings and dependent settings leave no changes or audit records')
     await store.update('smtp', { SMTP_HOST: 'smtp.acceptance.invalid', SMTP_PASSWORD: 'isolated-secret' }, ['SMTP_PASSWORD'], actor)
     const raw = (await pool.query("SELECT value FROM public.system_settings WHERE key='platform_runtime:smtp'")).rows[0].value
     assert.equal(JSON.stringify(raw).includes('isolated-secret'), false)

@@ -26,6 +26,7 @@
 !scripts/runtime-config.mjs
 !scripts/container-backend.mjs
 !scripts/check-channel-runtime.mjs
+!scripts/lib/channel-runtime-check.mjs
 **/.env*
 **/*.env*
 **/.npmrc

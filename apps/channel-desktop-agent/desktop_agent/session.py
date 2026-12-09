@@ -18,6 +18,7 @@ class DesktopSession:
         self.pointer_deadline = None
         self.pointer_limit = None
         self.publication = None
+        self.sms_login = None
 
     def release_pointer(self):
         if self.pointer_deadline is not None:
@@ -126,13 +127,23 @@ class DesktopSession:
                 raise AgentError("DESKTOP_POINTER_STATE_INVALID")
             self.frame = None
             self.sequence += 1
-            if self.publication is None:
-                from .publication import BossPublication
-                from .boss_form import BossFormAccessibility
-                self.publication = BossPublication(BossFormAccessibility(self.backend.browser.pid,
-                    lambda: self.state == "active" and self.clock() < self.expires, self.backend.paste_text), self.binding, self.clock)
-            return (self.publication.prepare(command["content"]) if command["kind"] == "prepare"
-                    else self.publication.submit(command["digest"]))
+            if command["kind"] == "submit":
+                if self.publication is None:
+                    raise AgentError("PUBLICATION_CONFIRMATION_STALE")
+                return self.publication.submit(command["digest"])
+            try:
+                if self.publication is None:
+                    from .publication import BossPublication
+                    from .boss_form import BossFormAccessibility
+                    self.publication = BossPublication(BossFormAccessibility(self.backend.browser.pid,
+                        lambda: self.state == "active" and self.clock() < self.expires, self.backend.paste_text), self.binding, self.clock)
+                return self.publication.prepare(command["content"])
+            except AgentError:
+                raise
+            except Exception:
+                # Preparing never submits. Invalidate confirmation but keep the desktop inspectable.
+                self.publication.invalidate()
+                raise AgentError("PUBLICATION_PREPARE_FAILED") from None
         if method == "view":
             self.frame = None
             image, width, height = self.backend.capture()
@@ -152,6 +163,23 @@ class DesktopSession:
         integer(request["sequence"])
         uuid_string(request["frameId"])
         parsed = action(request["action"])
+        if parsed["kind"] in ("sms_request", "sms_login", "login_mode", "verify_login"):
+            if not self.frame or request["sequence"] != self.sequence or request["frameId"] != self.frame[0]:
+                raise AgentError("DESKTOP_FRAME_STALE")
+            if self.pointer_deadline is not None:
+                raise AgentError("DESKTOP_POINTER_STATE_INVALID")
+            # Semantic controls are resolved live; screenshot age is irrelevant.
+            self.frame = None
+            self.sequence += 1
+            if self.publication:
+                self.publication.invalidate()
+            if self.sms_login is None:
+                from .sms_login import BossSmsLogin
+                self.sms_login = BossSmsLogin(self.backend.browser.pid,
+                    lambda: self.state == "active" and self.clock() < self.expires, self.backend.paste_text)
+            if parsed["kind"] in ("login_mode", "verify_login"):
+                return self.sms_login.guided(parsed)
+            return {"smsFeedback": self.sms_login.execute(parsed)}
         if not self.frame or request["sequence"] != self.sequence or request["frameId"] != self.frame[0] or self.clock() >= self.frame[1]:
             raise AgentError("DESKTOP_FRAME_STALE")
         phase = parsed.get("phase") if parsed["kind"] == "pointer" else None

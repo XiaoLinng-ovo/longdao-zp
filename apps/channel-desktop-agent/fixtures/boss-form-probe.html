@@ -12,7 +12,7 @@
 <div role="group" class="publish-edit-form-row"><div class="publish-title">薪资范围</div><div class="publish-content" id="salary"></div></div>
 <div role="group" class="publish-edit-form-row"><div class="publish-title">工作地址</div><div class="publish-content"><input placeholder="选择工作地点" readonly disabled value="杭州平台已有地址"></div></div>
 <div class="vip-phone-assistant"><input type="checkbox"><span>电话交换助手：测试号码</span></div>
-<button type="button" id="publish">发布</button><output id="result"></output>
+<button type="submit" class="btn-v2 btn-sure-v2" id="publish">发布</button><output id="result"></output>
 <script>
 const types=document.querySelector('#types');
 types.addEventListener('click',event=>{if(!event.target.classList.contains('job-type-item'))return;types.querySelector('.active').classList.remove('active');event.target.classList.add('active')});

@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { LoginChild } from './login-child.js'
 import { ChannelLoginError } from './login-store.js'
+import { desktopError } from './desktop-errors.js'
 
 export interface DesktopLoginOptions { docker: string; image: string; seccomp: string; proxy?: string; network?: string; containerName?: string }
 export function desktopLoginOptions(): DesktopLoginOptions {
@@ -62,13 +63,13 @@ export function spawnDesktopLoginChild(options = desktopLoginOptions(),
       if (end < 0) break
       const line = buffer.slice(0, end); buffer = buffer.slice(end + 1)
       try {
-        const message = JSON.parse(line) as { id?: number; ok?: boolean; value?: unknown }
+        const message = JSON.parse(line) as { id?: number; ok?: boolean; value?: unknown; code?: unknown }
         if (typeof message.id !== 'number') continue
         const item = pending.get(message.id)
         if (!item) continue
         pending.delete(message.id); clearTimeout(item.timer)
         if (message.ok === true) item.resolve(message.value)
-        else item.reject(fail())
+        else item.reject(desktopError(message.code))
       } catch { child.stdin?.end(); rejectAll(); return }
     }
   })
@@ -76,7 +77,7 @@ export function spawnDesktopLoginChild(options = desktopLoginOptions(),
     if (unavailable || !child.stdin?.writable) return Promise.reject(fail())
     const id = ++counter
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { pending.delete(id); reject(fail()); child.stdin?.end(); rejectAll() }, method === 'init' ? 60_000 : method === 'publication' ? 90_000 : 30_000)
+      const timer = setTimeout(() => { pending.delete(id); reject(desktopError('CHANNEL_DESKTOP_TIMEOUT')); child.stdin?.end(); rejectAll() }, method === 'init' ? 60_000 : method === 'publication' ? 90_000 : 30_000)
       pending.set(id, { resolve, reject, timer })
       child.stdin!.write(JSON.stringify({ id, method, binding: assigned, ...data }) + '\n', error => {
         if (error) rejectAll()
@@ -88,9 +89,9 @@ export function spawnDesktopLoginChild(options = desktopLoginOptions(),
       if (method === 'init') {
         if (assigned) throw fail()
         assigned = data.binding
-        const initialized = await send('init', { profileArchive: data.profileArchive ?? null }) as { publicationProtocol?: number }
+        const initialized = await send('init', { profileArchive: data.profileArchive ?? null }) as { publicationProtocol?: number; smsLoginProtocol?: number; guidedLoginProtocol?: number }
         publicationSupported = initialized?.publicationProtocol === 1
-        return { state: 'waiting_login', ...(publicationSupported ? { publicationProtocol: 1 } : {}) }
+        return { state: 'waiting_login', ...(publicationSupported ? { publicationProtocol: 1 } : {}), ...(initialized.smsLoginProtocol === 1 ? { smsLoginProtocol: 1 } : {}), ...(initialized.guidedLoginProtocol === 1 ? { guidedLoginProtocol: 1 } : {}) }
       }
       if (!assigned) throw fail()
       if (method === 'publication') {
@@ -99,6 +100,7 @@ export function spawnDesktopLoginChild(options = desktopLoginOptions(),
         return send('publication', { command: data.command })
       }
       if (method === 'view') {
+        frame = undefined
         const result = await send('view') as { sequence: number; frameId: string; frame: unknown }
         if (!Number.isSafeInteger(result.sequence) || typeof result.frameId !== 'string') throw fail()
         frame = { sequence: result.sequence, frameId: result.frameId }

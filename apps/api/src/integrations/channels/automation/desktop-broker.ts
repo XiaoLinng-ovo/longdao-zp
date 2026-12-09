@@ -9,6 +9,8 @@ import { readSecret } from './login-config.js'
 import { desktopLoginOptions, spawnDesktopLoginChild, type DesktopLoginOptions } from './desktop-login-child.js'
 import type { LoginChild } from './login-child.js'
 import type { ChannelConnectionScope } from '@smartrecruit-pro/contracts'
+import { ChannelLoginError } from './login-store.js'
+import { desktopError } from './desktop-errors.js'
 
 type Binding = ChannelConnectionScope & { sessionId: string; generation: number }
 interface Entry { binding: Binding; child: LoginChild; busy: boolean; expires: number; closed: boolean; result?: unknown; cleanup?: Promise<void> | undefined }
@@ -159,7 +161,10 @@ export function createDesktopBroker({ token, capacity = 2, now = Date.now, confi
         entry.closed = true; entry.result = { closed: true }
         reply(res, 200, { ok: true, value: entry.result })
       } finally { entry.busy = false }
-    } catch { if (!res.headersSent) reply(res, 503, { ok: false, code: 'CHANNEL_DESKTOP_UNAVAILABLE' }) }
+    } catch (error) {
+      const safe = desktopError(error instanceof ChannelLoginError ? error.code : undefined)
+      if (!res.headersSent) reply(res, 503, { ok: false, code: safe.code })
+    }
   })
   server.maxConnections = 32; server.headersTimeout = 10_000; server.requestTimeout = 15_000; server.keepAliveTimeout = 5_000
   const timer = setInterval(() => {

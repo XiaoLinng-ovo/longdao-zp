@@ -10,9 +10,11 @@ test('channel deployment artifacts ship in both image and native release paths',
     const source = read(file)
     assert.ok(source.includes(manifest), file + ' must include workspace manifest')
     assert.ok(source.includes('check-channel-runtime.mjs'), file + ' must include runtime doctor')
+    assert.ok(source.includes('channel-runtime-check.mjs'), file + ' must include runtime doctor helper')
     if (file !== 'Dockerfile') assert.ok(source.includes(seccomp), file + ' must include desktop security profile')
   }
   assert.ok(read('Dockerfile.dockerignore').includes('!' + seccomp))
+  assert.ok(read('Dockerfile.dockerignore').includes('!scripts/lib/channel-runtime-check.mjs'))
   assert.ok(read('scripts/package-server-source.mjs').includes('compose.channels.yml'))
 })
 test('public API configuration is disabled by default and never receives a Docker socket', () => {

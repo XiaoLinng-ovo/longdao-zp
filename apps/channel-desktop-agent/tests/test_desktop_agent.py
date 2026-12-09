@@ -106,6 +106,17 @@ class DesktopTests(unittest.TestCase):
         self.now += 5
         self.assert_code("DESKTOP_FRAME_STALE", lambda: self.session.handle(request))
 
+    def test_sms_ignores_frame_age_but_preserves_scope_and_replay_protection(self):
+        from types import SimpleNamespace
+        calls = []
+        self.session.sms_login = SimpleNamespace(execute=lambda command: calls.append(command) or {"state": "awaiting_code"})
+        request = self.act_request(value={"kind": "sms_request", "phone": "13800000000", "acceptPolicy": True})
+        self.now += 10
+        self.assertIn("smsFeedback", self.session.handle(request))
+        self.assertEqual(len(calls), 1)
+        self.assert_code("DESKTOP_FRAME_STALE", lambda: self.session.handle(request))
+        self.assertEqual(len(calls), 1)
+
     def test_live_pointer_moves_before_release_and_rejects_unowned_continuation(self):
         self.assert_code("DESKTOP_POINTER_STATE_INVALID", lambda: self.session.handle(
             self.act_request(value={"kind": "pointer", "phase": "move", "x": 20, "y": 30})))
@@ -320,6 +331,16 @@ class ProtocolTests(unittest.TestCase):
             self.assertTrue(backend.closed)
         finally:
             release.set()
+
+    def test_unexpected_prepare_error_is_safe_and_does_not_close_the_viewable_session(self):
+        from desktop_agent.protocol import AgentError
+        with patch("desktop_agent.publication.BossPublication", side_effect=RuntimeError("private platform details")):
+            request = self.request("publication", command={"kind": "prepare", "content": {}})
+            with self.assertRaises(AgentError) as caught:
+                self.session.handle(request)
+        self.assertEqual(caught.exception.code, "PUBLICATION_PREPARE_FAILED")
+        self.assertEqual(self.session.state, "active")
+        self.assertFalse(self.backend.closed)
 
 
 class LauncherTests(unittest.TestCase):

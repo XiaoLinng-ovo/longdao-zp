@@ -5,6 +5,7 @@ import type { ChannelLoginService } from './login-service.js'
 import type { ChannelPublicationStore } from './publication-store.js'
 import type { ChannelPublicationExecutionStore } from './publication-execution-store.js'
 import { normalizeChannelScope } from './scope.js'
+import { desktopError } from './desktop-errors.js'
 
 const invalid = () => new ChannelLoginError(400, 'CHANNEL_PUBLICATION_INPUT_INVALID', '发布参数无效，请重新读取草稿')
 const unavailable = () => new ChannelLoginError(409, 'CHANNEL_PUBLICATION_EXECUTION_UNAVAILABLE', '发布任务已过期或结果待核对，请勿重复发布')
@@ -117,8 +118,8 @@ export class ChannelPublicationExecutionService {
     execution = await this.store.transition(source.jobId, id, revision, [...preparable], { state: 'waiting_login', reason: '正在填表，尚未提交' })
     let result: unknown
     try { result = await this.login.publication(this.binding(execution), execution.sessionId!, { kind: 'prepare', content: draft.content }) }
-    catch { return this.store.transition(source.jobId, id, execution.revision, ['waiting_login'],
-      { state: 'needs_attention', reason: '自动填表未完成，请查看平台画面；未执行最终发布' }) }
+    catch (error) { return this.store.transition(source.jobId, id, execution.revision, ['waiting_login'],
+      { state: 'needs_attention', reason: desktopError(error instanceof ChannelLoginError ? error.code : undefined).message + '；未执行最终发布' }) }
     if (!record(result)) throw unavailable()
     if (result.state === 'needs_attention') return this.store.transition(source.jobId, id, execution.revision, ['waiting_login'],
       { state: 'needs_attention', reason: typeof result.reason === 'string' ? result.reason.slice(0, 1000) : '请检查平台页面' })

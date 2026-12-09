@@ -2,7 +2,7 @@
 import re
 import time
 
-from .accessibility import BossAccessibility, clean
+from .accessibility import BossAccessibility, clean, control_name
 from .publication import PublicationPause
 
 
@@ -11,6 +11,15 @@ def classes(node):
 
 
 class BossFormAccessibility(BossAccessibility):
+    def publish_button(self):
+        # Match the observed final button, not another same-name page action.
+        matches = [n for n in self.nodes()
+                   if n.getRoleName() == "push button"
+                   and {"btn-v2", "btn-sure-v2"}.issubset(classes(n))
+                   and (control_name(n.name) == "发布"
+                        or (not clean(n.name) and self.text(n) == "发布"))]
+        return self.unique(matches, "发布按钮（btn-v2 btn-sure-v2）")
+
     def unique(self, nodes, label):
         if len(nodes) != 1:
             raise PublicationPause("平台控件未找到或不唯一：" + label)

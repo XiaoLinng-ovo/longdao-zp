@@ -331,20 +331,23 @@ class BossAccessibility:
         if self.assistant_state() == "enabled":
             raise PublicationPause("无法取消电话交换助手")
 
+    def publish_button(self):
+        return self.one(("发布", "确认发布"), ("push button",))
+
     def assert_submit_ready(self):
         self.assert_origin()
         prompts = [n for n in self.nodes() if n.getRoleName() in ("dialog", "alert")
                    and n.getState().contains(self.a.STATE_SHOWING)]
         if prompts or self.has_verification():
             raise PublicationPause("平台存在权益、付费或验证提示，已停止发布")
-        node = self.one(("发布", "确认发布"), ("push button",))
+        node = self.publish_button()
         if not node.getState().contains(self.a.STATE_ENABLED):
             raise PublicationPause("平台发布按钮当前不可用，请检查必填项")
         if self.result_marker() is not None:
             raise PublicationPause("平台已显示发布结果，请先核对，勿重复提交")
 
     def submit_once(self):
-        self.click(self.one(("发布", "确认发布"), ("push button",)))
+        self.click(self.publish_button())
 
     def result(self):
         # No inferred success from a navigation, missing button, or transport response.

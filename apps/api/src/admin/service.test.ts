@@ -168,6 +168,48 @@ describe('AdminService departments', () => {
 })
 
 describe('AdminService settings transaction', () => {
+  it('rejects malformed bodies, unknown keys and invalid values before opening a transaction', async () => {
+    const service = new AdminService({ connect: () => { throw new Error('must not connect') } } as never)
+    for (const patch of [null, [], {}, { unknown: true }, { 'runtime.worker.concurrency': '5' },
+      { 'runtime.worker.concurrency': 21 }, { 'runtime.worker.concurrency': 1.5 },
+      { 'runtime.channel_connection_management': 'true' }, { 'runtime.ocr_service_url': 'file:///tmp' },
+      { 'runtime.ocr_service_url': 'https://user:password@example.com' },
+      { 'runtime.auth_mfa_exempt_emails': 'invalid' }, { 'runtime.semantic_role_review_organizations': 'invalid' },
+      { 'platform_runtime:auth_security': {} }, { recruitment_reports_enabled: 'true' }]) {
+      await assert.rejects(service.updateSettings(patch as never, 'admin'), AdminValidationError)
+    }
+  })
+  it('rolls back dependent settings using the saved database snapshot', async () => {
+    const calls: string[] = []
+    const service = new AdminService({ connect: async () => ({
+      query: async (sql: string) => {
+        calls.push(sql)
+        return { rows: sql.startsWith('SELECT key, value') ? [
+          { key: 'runtime.worker.poll_postgres', value: true },
+          { key: 'runtime.worker.lease_duration_ms', value: 1000 },
+        ] : [] }
+      }, release() {},
+    }) } as never)
+    await assert.rejects(service.updateSettings({ 'runtime.worker.poll_postgres': true }, 'admin'), /不能少于 330000/)
+    assert.equal(calls.at(-1), 'ROLLBACK')
+    assert.equal(calls.includes('COMMIT'), false)
+    assert.ok(calls.some(sql => sql.includes('pg_advisory_xact_lock')))
+  })
+  it('refuses to enable human verification without an encrypted server credential', async () => {
+    const calls: string[] = []
+    const service = new AdminService({ connect: async () => ({
+      query: async (sql: string) => {
+        calls.push(sql)
+        return { rows: sql.startsWith('SELECT key, value') ? [
+          { key: 'runtime.turnstile_enabled', value: true },
+          { key: 'runtime.turnstile_site_key', value: 'site-key' },
+        ] : [] }
+      }, release() {},
+    }) } as never)
+    await assert.rejects(service.updateSettings({ 'runtime.turnstile_enabled': true }, 'admin'), /服务端密钥/)
+    assert.equal(calls.at(-1), 'ROLLBACK')
+    assert.equal(calls.includes('COMMIT'), false)
+  })
   for (const failure of [undefined, 'audit', 'read'] as const) {
     it(`returns its transactional snapshot or rolls back before commit: ${failure ?? 'success'}`, async () => {
       const calls: string[] = []

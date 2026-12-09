@@ -56,6 +56,23 @@ exclusions. This checks paths, not the contents of allowed source files.
 
 ## Runtime Policies
 
+The administrator system-settings page groups known runtime fields by purpose,
+with Chinese labels, boolean switches, bounded integer inputs and HTTP/HTTPS
+address inputs. Only changed fields are submitted, preserving their JSON types.
+Unknown settings remain untouched and cannot be edited through this generic API.
+Missing rows are not invented by the browser: apply database migrations first.
+
+Client and server share the field schema in `packages/contracts/src/system-settings.ts`.
+The API rejects unknown keys, incorrect types, out-of-range integers, malformed
+email/enterprise lists, and addresses containing credentials or fragments.
+Internal service addresses remain supported; address validation does not prove
+network reachability. With database polling enabled, Worker leases must be at
+least 330000 ms. Enabling Turnstile requires a nonempty site key and a configured
+server secret; its secret is still maintained through the separate encrypted
+credentials endpoint and is never returned by the generic settings API.
+Dependent policies are checked against the transactional database snapshot;
+failed validation rolls back both settings and audit records.
+
 Use the system-administrator settings API for these public policies:
 
 | Key | JSON Type |

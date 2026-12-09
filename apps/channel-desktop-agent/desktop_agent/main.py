@@ -97,6 +97,8 @@ def serve(source, destination, create_backend, stopping=lambda: False, login=Fal
                               "platformActionsEnabled": False, "unicodeInput": False}
                     if login:
                         result["publicationProtocol"] = 1
+                        result["smsLoginProtocol"] = 1
+                        result["guidedLoginProtocol"] = 1
                 else:
                     result = session.handle(request)
                 write({"id": request_id, "ok": True, "value": result})

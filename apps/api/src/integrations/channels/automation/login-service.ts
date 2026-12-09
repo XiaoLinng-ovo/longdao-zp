@@ -30,6 +30,11 @@ interface Entry {
   pendingEnvelope?: ChannelCredentialEnvelope | undefined
   saveRequested?: boolean
   publicationReady?: boolean
+  smsReady?: boolean
+  guidedReady?: boolean
+  loginVerified?: boolean
+  loginFeedback?: ChannelLoginView['loginFeedback']
+  smsFeedback?: ChannelLoginView['smsFeedback']
   identity?: { recruiterName: string; companyName: string; confirmedAt: string; verification: 'user_confirmed' }
 }
 const unavailable = () => new ChannelLoginError(404, 'CHANNEL_LOGIN_NOT_FOUND', '登录会话不存在或不属于当前账号')
@@ -53,7 +58,10 @@ export class LocalChannelLoginService implements ChannelLoginService {
   }
   private terminal(entry: Entry, state: ChannelLoginView['state']): ChannelLoginView {
     return { sessionId: entry.reservation.sessionId, state, sequence: entry.sequence,
-      expiresAt: entry.reservation.expiresAt, frame: null }
+      expiresAt: entry.reservation.expiresAt, frame: null,
+      ...(entry.guidedReady ? { guidedLoginProtocol: 1 as const } : {}),
+      ...(entry.smsReady ? { smsLoginProtocol: 1 as const } : {}),
+      ...(state === 'saved' && entry.loginVerified ? { loginVerified: true as const } : {}) }
   }
   private async finish(entry: Entry): Promise<ChannelLoginView> {
     if (entry.terminal) return entry.terminal
@@ -109,7 +117,14 @@ export class LocalChannelLoginService implements ChannelLoginService {
     } catch { return this.terminal(entry, 'save_failed') }
   }
   private async render(entry: Entry): Promise<ChannelLoginView> {
-    const view = await entry.child.request('view') as { state?: string; frame?: ChannelLoginView['frame']; pageIssue?: unknown }
+    let view: { state?: string; frame?: ChannelLoginView['frame']; pageIssue?: unknown }
+    for (let attempt = 0; ; attempt++) {
+      try { view = await entry.child.request('view') as typeof view; break }
+      catch (error) {
+        if (!(error instanceof ChannelLoginError) || error.code !== 'DESKTOP_FRAME_NOT_READY' || attempt >= 4) throw error
+        await new Promise(resolve => setTimeout(resolve, 500))
+      }
+    }
     if (view?.state === 'page_unavailable') return { ...this.terminal(entry, 'page_unavailable'),
       ...(view.pageIssue === 'returned_to_blank' ? { pageIssue: 'returned_to_blank' as const } : {}) }
     // A protected-looking URL is not proof of an authenticated recruiter account.
@@ -121,7 +136,11 @@ export class LocalChannelLoginService implements ChannelLoginService {
       || !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(frame.image) || frame.image.length > 1_400_000) {
       throw new ChannelLoginError(503, 'CHANNEL_LOGIN_FRAME_INVALID', '登录画面暂不可用')
     }
-    return { ...this.terminal(entry, 'waiting_login'), frame }
+    return { ...this.terminal(entry, 'waiting_login'), frame,
+      ...(entry.smsReady ? { smsLoginProtocol: 1 as const } : {}),
+      ...(entry.guidedReady ? { guidedLoginProtocol: 1 as const } : {}),
+      ...(entry.loginFeedback ? { loginFeedback: entry.loginFeedback } : {}),
+      ...(entry.smsFeedback ? { smsFeedback: entry.smsFeedback } : {}) }
   }
   async start(input: ChannelConnectionScope, expectedRevision: number): Promise<ChannelLoginView> {
     const scope = normalizeChannelScope(input)
@@ -158,8 +177,10 @@ export class LocalChannelLoginService implements ChannelLoginService {
       const initialized = await child.request('init', this.desktop ? {
         binding: { ...scope, sessionId: reservation.sessionId, generation: expectedRevision + 1 },
         profileArchive: (storageState as { archive?: string } | undefined)?.archive ?? null,
-      } : { channel: this.channel, storageState }) as { publicationProtocol?: number }
+      } : { channel: this.channel, storageState }) as { publicationProtocol?: number; smsLoginProtocol?: number; guidedLoginProtocol?: number }
       entry.publicationReady = initialized?.publicationProtocol === 1
+      entry.smsReady = this.desktop && initialized?.smsLoginProtocol === 1
+      entry.guidedReady = this.desktop && initialized?.guidedLoginProtocol === 1
       await this.store.assertActive(scope, reservation.sessionId, this.runtimeId)
       try { return await this.render(entry) }
       catch { return this.terminal(entry, 'page_unavailable') }
@@ -193,6 +214,19 @@ export class LocalChannelLoginService implements ChannelLoginService {
       if (!Number.isSafeInteger(sequence) || sequence !== entry.sequence) throw stale()
       entry.sequence += 1; entry.lastAction = this.now()
       if (entry.saveRequested) throw stale()
+      if (action.kind === 'login_mode' || action.kind === 'verify_login') {
+        if (!entry.guidedReady) throw new ChannelLoginError(409, 'CHANNEL_GUIDED_LOGIN_UNAVAILABLE', '当前执行器尚不支持引导登录，请升级执行器')
+        const result = await entry.child.request('act', { action }) as { loginFeedback?: ChannelLoginView['loginFeedback']; loginVerified?: boolean }
+        if (!result?.loginFeedback || !['ready', 'verifying', 'needs_attention'].includes(result.loginFeedback.state)
+          || typeof result.loginFeedback.reason !== 'string' || result.loginFeedback.reason.length > 500) throw new ChannelLoginError(503, 'CHANNEL_LOGIN_RESULT_INVALID', '登录状态核验结果不明，尚未保存')
+        entry.loginFeedback = result.loginFeedback
+        if (action.kind === 'verify_login' && result.loginVerified === true && result.loginFeedback.state === 'ready') {
+          entry.loginVerified = true
+          entry.saveRequested = true
+          return this.save(entry)
+        }
+        return this.render(entry)
+      }
       if (action.kind === 'save_session' || action.kind === 'confirm_identity') {
         if (!this.desktop) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_CONFIRM_UNAVAILABLE', '请使用独立桌面登录')
         entry.saveRequested = true
@@ -200,7 +234,14 @@ export class LocalChannelLoginService implements ChannelLoginService {
           confirmedAt: new Date(this.now()).toISOString(), verification: 'user_confirmed' }
         return this.save(entry)
       }
-      await entry.child.request('act', { action })
+      if (action.kind === 'sms_request' || action.kind === 'sms_login') {
+        entry.loginFeedback = undefined
+        if (!entry.smsReady) throw new ChannelLoginError(409, 'CHANNEL_SMS_UNAVAILABLE', '当前执行器尚不支持快捷短信登录')
+        const result = await entry.child.request('act', { action }) as { smsFeedback?: ChannelLoginView['smsFeedback'] }
+        if (!result?.smsFeedback || !['awaiting_code', 'needs_attention', 'login_clicked'].includes(result.smsFeedback.state)
+          || typeof result.smsFeedback.reason !== 'string' || result.smsFeedback.reason.length > 500) throw new ChannelLoginError(503, 'CHANNEL_SMS_RESULT_INVALID', '登录结果不明，请查看平台画面，勿重复操作')
+        entry.smsFeedback = result.smsFeedback
+      } else await entry.child.request('act', { action })
       return this.render(entry)
     })
   }

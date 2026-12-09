@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { execFile } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
 import { projectRoot as root, startIsolatedPostgres } from './isolated-environment.mjs'
 
 assert.ok(process.argv[2], 'Explicit isolated PostgreSQL bin directory required; business database fallback is forbidden')
@@ -48,11 +50,45 @@ try {
     await new Promise(resolve => broker.server.listen(0, '127.0.0.1', resolve))
     process.env.CHANNEL_DESKTOP_ENDPOINT = 'http://127.0.0.1:' + broker.server.address().port
   }
-  Object.assign(process.env, { NODE_ENV: 'production', CHANNEL_LOGIN_ENABLED: 'on', CHANNEL_DESKTOP_TRANSPORT: 'remote',
+  Object.assign(process.env, { NODE_ENV: 'production', CHANNEL_DESKTOP_TRANSPORT: 'remote',
     CHANNEL_DESKTOP_TOKEN: token, CHANNEL_CREDENTIAL_KEY_ID: 'old', CHANNEL_CREDENTIAL_KEYS_JSON_FILE: keyring,
     ALLOWED_ORIGINS: 'https://recruitment.example.invalid' })
   await writeFile(keyring, JSON.stringify({ old: oldKey }), { mode: 0o600, flag: 'wx' })
   await startBroker()
+  process.env.AI_CONFIG_ENCRYPTION_KEY = randomBytes(32).toString('base64')
+  const { PlatformRuntimeSettingsStore } = await load('admin/platform-runtime-settings')
+  await new PlatformRuntimeSettingsStore(pool).update('channel_integrations',
+    { CHANNEL_BOSS_ENABLED: 'true', CHANNEL_BOSS_APP_SECRET: 'synthetic-doctor-secret' },
+    ['CHANNEL_BOSS_APP_SECRET'], ownerUserId)
+  await pool.query("UPDATE public.system_settings SET value='true'::jsonb WHERE key='runtime.channel_connection_management'")
+  const execute = promisify(execFile)
+  const doctor = async (overrides = {}) => {
+    const options = { cwd: root, env: { ...process.env, ...overrides }, windowsHide: true, timeout: 15000 }
+    let stdout, code = 0
+    try { ({ stdout } = await execute(process.execPath, ['scripts/check-channel-runtime.mjs'], options)) }
+    catch (error) {
+      assert.equal(error.code, 1)
+      stdout = error.stdout; code = error.code
+    }
+    for (const secret of [token, oldKey, process.env.AI_CONFIG_ENCRYPTION_KEY, 'synthetic-doctor-secret']) {
+      assert.equal(stdout.includes(secret), false)
+    }
+    return { code, result: JSON.parse(stdout) }
+  }
+  assert.equal((await fetch(new URL('/health', process.env.CHANNEL_DESKTOP_ENDPOINT))).status, 401)
+  const healthy = await doctor()
+  assert.equal(healthy.code, 0)
+  assert.equal(healthy.result.ready, true)
+  assert.equal(healthy.result.publishingEnabled, false)
+  const invalidToken = await doctor({ CHANNEL_DESKTOP_TOKEN: randomBytes(32).toString('hex') })
+  assert.equal(invalidToken.code, 1)
+  assert.ok(invalidToken.result.issues.includes('CHANNEL_EXECUTOR_AUTH_OR_PROTOCOL_FAILED'))
+  await pool.query("UPDATE public.system_settings SET value='false'::jsonb WHERE key='runtime.channel_connection_management'")
+  const disabled = await doctor({ CHANNEL_CONNECTION_MANAGEMENT: 'on' })
+  assert.equal(disabled.code, 1)
+  assert.ok(disabled.result.issues.includes('CHANNEL_CONNECTION_MANAGEMENT_DISABLED_IN_DATABASE'))
+  await pool.query("UPDATE public.system_settings SET value='true'::jsonb WHERE key='runtime.channel_connection_management'")
+  console.log('PASS doctor CLI reads PostgreSQL and encrypted provider settings, rejects wrong bearer and ignores legacy env switches')
   const save = async () => {
     service = createConfiguredChannelLogin(pool, true)
     assert.ok(service)

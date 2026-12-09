@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 const release = resolve(process.argv[2])
 const replace = process.argv.includes('--replace-idle')
-const image = process.env.CHANNEL_DESKTOP_IMAGE || 'sha256:14e7b469b600c87332f3712d6bbc81b7e3449deb041f02b2b9dcd8fd60e4a0c1'
+const image = process.env.CHANNEL_DESKTOP_IMAGE || 'sha256:7ffee0222ef7f0e8d68091e92ff1c104b2f1cfd64a42aea11c38a34fd6188424'
 if (!/^sha256:[a-f0-9]{64}$/.test(image)) throw new Error('EXECUTOR_IMAGE_MUST_BE_PINNED')
 const root = resolve(import.meta.dirname, '..')
 const home = join(process.env.LOCALAPPDATA || homedir(), 'SmartRecruit', 'pm2')

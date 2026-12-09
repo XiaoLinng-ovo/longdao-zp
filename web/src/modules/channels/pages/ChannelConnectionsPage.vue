@@ -25,9 +25,9 @@ const availableProviders = computed(() => capabilities.value?.providers ?? [])
 const canCreate = computed(() => !!capabilities.value?.managementEnabled && availableProviders.value.length > 0)
 const dialogError = ref('')
 const loginTarget = ref<ChannelConnectionRecord | null>(null)
-function closeLogin(saved = false) {
+function closeLogin(saved = false, verified = false) {
   loginTarget.value = null
-  if (saved) notice.value = '浏览器资料已保存，平台登录待验证'
+  if (saved) notice.value = verified ? 'BOSS 登录已核验，登录状态已保存' : '浏览器资料已保存，平台登录待验证'
   void reload()
 }
 let generation = 0

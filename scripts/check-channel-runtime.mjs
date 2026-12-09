@@ -1,28 +1,25 @@
+import { createDatabasePool } from '../apps/api/dist/src/db/connection.js'
+import { PlatformRuntimeSettingsStore, readSystemSetting } from '../apps/api/dist/src/admin/platform-runtime-settings.js'
 import { readChannelLoginConfig } from '../apps/api/dist/src/integrations/channels/automation/login-config.js'
 import { desktopLoginOptions } from '../apps/api/dist/src/integrations/channels/automation/desktop-login-child.js'
 import { preflightDesktop } from '../apps/api/dist/src/integrations/channels/automation/desktop-broker.js'
+import { checkChannelRuntime } from './lib/channel-runtime-check.mjs'
 
+const pool = createDatabasePool()
 try {
-  const config = readChannelLoginConfig(process.env.CHANNEL_CONNECTION_MANAGEMENT === 'on')
-  if (!config) {
-    console.log(JSON.stringify({ enabled: false, ready: false, reason: 'Channel connection management or channel login is disabled' }))
-    process.exitCode = 1
-  } else {
-    try {
-      const publishingEnabled = process.env.CHANNEL_PUBLICATION_ENABLED === 'on'
-      if (config.endpoint) {
-        const response = await fetch(new URL('/health', config.endpoint), { headers: { authorization: 'Bearer ' + config.token },
-          redirect: 'error', signal: AbortSignal.timeout(5000) })
-        const status = await response.json()
-        if (!response.ok || status.service !== 'smartrecruit-channel-desktop' || status.protocol !== 1) throw new Error('CHANNEL_DESKTOP_UNAVAILABLE')
-        if (publishingEnabled && status.publicationProtocol !== 1) throw new Error('CHANNEL_PUBLICATION_EXECUTOR_UNAVAILABLE')
-      } else await preflightDesktop(desktopLoginOptions(), false)
-      console.log(JSON.stringify({ enabled: true, ready: true, transport: config.mode, capacity: config.capacity,
-        credentialKeyIds: [...config.keys.keys()], activeKeyId: config.activeKeyId,
-        platformAuthenticated: false, publishingEnabled, platformPublicationVerified: false, messagingEnabled: false }))
-    } finally { for (const key of config.keys.values()) key.fill(0) }
-  }
+  const result = await checkChannelRuntime({
+    pool,
+    readSetting: readSystemSetting,
+    readIntegrations: database => new PlatformRuntimeSettingsStore(database).get('channel_integrations'),
+    readLoginConfig: readChannelLoginConfig,
+    desktopOptions: desktopLoginOptions,
+    preflight: preflightDesktop,
+  })
+  console.log(JSON.stringify(result))
+  if (!result.ready) process.exitCode = 1
 } catch {
-  console.error('CHANNEL_RUNTIME_NOT_READY: Check login switches, stable credential keys, executor authentication and deployment policy. No platform login has been verified.')
+  console.error('CHANNEL_RUNTIME_CHECK_FAILED: Verify API database connectivity, migrations and runtime secrets.')
   process.exitCode = 1
+} finally {
+  await pool.end()
 }

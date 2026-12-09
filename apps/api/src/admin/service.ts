@@ -1,5 +1,6 @@
 import { EnterpriseAiStore, PlatformAiStore, PlatformAiMaintenance, EnterpriseAiError, assertAiEndpointAllowed } from '@smartrecruit-pro/enterprise-ai';
 import { randomInt, randomUUID } from 'node:crypto';
+import { validateSystemSetting, validateSystemSettingDependencies } from '@smartrecruit-pro/contracts';
 import type { Pool, PoolClient } from 'pg';
 import { hashPassword } from '../auth/password.js';
 import { DINGTALK_ENV_KEYS, readDingTalkSettings, validateDingTalkSettingsPatch, type DingTalkEnvPatch } from './dingtalk-env-settings.js';
@@ -656,12 +657,20 @@ export class AdminService {
   }
 
   async updateSettings(patch: Record<string, unknown>, actorId: string, requestId?: string): Promise<Record<string, unknown>> {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch) || !Object.keys(patch).length) {
+      throw new AdminValidationError('系统设置不能为空，且必须为配置对象');
+    }
     if (Object.keys(patch).some(key => key.startsWith('platform_runtime:'))) {
       throw new AdminValidationError('平台运行凭据必须通过对应的专用设置接口维护');
+    }
+    for (const [key, value] of Object.entries(patch)) {
+      const error = validateSystemSetting(key, value);
+      if (error) throw new AdminValidationError(error);
     }
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('system-settings:update'))");
       for (const [key, value] of Object.entries(patch)) {
         await client.query(
           `INSERT INTO system_settings (key, value, updated_by)
@@ -673,6 +682,14 @@ export class AdminService {
       await this.appendAudit(actorId, 'admin.settings.update', 'system_settings', null, requestId, { keys: Object.keys(patch) }, client);
       const saved = await client.query("SELECT key, value FROM system_settings WHERE key NOT LIKE 'platform_runtime:%' ORDER BY key");
       const settings = Object.fromEntries(saved.rows.map(row => [String(row.key), row.value]));
+      const dependencyError = Object.values(validateSystemSettingDependencies(settings, Object.keys(patch)))[0];
+      if (dependencyError) throw new AdminValidationError(dependencyError);
+      if (settings['runtime.turnstile_enabled'] === true && Object.keys(patch).some(key => ['runtime.turnstile_enabled', 'runtime.turnstile_site_key'].includes(key))) {
+        const credentials = await new PlatformRuntimeSettingsStore(client as unknown as Pool).get('auth_security');
+        if (typeof credentials.TURNSTILE_SECRET_KEY !== 'string' || !credentials.TURNSTILE_SECRET_KEY.trim()) {
+          throw new AdminValidationError('开启人机验证前必须通过专用安全配置接口保存服务端密钥');
+        }
+      }
       await client.query('COMMIT');
       return settings;
     } catch (error) {

@@ -19,6 +19,7 @@ COPY apps/api/src ./apps/api/src
 COPY apps/api/tsconfig*.json ./apps/api/
 COPY apps/channel-desktop-agent/seccomp-browser.json ./apps/channel-desktop-agent/seccomp-browser.json
 COPY scripts/check-channel-runtime.mjs ./scripts/check-channel-runtime.mjs
+COPY scripts/lib/channel-runtime-check.mjs ./scripts/lib/channel-runtime-check.mjs
 COPY apps/worker/src ./apps/worker/src
 COPY apps/worker/scripts ./apps/worker/scripts
 COPY apps/worker/tsconfig*.json ./apps/worker/

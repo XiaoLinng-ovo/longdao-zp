@@ -1,4 +1,5 @@
 import math
+import re
 from uuid import UUID
 
 WIDTH, HEIGHT = 1280, 800
@@ -54,6 +55,24 @@ def action(value):
     if not isinstance(value, dict):
         raise AgentError("DESKTOP_INPUT_INVALID")
     kind = value.get("kind")
+    if kind == "login_mode":
+        exact(value, ("kind", "mode"))
+        if value["mode"] not in ("qr", "sms"):
+            raise AgentError("DESKTOP_INPUT_INVALID")
+        return dict(value)
+    if kind == "verify_login":
+        exact(value, ("kind",))
+        return dict(value)
+    if kind == "sms_request":
+        exact(value, ("kind", "phone", "acceptPolicy"))
+        if not isinstance(value["phone"], str) or not re.fullmatch(r"1[3-9][0-9]{9}", value["phone"]) or value["acceptPolicy"] is not True:
+            raise AgentError("DESKTOP_INPUT_INVALID")
+        return dict(value)
+    if kind == "sms_login":
+        exact(value, ("kind", "code"))
+        if not isinstance(value["code"], str) or not re.fullmatch(r"[0-9]{6}", value["code"]):
+            raise AgentError("DESKTOP_INPUT_INVALID")
+        return dict(value)
     if kind == "refresh":
         exact(value, ("kind",))
         return dict(value)

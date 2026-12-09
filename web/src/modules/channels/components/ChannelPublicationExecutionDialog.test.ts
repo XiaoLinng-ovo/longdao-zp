@@ -21,8 +21,8 @@ const prepared = (): ChannelPublicationExecution => ({ ...base, state: 'awaiting
 let app: App | undefined, root: HTMLDivElement
 const originalShow = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal')
 async function flush() { for (let i = 0; i < 20; i++) { await Promise.resolve(); await nextTick() } }
-function mount(execution = base, autoPrepare = true) {
-  app = createApp(ChannelLoginDialog, { connection: account, publication: { jobId: 'job', execution, login: picture, autoPrepare } })
+function mount(execution = base, autoPrepare = true, login: ChannelLoginView | null = picture) {
+  app = createApp(ChannelLoginDialog, { connection: account, publication: { jobId: 'job', execution, login, autoPrepare } })
   app.mount(root)
 }
 const button = (text: string) => [...root.querySelectorAll<HTMLButtonElement>('button')].find(n => n.textContent?.includes(text))!
@@ -111,7 +111,7 @@ it('a page startup failure stays inline instead of opening a platform popup or s
   expect(root.querySelector('dialog')).toBeNull()
   expect(root.querySelector('img')).toBeNull()
   expect(root.textContent).toContain('自动填报已暂停，尚未发布')
-  expect(api.readPersonalLogin).not.toHaveBeenCalled()
+  expect(api.readPersonalLogin).toHaveBeenCalledWith('connection', 'session')
   expect(button('重试自动填报')).toBeTruthy()
 })
 it('closing before confirmation sends close, never confirm or save_session through login input', async () => {
@@ -189,6 +189,23 @@ it('refreshes only the stored task state and blocks concurrent reads without rep
   expect(root.querySelector('[aria-label="发布结果"]')?.textContent).toContain('平台审核中')
   expect(api.actPublicationExecution).not.toHaveBeenCalled()
   expect(api.readPersonalLogin).not.toHaveBeenCalled()
+})
+it('reloads the platform frame for an existing task whose view was not restored', async () => {
+  mount({ ...base, state: 'needs_attention', reason: '平台填表执行异常', revision: 3 }, false, null)
+  await flush()
+  expect(api.readPersonalLogin).toHaveBeenCalledWith('connection', 'session')
+  button('查看平台').click(); await flush()
+  expect(root.querySelector('img')).not.toBeNull()
+  expect(root.textContent).toContain('平台填表执行异常')
+})
+it('marks a missing task session unavailable and blocks prepare or confirmation', async () => {
+  const task = { ...base, state: 'needs_attention' as const, reason: '平台会话已失效', revision: 3 }
+  api.readPersonalLogin.mockRejectedValueOnce(Object.assign(new Error('expired'), { code: 'CHANNEL_LOGIN_NOT_FOUND' }))
+  mount(task, false, null)
+  await flush()
+  expect(root.textContent).toContain('平台会话已失效或无法继续使用')
+  expect(button('重试自动填报').disabled).toBe(true)
+  expect(api.actPublicationExecution).not.toHaveBeenCalled()
 })
 it('keeps an uncertain outcome when a read-only refresh fails', async () => {
   mount({ ...prepared(), state: 'unknown', confirmationDigest: null }, false); await flush()

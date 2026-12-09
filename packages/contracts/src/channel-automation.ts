@@ -34,6 +34,10 @@ export interface ChannelConnectionScope {
 }
 
 export type ChannelLoginAction =
+  | { kind: 'login_mode'; mode: 'qr' | 'sms' }
+  | { kind: 'verify_login' }
+  | { kind: 'sms_request'; phone: string; acceptPolicy: true }
+  | { kind: 'sms_login'; code: string }
   | { kind: 'save_session' }
   | { kind: 'confirm_identity'; recruiterName: string; companyName: string }
   | { kind: 'click'; x: number; y: number }
@@ -50,6 +54,11 @@ export interface ChannelLoginView {
   expiresAt: string
   frame: { image: string; width: number; height: number } | null
   pageIssue?: 'returned_to_blank'
+  smsLoginProtocol?: 1
+  guidedLoginProtocol?: 1
+  loginVerified?: true
+  loginFeedback?: { state: 'ready' | 'verifying' | 'needs_attention'; reason: string }
+  smsFeedback?: { state: 'awaiting_code' | 'needs_attention' | 'login_clicked'; reason: string }
 }
 
 export const CHANNEL_LOGIN_VIEWPORT = { width: 1280, height: 800 } as const
@@ -67,6 +76,22 @@ export function parseChannelLoginAction(value: unknown): ChannelLoginAction {
       || !Number.isFinite(p.x) || !Number.isFinite(p.y) || p.x < 0 || p.x >= CHANNEL_LOGIN_VIEWPORT.width
       || p.y < 0 || p.y >= CHANNEL_LOGIN_VIEWPORT.height) return fail()
     return { x: p.x, y: p.y }
+  }
+  if (body.kind === 'login_mode') {
+    keys('kind', 'mode')
+    if (body.mode !== 'qr' && body.mode !== 'sms') return fail()
+    return { kind: 'login_mode', mode: body.mode }
+  }
+  if (body.kind === 'verify_login') { keys('kind'); return { kind: 'verify_login' } }
+  if (body.kind === 'sms_request') {
+    keys('kind', 'phone', 'acceptPolicy')
+    if (typeof body.phone !== 'string' || !/^1[3-9][0-9]{9}$/.test(body.phone) || body.acceptPolicy !== true) return fail()
+    return { kind: 'sms_request', phone: body.phone, acceptPolicy: true }
+  }
+  if (body.kind === 'sms_login') {
+    keys('kind', 'code')
+    if (typeof body.code !== 'string' || !/^[0-9]{6}$/.test(body.code)) return fail()
+    return { kind: 'sms_login', code: body.code }
   }
   if (body.kind === 'confirm_identity') {
     keys('kind', 'recruiterName', 'companyName')

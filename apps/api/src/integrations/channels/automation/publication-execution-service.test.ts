@@ -16,6 +16,7 @@ const digest = 'b'.repeat(64)
 function fixture() {
   let current: ChannelPublicationExecution | undefined
   let draftRevision = 3, published = 0, starts = 0, stopCount = 0, failPublication = false, failStart = false
+  let prepareError: Error | undefined
   let result: unknown = { state: 'submitted' }
   let stopError: Error | undefined, released = false
   let experience: ChannelPublicationContent['experience'] = 'any'
@@ -46,6 +47,7 @@ function fixture() {
     async stop() { stopCount++; if (stopError) throw stopError; return { ...view, state: 'closed' as const } },
     async close() {},
     async publication(_scope: unknown, _id: string, command: Record<string, unknown>) {
+      if (command.kind === 'prepare' && prepareError) throw prepareError
       if (command.kind === 'prepare') return { state: 'awaiting_confirmation', digest, snapshot }
       published++
       assert.equal(current?.state, 'submitting', 'durable intent must precede the external click')
@@ -58,7 +60,7 @@ function fixture() {
       content: { ...source.defaults, recruitmentType: 'social_full_time', experience, salaryMin: 8000, salaryMax: 12000 }, status: 'draft', updatedAt: '' }] } }, login)
   const start = () => service.start(source, { connectionId, expectedRevision: 3, expectedSourceHash: source.hash, connectionRevision: 1 })
   return { service, start, store, get published() { return published }, get starts() { return starts }, get stopCount() { return stopCount },
-    failPublication() { failPublication = true }, failStart() { failStart = true }, changeDraft() { draftRevision++ },
+    failPublication() { failPublication = true }, failStart() { failStart = true }, failPrepare(error: Error) { prepareError = error }, changeDraft() { draftRevision++ },
     setResult(value: unknown) { result = value },
     setExperience(value: ChannelPublicationContent['experience']) { experience = value },
     missingSession(desktopReleased: boolean) { stopError = new ChannelLoginError(404, 'CHANNEL_LOGIN_NOT_FOUND', 'missing'); released = desktopReleased },
@@ -107,6 +109,15 @@ test('source changes, incomplete source and stale drafts reject without an exter
   await assert.rejects(f.service.prepare({ ...source, hash: 'c'.repeat(64) }, execution.id, execution.revision))
   await assert.rejects(f.service.prepare({ ...source, jdConfirmed: false }, execution.id, execution.revision))
   f.changeDraft(); await assert.rejects(f.service.prepare(source, execution.id, execution.revision))
+  assert.equal(f.published, 0)
+})
+test('prepare failures retain a safe diagnostic reason and never submit', async () => {
+  const f = fixture(), { execution } = await f.start()
+  f.failPrepare(new ChannelLoginError(503, 'PUBLICATION_CONTENT_INVALID', 'private stack or platform text'))
+  const result = await f.service.prepare(source, execution.id, execution.revision)
+  assert.equal(result.state, 'needs_attention')
+  assert.match(result.reason, /发布内容不符合平台要求/)
+  assert.doesNotMatch(result.reason, /private stack|平台 text/)
   assert.equal(f.published, 0)
 })
 test('closed source cannot start or confirm', async () => {

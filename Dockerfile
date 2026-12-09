@@ -28,6 +28,7 @@ COPY db/migrations ./db/migrations
 COPY scripts/migrate-postgres.mjs ./scripts/migrate-postgres.mjs
 COPY scripts/runtime-config.mjs scripts/container-backend.mjs ./scripts/
 COPY scripts/check-channel-runtime.mjs ./scripts/
+COPY scripts/lib/channel-runtime-check.mjs ./scripts/lib/channel-runtime-check.mjs
 ENV NODE_ENV=production SMARTRECRUIT_MANAGED_ENV=1
 USER node
 EXPOSE 3100 4001

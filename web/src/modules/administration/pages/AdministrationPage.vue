@@ -7,6 +7,7 @@ import PageHeader from '../../../shared/components/PageHeader.vue'
 import StatusTag from '../../../shared/components/StatusTag.vue'
 import SecurityNotice from '../components/SecurityNotice.vue'
 import ChannelIntegrationSettings from '../components/ChannelIntegrationSettings.vue'
+import SystemRuntimeSettings from '../components/SystemRuntimeSettings.vue'
 import DocumentGenerationSkills from '../components/DocumentGenerationSkills.vue'
 import ResumeScoringSkills from '../components/ResumeScoringSkills.vue'
 import AiModelSelector from '../components/AiModelSelector.vue'
@@ -71,8 +72,6 @@ const auditLogs = ref<AdminAuditLog[]>([])
 const auditPage = ref(1)
 const auditPageSize = ref(10)
 const savingUser = ref<string | null>(null)
-const savingSettings = ref(false)
-const settingsDraft = ref<Record<string, string>>({})
 const recruitmentReportsEnabled = ref(false)
 const savingReportsSetting = ref(false)
 const reportsSettingMessage = ref('')
@@ -137,7 +136,6 @@ const pagedEvents = computed(() => {
   return events.value.slice(start, start + eventsPageSize.value)
 })
 
-const hasSettings = computed(() => Object.keys(settingsDraft.value).length > 0)
 
 function subjectName(event: WorkflowEvent) {
   return event.subjectLabel || event.subjectId
@@ -207,7 +205,6 @@ async function refresh() {
   if (adminSettings) {
     settings.value = adminSettings
     recruitmentReportsEnabled.value = adminSettings.recruitment_reports_enabled === true
-    settingsDraft.value = Object.fromEntries(Object.entries(adminSettings).filter(([key]) => key !== 'recruitment_reports_enabled').map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value)]))
   }
   if (adminDingTalkSettings) {
     dingTalkSettings.value = adminDingTalkSettings
@@ -378,16 +375,6 @@ async function removeDepartment(department: AdminDepartment) {
   finally { savingDepartment.value = null }
 }
 
-async function saveSettings() {
-  savingSettings.value = true; error.value = ''
-  try {
-    const patch: Record<string, unknown> = {}
-    for (const [key, value] of Object.entries(settingsDraft.value)) { try { patch[key] = JSON.parse(value) } catch { patch[key] = value } }
-    settings.value = await updateAdminSettings(patch)
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : '保存系统设置失败' }
-  finally { savingSettings.value = false }
-}
-
 async function saveRecruitmentReportsSetting() {
   savingReportsSetting.value = true
   reportsSettingMessage.value = ''
@@ -507,17 +494,7 @@ onMounted(refresh)
     </section>
 
     <section v-else-if="activeModule === 'settings'" class="section">
-      <div class="section-heading">
-        <div><h3 class="section-title">系统设置</h3></div>
-        <button v-if="hasSettings" class="btn btn-primary" type="button" :disabled="savingSettings" @click="saveSettings">{{ savingSettings ? '保存中...' : '保存设置' }}</button>
-      </div>
-      <div v-if="hasSettings" class="form-grid form-panel">
-        <div v-for="(_, key) in settingsDraft" :key="key" class="form-field">
-          <label :for="`setting-${key}`">{{ key }}</label>
-          <input :id="`setting-${key}`" v-model="settingsDraft[key]" />
-        </div>
-      </div>
-      <p v-else class="settings-empty">当前没有可编辑的系统设置项。</p>
+      <SystemRuntimeSettings :settings="settings" :loading="loading" @saved="settings = $event" />
       <div class="settings-row">
         <div><strong>招聘报表</strong><p>开启后，企业用户可在主导航查看招聘报表；关闭后入口和报表数据接口同时停用。</p><small v-if="reportsSettingMessage" :class="`connection-note ${reportsSettingMessageKind}`">{{ reportsSettingMessage }}</small></div>
         <label class="switch">

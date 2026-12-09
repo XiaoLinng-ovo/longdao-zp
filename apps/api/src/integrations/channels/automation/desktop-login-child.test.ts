@@ -59,3 +59,45 @@ test('publication requires an explicit desktop capability and consumes any earli
     } finally { driver.abandon() }
   }
 })
+
+test('desktop bridge preserves safe operation codes and retries only a not-ready screenshot', async () => {
+  const driverScript = `
+const readline = require('node:readline'); let views = 0;
+readline.createInterface({input:process.stdin}).on('line',line=>{
+ const r=JSON.parse(line); let output;
+ if(r.method==='init') output={id:r.id,ok:true,value:{publicationProtocol:1}};
+ else if(r.method==='publication') output={id:r.id,ok:false,code:'PUBLICATION_CONTENT_INVALID'};
+ else if(r.method==='view' && views++===0) output={id:r.id,ok:false,code:'DESKTOP_FRAME_NOT_READY'};
+ else if(r.method==='view') output={id:r.id,ok:true,value:{sequence:1,frameId:'frame-1',frame:{image:'frame'}}};
+ else if(r.method==='stop') output={id:r.id,ok:true,value:{terminationConfirmed:true}};
+ process.stdout.write(JSON.stringify(output)+'\\n'); if(r.method==='stop') process.stdin.destroy();
+});`
+  const driver = spawnDesktopLoginChild(options, () => spawn(process.execPath, ['-e', driverScript], { stdio: ['pipe', 'pipe', 'ignore'] }))
+  try {
+    await driver.request('init', { binding: {} })
+    await assert.rejects(driver.request('publication', { command: { kind: 'prepare', content: {} } }), { code: 'PUBLICATION_CONTENT_INVALID' })
+    assert.equal((await driver.request('view') as { state: string }).state, 'waiting_login')
+    await driver.request('stop')
+  } finally { driver.abandon() }
+})
+
+test('desktop bridge preserves safe operation codes and retries only a not-ready screenshot', async () => {
+  const driverScript = `
+const readline = require('node:readline'); let views = 0;
+readline.createInterface({input:process.stdin}).on('line',line=>{
+ const r=JSON.parse(line); let output;
+ if(r.method==='init') output={id:r.id,ok:true,value:{publicationProtocol:1}};
+ else if(r.method==='publication') output={id:r.id,ok:false,code:'PUBLICATION_CONTENT_INVALID'};
+ else if(r.method==='view' && views++===0) output={id:r.id,ok:false,code:'DESKTOP_FRAME_NOT_READY'};
+ else if(r.method==='view') output={id:r.id,ok:true,value:{sequence:1,frameId:'frame-1',frame:{image:'frame'}}};
+ else if(r.method==='stop') { output={id:r.id,ok:true,value:{terminationConfirmed:true}}; }
+ process.stdout.write(JSON.stringify(output)+'\\n'); if(r.method==='stop') process.stdin.destroy();
+});`
+  const driver = spawnDesktopLoginChild(options, () => spawn(process.execPath, ['-e', driverScript], { stdio: ['pipe', 'pipe', 'ignore'] }))
+  try {
+    await driver.request('init', { binding: {} })
+    await assert.rejects(driver.request('publication', { command: { kind: 'prepare', content: {} } }), { code: 'PUBLICATION_CONTENT_INVALID' })
+    assert.equal((await driver.request('view') as { state: string }).state, 'waiting_login')
+    await driver.request('stop')
+  } finally { driver.abandon() }
+})

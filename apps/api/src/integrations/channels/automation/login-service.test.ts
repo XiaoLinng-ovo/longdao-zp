@@ -10,9 +10,10 @@ import { channelScopeKey } from './scope.js'
 
 const scope: ChannelConnectionScope = { organizationId: '11111111-1111-4111-8111-111111111111',
   ownerUserId: '22222222-2222-4222-8222-222222222222', provider: 'boss', connectionId: '33333333-3333-4333-8333-333333333333' }
-function fixture(desktop = false) {
+function fixture(desktop = false, sms = false, guided = false) {
+  let verified = false
   let now = Date.parse('2026-12-03T00:00:00Z'), active = true, pageState = 'waiting_login', failStop = false
-  let viewFailures = 0
+  let viewFailures = 0, frameNotReadyFailures = 0
   let pageIssue: unknown
   let saveFailure = false
   const claims = new Set<string>(), calls: Array<{ method: string; data?: Record<string, unknown> }> = []
@@ -38,7 +39,15 @@ function fixture(desktop = false) {
   const child: LoginChild = {
     async request(method, data) {
       calls.push({ method, ...(data ? { data } : {}) })
+      if (method === 'init' && guided) return { smsLoginProtocol: 1, guidedLoginProtocol: 1 }
+      if (method === 'init' && sms) return { smsLoginProtocol: 1 }
+      if (method === 'act' && guided && (data?.action as { kind: string })?.kind === 'verify_login') return {
+        loginVerified: verified, loginFeedback: { state: verified ? 'ready' : 'verifying', reason: 'synthetic verification' } }
+      if (method === 'act' && guided && (data?.action as { kind: string })?.kind === 'login_mode') return {
+        loginVerified: true, loginFeedback: { state: 'ready', reason: 'synthetic mode switch is not login proof' } }
+      if (method === 'act' && sms) return { smsFeedback: { state: 'awaiting_code', reason: '平台已进入验证码等待状态' } }
       if (method === 'view') {
+        if (frameNotReadyFailures > 0) { frameNotReadyFailures--; throw new ChannelLoginError(503, 'DESKTOP_FRAME_NOT_READY', 'not ready') }
         if (viewFailures > 0) { viewFailures--; throw new Error('Transient screenshot failure') }
         return { state: pageState, pageIssue, frame: pageState === 'waiting_login' ? { width: 1280, height: 800, image: 'data:image/jpeg;base64,/9j/' } : null }
       }
@@ -56,8 +65,9 @@ function fixture(desktop = false) {
   const cipher = new ChannelCredentialCipher(new Map([['test', randomBytes(32)]]), 'test')
   const service = new LocalChannelLoginService(store, cipher, () => child, 2, 'chrome', () => now, desktop)
   return { service, store, calls, claims, finished, checkpoints, events, recovery, cipher,
+    verify: () => { verified = true },
     advance: (ms: number) => { now += ms }, deactivate: () => { active = false },
-    failNextView: () => { viewFailures++ },
+    failNextView: () => { viewFailures++ }, failNextFrameNotReady: () => { frameNotReadyFailures++ },
     failNextSave: () => { saveFailure = true },
     setPageIssue: (value: unknown) => { pageIssue = value },
     leaveLogin: () => { pageState = 'verification_pending' }, returnToLogin: () => { pageState = 'waiting_login' },
@@ -83,6 +93,57 @@ test('desktop save needs no identity fields, closes first, seals a scoped profil
     assert.equal(f.calls.filter(call => call.method === 'init').at(-1)?.data?.profileArchive, profile.archive)
     assert.throws(() => f.cipher.open({ ...scope, ownerUserId: '44444444-4444-4444-8444-444444444444' }, 1, envelope))
   } finally { await f.service.close() }
+})
+test('guided login saves only after an explicit verification command proves login, not mode selection', async () => {
+  const f = fixture(true, true, true)
+  try {
+    const first = await f.service.start(scope, 1)
+    assert.equal(first.guidedLoginProtocol, 1)
+    const selected = await f.service.act(scope, first.sessionId, first.sequence, { kind: 'login_mode', mode: 'qr' })
+    assert.equal(f.finished.length, 0)
+    const pending = await f.service.act(scope, first.sessionId, selected.sequence, { kind: 'verify_login' })
+    assert.equal(pending.loginFeedback?.state, 'verifying')
+    assert.equal(f.finished.length, 0)
+    assert.equal(f.events.includes('stop'), false)
+    f.verify()
+    const saved = await f.service.act(scope, first.sessionId, pending.sequence, { kind: 'verify_login' })
+    assert.equal(saved.state, 'saved')
+    assert.equal(saved.loginVerified, true)
+    assert.deepEqual(f.events, ['stop', 'finish'])
+    const count = f.calls.length
+    assert.equal((await f.service.act(scope, first.sessionId, first.sequence, { kind: 'verify_login' })).state, 'saved')
+    assert.equal(f.calls.length, count)
+  } finally { await f.service.close() }
+})
+test('unavailable guided capability cannot invoke executor verification', async () => {
+  const f = fixture(true, true)
+  try {
+    const first = await f.service.start(scope, 1)
+    await assert.rejects(f.service.act(scope, first.sessionId, first.sequence, { kind: 'verify_login' }), { code: 'CHANNEL_GUIDED_LOGIN_UNAVAILABLE' })
+    assert.equal(f.calls.filter(call => call.method === 'act').length, 0)
+  } finally { await f.service.close() }
+})
+test('SMS login requires an explicit capability, consumes sequence and never persists phone or code', async () => {
+  const f = fixture(true, true)
+  try {
+    const first = await f.service.start(scope, 1)
+    assert.equal(first.smsLoginProtocol, 1)
+    const result = await f.service.act(scope, first.sessionId, first.sequence,
+      { kind: 'sms_request', phone: '13800000000', acceptPolicy: true })
+    assert.equal(result.smsFeedback?.state, 'awaiting_code')
+    assert.equal(JSON.stringify(result).includes('13800000000'), false)
+    assert.equal(f.finished.length, 0)
+    await assert.rejects(f.service.act(scope, first.sessionId, first.sequence,
+      { kind: 'sms_request', phone: '13800000000', acceptPolicy: true }), { code: 'CHANNEL_LOGIN_STALE' })
+    assert.equal(f.calls.filter(call => call.method === 'act').length, 1)
+  } finally { await f.service.close() }
+  const unsupported = fixture(true)
+  try {
+    const first = await unsupported.service.start(scope, 1)
+    await assert.rejects(unsupported.service.act(scope, first.sessionId, first.sequence,
+      { kind: 'sms_login', code: '123456' }), { code: 'CHANNEL_SMS_UNAVAILABLE' })
+    assert.equal(unsupported.calls.filter(call => call.method === 'act').length, 0)
+  } finally { await unsupported.service.close() }
 })
 test('a transient save failure retains the encrypted snapshot and retries without reopening or recapturing', async () => {
   const f = fixture(true)
@@ -155,6 +216,16 @@ test('pending verification continues polling and can return to a usable login fr
     const returned = await f.service.read(scope, first.sessionId)
     assert.equal(returned.state, 'waiting_login'); assert.ok(returned.frame)
     assert.equal(f.claims.size, 1); assert.deepEqual(f.events, [])
+  } finally { await f.service.close() }
+})
+test('a frame-not-ready response is retried only by the read-only view path', async () => {
+  const f = fixture(true)
+  try {
+    f.failNextFrameNotReady()
+    const first = await f.service.start(scope, 1)
+    assert.equal(first.state, 'waiting_login')
+    assert.ok(first.frame)
+    assert.equal(f.claims.size, 1)
   } finally { await f.service.close() }
 })
 test('cancelling pending verification closes without exporting credentials', async () => {

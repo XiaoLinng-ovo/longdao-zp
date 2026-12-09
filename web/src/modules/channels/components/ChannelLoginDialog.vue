@@ -8,12 +8,20 @@ import { describeApiFailure } from '../../../shared/utils/errorMessage'
 import { actPersonalLogin, readPersonalLogin, startPersonalLogin, stopPersonalLogin } from '../api'
 import { actPublicationExecution, getPublicationExecution } from '../publication-api'
 import ChannelPublicationStatusDialog from './ChannelPublicationStatusDialog.vue'
+import ChannelSmsLogin from './ChannelSmsLogin.vue'
+import ChannelGuidedLogin from './ChannelGuidedLogin.vue'
 
 const props = defineProps<{ connection: ChannelConnectionRecord; inspectionLogin?: ChannelLoginView; publication?: { jobId: string; execution: ChannelPublicationExecution; login: ChannelLoginView | null; autoPrepare?: boolean } }>()
-const emit = defineEmits<{ closed: [saved?: boolean] }>()
+const emit = defineEmits<{ closed: [saved?: boolean, verified?: boolean] }>()
 const dialog = ref<HTMLDialogElement>()
 const view = ref<ChannelLoginView | null>(null)
 const busy = ref(true)
+const pendingLoginAction = ref<string>()
+const verifyingLogin = ref(false)
+let verifyUntil = 0
+const guidedLogin = computed(() => !props.publication && !props.inspectionLogin && view.value?.guidedLoginProtocol === 1)
+const loginMode = ref<'qr' | 'sms' | null>(null)
+const showLoginScreen = computed(() => !guidedLogin.value || loginMode.value === 'qr' || !!error.value || view.value?.loginFeedback?.state === 'needs_attention' || view.value?.smsFeedback?.state === 'needs_attention')
 const preparing = ref(!!props.publication?.autoPrepare)
 const manualPlatform = ref(false)
 const savingLogin = ref(false)
@@ -23,6 +31,10 @@ const keyboard = ref<HTMLTextAreaElement>()
 const inputPosition = ref({ left: '0px', top: '0px' })
 const zoom = ref(100)
 const now = ref(Date.now())
+const sessionLost = ref(false)
+const sessionUnavailable = computed(() => sessionLost.value || !!view.value && (now.value >= Date.parse(view.value.expiresAt)
+  || ['closed', 'saved', 'recovery_required'].includes(view.value.state)))
+const lostSessionMessage = '平台会话已失效或无法继续使用，请关闭旧任务后重新打开平台；不会自动重新发布。'
 const execution = ref(props.publication?.execution)
 const statusOpen = ref(false)
 const outcomeStates = ['submitting', 'submitted', 'pending_review', 'published', 'unknown']
@@ -41,7 +53,7 @@ const publicationModal = computed(() => !props.publication || (!preparing.value 
   || !!execution.value && !['opening', 'waiting_login', 'needs_attention'].includes(execution.value.state))))
 const closeFailed = ref(false)
 const confirmUntil = computed(() => execution.value?.confirmationExpiresAt ? Date.parse(execution.value.confirmationExpiresAt) : 0)
-const canConfirm = computed(() => execution.value?.state === 'awaiting_confirmation' && !!execution.value.confirmationDigest && now.value < confirmUntil.value)
+const canConfirm = computed(() => !sessionUnavailable.value && execution.value?.state === 'awaiting_confirmation' && !!execution.value.confirmationDigest && now.value < confirmUntil.value)
 const executionLabels = { opening: '正在打开平台', waiting_login: '等待平台登录或继续填表', needs_attention: '平台需要处理',
   awaiting_confirmation: '请核对平台实际内容后确认发布', submitting: '已发送发布意图，结果待核对，请勿重复发布',
   submitted: '平台提示发布成功', pending_review: '平台审核中', published: '平台已发布', unknown: '无法确认是否发布成功',
@@ -59,26 +71,47 @@ let pointerHeld = false
 const currentScope = () => JSON.stringify([authSession.sessionId, authSession.user?.id, authSession.user?.workspaceId, getWorkspaceContext().revision])
 const originalScope = currentScope()
 const usable = () => alive && !closing && originalScope === currentScope()
-const waiting = computed(() => view.value?.state === 'waiting_login' && (!execution.value || ['waiting_login', 'needs_attention'].includes(execution.value.state)))
-const active = computed(() => waiting.value || ['page_unavailable', 'save_failed', 'verification_pending'].includes(view.value?.state ?? ''))
+const waiting = computed(() => !sessionUnavailable.value && view.value?.state === 'waiting_login' && (!execution.value || ['waiting_login', 'needs_attention'].includes(execution.value.state)))
+const active = computed(() => !sessionUnavailable.value && (waiting.value || ['page_unavailable', 'save_failed', 'verification_pending'].includes(view.value?.state ?? '')))
 const remaining = computed(() => view.value ? Math.max(0, Math.ceil((Date.parse(view.value.expiresAt) - now.value) / 1000)) : 0)
 const remainingTime = computed(() => `${Math.floor(remaining.value / 60)}:${String(remaining.value % 60).padStart(2, '0')}`)
-const status = computed(() => view.value ? ({ waiting_login: '等待扫码或登录', verification_pending: '登录窗口已保留，请查看平台页面',
+const status = computed(() => sessionUnavailable.value ? lostSessionMessage : view.value ? ({ waiting_login: '等待扫码或登录', verification_pending: '登录窗口已保留，请查看平台页面',
   save_failed: '登录态保存失败，资料已暂存，正在重试；关闭将取消本次保存',
   page_unavailable: view.value.pageIssue === 'returned_to_blank'
-    ? '平台登录页已返回空白，会话仍保留，尚未登录成功' : '平台页面暂不可用，会话仍保留',
+    ? '平台登录页已返回空白，尚未登录成功，请刷新画面' : '平台画面暂未取得，请刷新重试；浏览器状态尚未确认',
   saved: '登录资料已保存',
   closed: '登录会话已关闭', recovery_required: '运行器状态异常，需管理员检查' })[view.value.state] : '正在打开平台登录页...')
 
 function accept(result: ChannelLoginView) {
   view.value = result
+  sessionLost.value = false
   if (result.frame) frameReceivedAt = Date.now()
-  if (result.state === 'saved') emit('closed', true)
+  if (result.state === 'saved') {
+    verifyingLogin.value = false
+    if (result.loginVerified) emit('closed', true, true)
+    else emit('closed', true)
+  }
 }
 
 function schedule() {
   clearTimeout(timer)
-  if (usable() && view.value?.state === 'save_failed' && !gesture && !actions.length && !composing) timer = setTimeout(() => { void refresh() }, 2500)
+  if (usable() && view.value?.state === 'save_failed' && !gesture && !actions.length && !composing) {
+    timer = setTimeout(() => { void refresh() }, 2500)
+    return
+  }
+  if (usable() && guidedLogin.value && verifyingLogin.value && !busy.value && !actions.length) {
+    if (Date.now() >= verifyUntil) {
+      verifyingLogin.value = false
+      error.value = '尚未确认登录成功，未保存登录状态。请查看 BOSS 提示，完成验证后继续核验登录。'
+    } else timer = setTimeout(() => { act({ kind: 'verify_login' }) }, 1500)
+    return
+  }
+}
+function verifyLogin() {
+  if (!usable() || !guidedLogin.value || busy.value || verifyingLogin.value) return
+  if (!waiting.value) { void refresh(); return }
+  verifyingLogin.value = true; verifyUntil = Date.now() + 30000
+  act({ kind: 'verify_login' })
 }
 async function cleanup(result: ChannelLoginView | null) {
   if (props.publication && execution.value) {
@@ -90,13 +123,22 @@ async function cleanup(result: ChannelLoginView | null) {
   }
 }
 async function refresh(clearError = true) {
-  if (!usable() || busy.value || !view.value || gesture) return
+  if (!usable() || busy.value || gesture || sessionUnavailable.value) return
+  const sessionId = view.value?.sessionId ?? execution.value?.sessionId
+  if (!sessionId) { sessionLost.value = true; error.value = lostSessionMessage; return }
   busy.value = true
   try {
-    const result = await readPersonalLogin(props.connection.id, view.value.sessionId)
+    const result = await readPersonalLogin(props.connection.id, sessionId)
     if (usable()) { accept(result); if (clearError) error.value = ''; return true }
     else await cleanup(result)
-  } catch (cause) { if (usable()) error.value = describeApiFailure(cause, '登录画面刷新失败').message }
+  } catch (cause) {
+    if (usable()) {
+      const failure = describeApiFailure(cause, '登录画面刷新失败')
+      sessionLost.value = ['CHANNEL_LOGIN_NOT_FOUND', 'DESKTOP_SESSION_INACTIVE', 'DESKTOP_BROWSER_CLOSED', 'CHANNEL_DESKTOP_TIMEOUT', 'CHANNEL_DESKTOP_UNAVAILABLE'].includes(failure.code ?? '')
+      if (view.value) view.value = { ...view.value, frame: null }
+      error.value = sessionLost.value ? lostSessionMessage : failure.message
+    }
+  }
   finally { busy.value = false; void drain(); schedule() }
 }
 function discardInput() {
@@ -113,18 +155,31 @@ async function drain() {
   if (!active.value || !view.value || sequence === undefined
     || (!waiting.value && (view.value.state !== 'page_unavailable' || action.kind !== 'refresh'))) return
   clearTimeout(timer); busy.value = true; error.value = ''
+  pendingLoginAction.value = action.kind
   let failed = false
   try {
     const result = await actPersonalLogin(props.connection.id, view.value.sessionId, sequence, action)
-    if (usable()) accept(result)
+    if (usable()) {
+      accept(result)
+      if (guidedLogin.value && action.kind === 'sms_login' && result.smsFeedback?.state === 'login_clicked') {
+        verifyingLogin.value = true; verifyUntil = Date.now() + 30000
+      }
+      if (action.kind === 'verify_login' && result.loginFeedback?.state === 'needs_attention') verifyingLogin.value = false
+      if (action.kind === 'verify_login' && !['waiting_login', 'save_failed', 'saved'].includes(result.state)) {
+        verifyingLogin.value = false
+        error.value = '平台页面暂不可用，尚未确认登录成功。请刷新画面后继续核验。'
+      }
+    }
     else await cleanup(result)
     if (action.kind === 'pointer') pointerHeld = action.phase === 'down' || action.phase === 'move'
   } catch (cause) {
     failed = true; discardInput(); gesture = null
+    verifyingLogin.value = false
     if (usable()) error.value = describeApiFailure(cause, '登录操作失败，请刷新画面后重试').message
   }
   finally {
     busy.value = false
+    pendingLoginAction.value = undefined
     if (action.kind === 'save_session') savingLogin.value = false
     if (!usable()) { discardInput(); await cleanup(view.value) }
     else if (failed) {
@@ -139,6 +194,8 @@ async function drain() {
 }
 function act(action: ChannelLoginAction, sequence?: number, buffered = false) {
   if (!usable() || !active.value) return
+  if (guidedLogin.value && verifyingLogin.value && action.kind !== 'verify_login') return
+  if (action.kind === 'login_mode') loginMode.value = action.mode
   clearTimeout(timer); clearTimeout(inputTimer)
   const last = actions.at(-1)
   if (action.kind === 'pointer' && action.phase === 'move' && last?.action.kind === 'pointer' && last.action.phase === 'move') {
@@ -196,6 +253,7 @@ function saveLogin() {
   void act({ kind: 'save_session' })
 }
 function freshInput() {
+  if (guidedLogin.value && verifyingLogin.value) return false
   if (busy.value || Date.now() - frameReceivedAt < 4000) return true
   error.value = '画面较旧，正在更新；请根据新画面再次操作'
   void refresh(false)
@@ -212,7 +270,7 @@ function point(event: PointerEvent) {
     y: Math.max(0, Math.min(799, (event.clientY - bounds.top) * 800 / bounds.height)) }
 }
 function pointerDown(event: PointerEvent) {
-  if (busy.value || gesture || pointerHeld || actions.length || !waiting.value || !view.value || event.button !== 0 || !event.isPrimary) return
+  if (busy.value || verifyingLogin.value || gesture || pointerHeld || actions.length || !waiting.value || !view.value || event.button !== 0 || !event.isPrimary) return
   if (!freshInput()) return
   clearTimeout(timer)
   const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect()
@@ -270,7 +328,7 @@ async function close() {
   emit('closed')
 }
 async function publicationAction(action: 'prepare' | 'confirm') {
-  if (!props.publication || !execution.value || busy.value || !usable()) return
+  if (!props.publication || !execution.value || busy.value || !usable() || sessionUnavailable.value) return
   if (action === 'confirm') {
     submissionAttempted.value = true
     if (view.value) view.value = { ...view.value, frame: null }
@@ -283,11 +341,18 @@ async function publicationAction(action: 'prepare' | 'confirm') {
       return
     }
     execution.value = result
-    if (result.sessionId && (result.snapshot || loginRequired.value) && !['unknown', 'submitting'].includes(result.state)) {
+    if (result.sessionId && (result.snapshot || result.state === 'needs_attention') && !['unknown', 'submitting'].includes(result.state)) {
       try {
         const picture = await readPersonalLogin(props.connection.id, result.sessionId)
         if (usable()) accept(picture)
-      } catch { if (usable()) error.value = '发布任务状态已保存，但平台画面读取失败，可重新查看任务' }
+      } catch (cause) {
+        if (usable()) {
+          const failure = describeApiFailure(cause, '发布任务状态已保存，但平台画面读取失败，请刷新画面')
+          sessionLost.value = ['CHANNEL_LOGIN_NOT_FOUND', 'DESKTOP_SESSION_INACTIVE', 'DESKTOP_BROWSER_CLOSED', 'CHANNEL_DESKTOP_TIMEOUT', 'CHANNEL_DESKTOP_UNAVAILABLE'].includes(failure.code ?? '')
+          if (view.value) view.value = { ...view.value, frame: null }
+          error.value = sessionLost.value ? lostSessionMessage : failure.message
+        }
+      }
     }
   } catch (cause) {
     if (usable()) {
@@ -341,6 +406,7 @@ onMounted(async () => {
     else if (result) await cleanup(result)
   } catch (cause) { if (usable()) error.value = describeApiFailure(cause, '平台登录页启动失败').message }
   finally { busy.value = false; schedule() }
+  if (props.publication && !props.publication.login && !outcomeState.value && usable()) await refresh()
   if (props.inspectionLogin) inspectionPoll = setInterval(() => {
     if (usable() && active.value && !document.hidden && !busy.value && !gesture && !pointerHeld && !actions.length && !composing) void refresh(false)
   }, 1500)
@@ -364,7 +430,8 @@ onBeforeUnmount(() => {
       <h4>自动填报已暂停，尚未发布</h4>
       <p v-if="execution?.reason" role="status">{{ execution.reason }}</p>
       <p v-if="error" role="alert" class="error-note">{{ error }}</p>
-      <div class="publication-background-actions"><button type="button" class="btn" @click="publicationAction('prepare')"><RefreshCw :size="16" />重试自动填报</button>
+      <p v-if="sessionUnavailable" role="status">{{ lostSessionMessage }}</p>
+      <div class="publication-background-actions"><button type="button" class="btn" :disabled="sessionUnavailable" @click="publicationAction('prepare')"><RefreshCw :size="16" />重试自动填报</button>
         <button type="button" class="btn btn-ghost" @click="inspectPlatform">查看平台</button><button type="button" class="btn btn-ghost" @click="close">关闭任务</button>
         <button v-if="closeFailed" type="button" class="btn btn-ghost" @click="emit('closed')">退出查看，保留任务</button>
       </div>
@@ -391,14 +458,16 @@ onBeforeUnmount(() => {
     </template>
     <p v-if="active" class="login-status" :class="{ 'error-note': remaining <= 60 }">{{ inspectionLogin ? '平台窗口' : '登录窗口' }}剩余 {{ remainingTime }}<span v-if="remaining <= 60">，即将到期</span></p>
     <p v-if="error" role="alert" class="error-note">{{ error }}</p>
-    <div v-if="view?.frame && waiting" class="login-screen-scroll" :aria-busy="busy">
+    <ChannelGuidedLogin v-if="guidedLogin && view && active" :view="view" :busy="busy" :verifying="verifyingLogin" :pending="pendingLoginAction" @action="act($event)" @verify="verifyLogin" />
+    <ChannelSmsLogin v-else-if="waiting && !inspectionLogin && view?.smsLoginProtocol === 1" :disabled="busy || !!gesture || pointerHeld" :feedback="view.smsFeedback" @action="act($event)" />
+    <div v-if="view?.frame && waiting && showLoginScreen" class="login-screen-scroll" :aria-busy="busy">
       <textarea ref="keyboard" class="login-keyboard" :style="inputPosition" aria-label="平台登录键盘输入" autocomplete="off" autocapitalize="off" :spellcheck="false"
         :disabled="!!publication && (!waiting || busy)"
         @input="keyboardInput" @keydown="keydown" @paste="paste" @compositionstart="compositionStart" @compositionend="compositionEnd" />
       <img :src="view.frame.image" alt="BOSS 直聘账号登录画面" width="1280" height="800" draggable="false" :style="{ width: `${zoom}%` }"
         @pointerdown.prevent="pointerDown" @pointermove.prevent="pointerMove" @pointerup.prevent="pointerUp" @pointercancel="cancelGesture" @lostpointercapture="cancelGesture" />
     </div>
-    <div v-else-if="!execution?.snapshot && !outcomeState" class="login-placeholder" :aria-busy="busy"><p>{{ status }}</p></div>
+    <div v-else-if="!execution?.snapshot && !outcomeState && !guidedLogin" class="login-placeholder" :aria-busy="busy"><LoaderCircle v-if="busy" class="publication-spinner" :size="24" aria-hidden="true" /><p>{{ status }}</p></div>
     <section v-if="execution?.snapshot" class="publication-snapshot" aria-label="平台发布内容核对">
       <h4>{{ submissionAttempted ? '提交前核对内容（非发布回执）' : '平台实际内容' }}</h4>
       <dl><template v-for="(value, label) in execution.snapshot.identity" :key="label"><dt>{{ label }}</dt><dd>{{ value }}</dd></template>
@@ -414,7 +483,7 @@ onBeforeUnmount(() => {
     <div v-if="active" class="login-tools">
       <button type="button" class="login-icon" title="刷新" aria-label="刷新登录画面" :disabled="busy" @click="reloadPage"><RefreshCw :size="17" /></button>
     </div>
-    <div v-if="waiting" class="login-tools">
+    <div v-if="waiting && showLoginScreen" class="login-tools">
       <label class="login-zoom">画面缩放<input v-model.number="zoom" type="range" min="100" max="250" step="25" :disabled="busy" /></label>
       <button type="button" class="login-icon" title="切换输入框" aria-label="切换输入框" :disabled="busy" @click="act({ kind: 'key', key: 'Tab' })"><ArrowRightToLine :size="17" /></button>
       <button type="button" class="login-icon" title="删除一个字符" aria-label="删除一个字符" :disabled="busy" @click="act({ kind: 'key', key: 'Backspace' })"><Delete :size="17" /></button>
@@ -427,10 +496,10 @@ onBeforeUnmount(() => {
       <button v-if="publication && execution && !preparing" class="btn" type="button" :disabled="busy" @click="openPublicationStatus"><Eye :size="16" />查看当前状态</button>
       <button v-if="publication && closeFailed" class="btn btn-ghost" type="button" :disabled="busy" @click="emit('closed')">退出查看，保留任务</button>
       <template v-if="execution">
-        <button v-if="!preparing && ['waiting_login', 'needs_attention', 'awaiting_confirmation'].includes(execution.state)" class="btn" type="button" :disabled="busy" @click="publicationAction('prepare')"><RefreshCw :size="16" />{{ execution.state === 'awaiting_confirmation' ? '重新填表核对' : '继续自动填表' }}</button>
+        <button v-if="!preparing && ['waiting_login', 'needs_attention', 'awaiting_confirmation'].includes(execution.state)" class="btn" type="button" :disabled="busy || sessionUnavailable" @click="publicationAction('prepare')"><RefreshCw :size="16" />{{ execution.state === 'awaiting_confirmation' ? '重新填表核对' : '继续自动填表' }}</button>
         <button v-if="!preparing && execution.state === 'awaiting_confirmation'" class="btn save-login" type="button" :disabled="busy || !canConfirm" @click="publicationAction('confirm')"><Send :size="16" />确认真实发布</button>
       </template>
-      <button v-else-if="waiting && !inspectionLogin" class="btn save-login" type="button" :disabled="savingLogin" @click="saveLogin">{{ savingLogin ? '正在保存...' : '完成登录并保存' }}</button>
+      <button v-else-if="waiting && !inspectionLogin && !guidedLogin" class="btn save-login" type="button" :disabled="savingLogin" @click="saveLogin">{{ savingLogin ? '正在保存...' : '完成登录并保存' }}</button>
     </footer>
   </dialog>
   <ChannelPublicationStatusDialog v-if="statusOpen && publication && execution" :job-id="publication.jobId" :connection-id="connection.id" :label="connection.label" :execution="execution" @closed="statusOpen = false" />

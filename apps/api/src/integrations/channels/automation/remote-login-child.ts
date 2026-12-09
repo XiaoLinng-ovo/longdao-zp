@@ -1,5 +1,6 @@
 import type { LoginChild } from './login-child.js'
 import { ChannelLoginError } from './login-store.js'
+import { desktopError } from './desktop-errors.js'
 
 const unavailable = () => new ChannelLoginError(503, 'CHANNEL_DESKTOP_UNAVAILABLE', '登录执行器暂不可用，请关闭后重试')
 const MAX_RESPONSE = 8 * 1024 * 1024
@@ -9,7 +10,7 @@ export async function desktopRpc(endpoint: URL, token: string, body: unknown, ti
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeout),
     headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify(body),
   })
-  if (!response.ok || !response.body) { await response.body?.cancel(); throw unavailable() }
+  if (!response.body) throw unavailable()
   const reader = response.body.getReader(), parts: Uint8Array[] = []
   let bytes = 0
   try {
@@ -20,7 +21,8 @@ export async function desktopRpc(endpoint: URL, token: string, body: unknown, ti
       if (bytes > MAX_RESPONSE) throw unavailable()
       parts.push(part.value)
     }
-    const result = JSON.parse(Buffer.concat(parts).toString('utf8')) as { ok?: boolean; value?: unknown }
+    const result = JSON.parse(Buffer.concat(parts).toString('utf8')) as { ok?: boolean; value?: unknown; code?: unknown }
+    if (!response.ok) throw desktopError(result.code)
     if (result.ok !== true) throw unavailable()
     return result.value
   } finally { await reader.cancel().catch(() => undefined); reader.releaseLock() }
@@ -35,7 +37,7 @@ export function remoteLoginChild(endpoint: URL, token: string): LoginChild {
       if (abandoned || (method !== 'init' && !binding) || (method === 'init' && binding)) throw unavailable()
       if (method === 'init') binding = data.binding
       try { return await desktopRpc(endpoint, token, { method, binding, data }, method === 'publication' ? 95_000 : 65_000) }
-      catch { throw unavailable() }
+      catch (error) { if (error instanceof ChannelLoginError) throw error; throw unavailable() }
     },
     abandon() {
       if (abandoned) return

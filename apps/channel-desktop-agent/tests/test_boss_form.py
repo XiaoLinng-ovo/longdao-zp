@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from desktop_agent.boss_form import BossFormAccessibility
@@ -26,10 +27,73 @@ def select(text):
 class BossFormTests(unittest.TestCase):
     def ui(self, roots):
         ui = object.__new__(BossFormAccessibility)
+        ui.a = SimpleNamespace(STATE_ENABLED="enabled", STATE_SHOWING="showing")
         ui.nodes = lambda: [n for root in roots for n in ui.walk(root)]
         ui.check = lambda: None
         ui.document = lambda: None
         return ui
+
+    def test_publish_button_matches_observed_classes_not_other_publish_actions(self):
+        target = node("push button", "发布", "extra btn-sure-v2 btn-v2")
+        ui = self.ui([node("push button", "发布"), target,
+                      node("push button", "保存", "btn-v2 btn-sure-v2"),
+                      node("static", "发布", "btn-v2 btn-sure-v2")])
+        self.assertIs(ui.publish_button(), target)
+
+    def test_publish_button_supports_unnamed_button_with_exact_child_text(self):
+        target = node("push button", css="btn-v2 btn-sure-v2",
+                      children=[node("static", "发布")])
+        self.assertIs(self.ui([target]).publish_button(), target)
+
+    def test_publish_button_does_not_accept_partial_classes_or_text(self):
+        for css, text in (("btn-sure-v2", "发布"), ("btn-v2", "发布"),
+                          ("btn-v2 btn-sure-v2", "取消发布"),
+                          ("btn-v2 btn-sure-v2", "确认发布")):
+            with self.subTest(css=css, text=text):
+                ui = self.ui([node("push button", text, css)])
+                with self.assertRaises(PublicationPause):
+                    ui.publish_button()
+
+    def test_missing_or_duplicate_observed_publish_buttons_block_click(self):
+        for buttons in ([], [node("push button", "发布", "btn-v2 btn-sure-v2")
+                             for _ in range(2)]):
+            ui = self.ui(buttons)
+            clicked = []
+            ui.click = clicked.append
+            with self.assertRaises(PublicationPause):
+                ui.submit_once()
+            self.assertEqual(clicked, [])
+
+    def test_submit_readiness_and_click_use_the_observed_button(self):
+        target = node("push button", "发布", "btn-v2 btn-sure-v2")
+        ui = self.ui([node("push button", "发布"), target])
+        ui.has_verification = lambda: False
+        clicked = []
+        ui.click = clicked.append
+        ui.assert_submit_ready()
+        ui.submit_once()
+        self.assertEqual(clicked, [target])
+
+    def test_disabled_observed_publish_button_blocks_readiness(self):
+        target = node("push button", "发布", "btn-v2 btn-sure-v2")
+        target.enabled = False
+        ui = self.ui([target])
+        ui.has_verification = lambda: False
+        with self.assertRaisesRegex(PublicationPause, "不可用"):
+            ui.assert_submit_ready()
+
+    def test_submit_resolves_replaced_button_instead_of_reusing_stale_node(self):
+        original = node("push button", "发布", "btn-v2 btn-sure-v2")
+        replacement = node("push button", "发布", "btn-v2 btn-sure-v2")
+        roots = [original]
+        ui = self.ui(roots)
+        ui.has_verification = lambda: False
+        ui.assert_submit_ready()
+        roots[:] = [replacement]
+        clicked = []
+        ui.click = clicked.append
+        ui.submit_once()
+        self.assertEqual(clicked, [replacement])
 
     def test_placeholder_input_is_scoped_to_exact_form_row(self):
         title = node("entry", "请填写职位名称，如销售专员")
