@@ -150,7 +150,15 @@ class SmsLoginTests(unittest.TestCase):
         ui.document = lambda: (_ for _ in ()).throw(PublicationPause("非受信任页面"))
         self.assertFalse(ui.guided({"kind": "verify_login"})["loginVerified"])
 
-    def test_mode_selection_never_counts_as_verified(self):
+    def test_current_recruiter_message_navigation_verifies_without_clicking(self):
+        ui = self.auth_ui("https://www.zhipin.com/web/frame/recommend")
+        self.roots = [node("link", "职位管理"), node("link", "推荐牛人"), node("link", "消息")]
+        self.assertTrue(ui.guided({"kind": "verify_login"})["loginVerified"])
+        self.assertEqual(self.clicked, [])
+        self.roots.append(node("static", "安全验证"))
+        self.assertFalse(ui.guided({"kind": "verify_login"})["loginVerified"])
+
+    def test_mode_selection_never_counts_as_verified_even_on_authenticated_page(self):
         ui = self.auth_ui()
         self.assertFalse(ui.guided({"kind": "login_mode", "mode": "qr"})["loginVerified"])
 

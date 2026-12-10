@@ -29,7 +29,7 @@ class BossSmsLogin(BossAccessibility):
         recruiter_path = re.match(r"^/web/(boss|frame|chat)(/|$)", uri.path)
         controls = {control_name(n.name) for n in nodes if n.getRoleName() in ("link", "push button", "menu item")}
         # A URL, cookie, QR scan, or click alone never establishes recruiter login.
-        if recruiter_path and not login_visible and {"职位管理", "沟通"}.issubset(controls):
+        if recruiter_path and not login_visible and "职位管理" in controls and controls.intersection(("沟通", "消息")):
             return {"state": "ready", "reason": "已识别到 BOSS 招聘端登录状态。"}
         return {"state": "verifying", "reason": "正在等待 BOSS 确认登录状态，请稍候。"}
 

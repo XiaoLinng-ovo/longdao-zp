@@ -17,7 +17,7 @@ function fixture(desktop = false, sms = false, guided = false) {
   let pageIssue: unknown
   let saveFailure = false
   const claims = new Set<string>(), calls: Array<{ method: string; data?: Record<string, unknown> }> = []
-  const finished: unknown[] = [], recovery: string[] = [], checkpoints: unknown[] = [], events: string[] = []
+  const finished: unknown[] = [], verificationResults: boolean[] = [], recovery: string[] = [], checkpoints: unknown[] = [], events: string[] = []
   const store: ChannelLoginStore = {
     async acquire(input, _revision, sessionId) {
       const key = channelScopeKey(input)
@@ -30,9 +30,9 @@ function fixture(desktop = false, sms = false, guided = false) {
       events.push('checkpoint')
       checkpoints.push(envelope)
     },
-    async finish(input, _id, _runtime, envelope) {
+    async finish(input, _id, _runtime, envelope, loginVerified = false) {
       if (envelope && saveFailure) { saveFailure = false; throw new Error('Transient database failure') }
-      events.push('finish'); finished.push(envelope); claims.delete(channelScopeKey(input))
+      events.push('finish'); finished.push(envelope); verificationResults.push(loginVerified); claims.delete(channelScopeKey(input))
     },
     async recovery(_input, id) { recovery.push(id) },
   }
@@ -64,7 +64,7 @@ function fixture(desktop = false, sms = false, guided = false) {
   }
   const cipher = new ChannelCredentialCipher(new Map([['test', randomBytes(32)]]), 'test')
   const service = new LocalChannelLoginService(store, cipher, () => child, 2, 'chrome', () => now, desktop)
-  return { service, store, calls, claims, finished, checkpoints, events, recovery, cipher,
+  return { service, store, calls, claims, finished, verificationResults, checkpoints, events, recovery, cipher,
     verify: () => { verified = true },
     advance: (ms: number) => { now += ms }, deactivate: () => { active = false },
     failNextView: () => { viewFailures++ }, failNextFrameNotReady: () => { frameNotReadyFailures++ },
@@ -81,6 +81,7 @@ test('desktop save needs no identity fields, closes first, seals a scoped profil
     const result = await f.service.act(scope, first.sessionId, first.sequence,
       { kind: 'save_session' })
     assert.equal(result.state, 'saved'); assert.equal(result.frame, null)
+    assert.deepEqual(f.verificationResults, [false])
     assert.deepEqual(f.events, ['stop', 'finish'])
     const envelope = f.finished[0] as Parameters<ChannelCredentialCipher['open']>[2]
     const plaintext = f.cipher.open(scope, 1, envelope)
@@ -109,10 +110,35 @@ test('guided login saves only after an explicit verification command proves logi
     const saved = await f.service.act(scope, first.sessionId, pending.sequence, { kind: 'verify_login' })
     assert.equal(saved.state, 'saved')
     assert.equal(saved.loginVerified, true)
+    assert.deepEqual(f.verificationResults, [true])
     assert.deepEqual(f.events, ['stop', 'finish'])
     const count = f.calls.length
     assert.equal((await f.service.act(scope, first.sessionId, first.sequence, { kind: 'verify_login' })).state, 'saved')
     assert.equal(f.calls.length, count)
+  } finally { await f.service.close() }
+})
+test('verified login survives a database retry without losing its verified outcome', async () => {
+  const f = fixture(true, true, true)
+  try {
+    const first = await f.service.start(scope, 1)
+    f.verify(); f.failNextSave()
+    assert.equal((await f.service.act(scope, first.sessionId, first.sequence, { kind: 'verify_login' })).state, 'save_failed')
+    const saved = await f.service.read(scope, first.sessionId)
+    assert.equal(saved.state, 'saved')
+    assert.equal(saved.loginVerified, true)
+    assert.deepEqual(f.verificationResults, [true])
+    assert.equal(f.calls.filter(call => call.method === 'stop').length, 1)
+  } finally { await f.service.close() }
+})
+test('mode selection cannot promote a manually saved profile to verified', async () => {
+  const f = fixture(true, true, true)
+  try {
+    const first = await f.service.start(scope, 1)
+    const selected = await f.service.act(scope, first.sessionId, first.sequence, { kind: 'login_mode', mode: 'qr' })
+    const saved = await f.service.act(scope, first.sessionId, selected.sequence, { kind: 'save_session' })
+    assert.equal(saved.state, 'saved')
+    assert.equal(saved.loginVerified, undefined)
+    assert.deepEqual(f.verificationResults, [false])
   } finally { await f.service.close() }
 })
 test('unavailable guided capability cannot invoke executor verification', async () => {

@@ -17,7 +17,7 @@ export interface ChannelLoginStore {
   acquire(scope: ChannelConnectionScope, expectedRevision: number, sessionId: string, runtimeId: string, capacity: number): Promise<LoginReservation>
   assertActive(scope: ChannelConnectionScope, sessionId: string, runtimeId: string): Promise<void>
   checkpoint(scope: ChannelConnectionScope, sessionId: string, runtimeId: string, previousRevision: number, envelope: ChannelCredentialEnvelope): Promise<void>
-  finish(scope: ChannelConnectionScope, sessionId: string, runtimeId: string, envelope: ChannelCredentialEnvelope | null): Promise<void>
+  finish(scope: ChannelConnectionScope, sessionId: string, runtimeId: string, envelope: ChannelCredentialEnvelope | null, loginVerified?: boolean): Promise<void>
   recovery(scope: ChannelConnectionScope, sessionId: string, runtimeId: string): Promise<void>
 }
 const availableMember = `EXISTS(SELECT 1 FROM public.organization_members m
@@ -102,8 +102,9 @@ export class PostgresChannelLoginStore implements ChannelLoginStore {
     finally { client.release() }
   }
 
-  async finish(input: ChannelConnectionScope, sessionId: string, runtimeId: string, envelope: ChannelCredentialEnvelope | null): Promise<void> {
+  async finish(input: ChannelConnectionScope, sessionId: string, runtimeId: string, envelope: ChannelCredentialEnvelope | null, loginVerified = false): Promise<void> {
     const scope = normalizeChannelScope(input), schema = organizationSchemaName(scope.organizationId)
+    const verified = envelope !== null && loginVerified === true
     const client = await this.pool.connect()
     try {
       await client.query('BEGIN')
@@ -113,21 +114,25 @@ export class PostgresChannelLoginStore implements ChannelLoginStore {
        RETURNING connection_revision`, [scope.organizationId, scope.ownerUserId, scope.connectionId, sessionId, runtimeId, envelope !== null])
       if (claim.rows[0]) {
         const updated = await client.query(`UPDATE ${schema}.channel_browser_connections SET
-         status=CASE WHEN COALESCE($6::jsonb,credential_envelope) IS NULL THEN 'login_required' ELSE 'needs_verification' END,
+         status=CASE WHEN COALESCE($6::jsonb,credential_envelope) IS NULL THEN 'login_required'
+          WHEN $7::boolean THEN 'ready_idle' ELSE 'needs_verification' END,
+         last_verified_at=CASE WHEN $7::boolean THEN clock_timestamp() ELSE NULL END,
          credential_revision=CASE WHEN $6::jsonb IS NULL THEN credential_revision ELSE $5 END,
          credential_envelope=COALESCE($6::jsonb,credential_envelope),automation_enabled=false,
          revision=revision+1,updated_at=clock_timestamp()
          WHERE organization_id=$1 AND owner_user_id=$2 AND id=$3 AND revision=$4 AND status='running'
          AND ($6::jsonb IS NULL OR credential_revision=$5-1) RETURNING id`,
         [scope.organizationId, scope.ownerUserId, scope.connectionId, claim.rows[0].connection_revision,
-          envelope?.revision ?? null, envelope ? JSON.stringify(envelope) : null])
+          envelope?.revision ?? null, envelope ? JSON.stringify(envelope) : null, verified])
         if (!updated.rows[0]) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_UNAVAILABLE', '登录会话已变化，不能保存')
       } else if (envelope) {
         const saved = await client.query(`SELECT id FROM ${schema}.channel_browser_connections
          WHERE organization_id=$1 AND owner_user_id=$2 AND id=$3 AND provider=$4
-         AND credential_revision=$5 AND credential_envelope=$6::jsonb AND status='needs_verification'
+         AND credential_revision=$5 AND credential_envelope=$6::jsonb
+         AND status=CASE WHEN $7::boolean THEN 'ready_idle' ELSE 'needs_verification' END
+         AND (NOT $7::boolean OR last_verified_at IS NOT NULL)
          AND ${availableMember}`, [scope.organizationId, scope.ownerUserId, scope.connectionId, scope.provider,
-          envelope.revision, JSON.stringify(envelope)])
+          envelope.revision, JSON.stringify(envelope), verified])
         if (!saved.rows[0]) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_UNAVAILABLE', '登录会话已失效，不能保存')
       }
       await client.query('COMMIT')

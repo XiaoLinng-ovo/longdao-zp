@@ -142,7 +142,8 @@ class DesktopSession:
                 raise
             except Exception:
                 # Preparing never submits. Invalidate confirmation but keep the desktop inspectable.
-                self.publication.invalidate()
+                if self.publication is not None:
+                    self.publication.invalidate()
                 raise AgentError("PUBLICATION_PREPARE_FAILED") from None
         if method == "view":
             self.frame = None

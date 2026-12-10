@@ -108,7 +108,7 @@ export class LocalChannelLoginService implements ChannelLoginService {
         entry.pendingSnapshot = undefined
       }
       // finish is fenced, transactional and idempotent for the exact encrypted snapshot.
-      await this.store.finish(entry.scope, entry.reservation.sessionId, this.runtimeId, entry.pendingEnvelope)
+      await this.store.finish(entry.scope, entry.reservation.sessionId, this.runtimeId, entry.pendingEnvelope, entry.loginVerified === true)
       entry.pendingEnvelope = undefined
       entry.terminal = this.terminal(entry, 'saved')
       entry.lastAction = this.now()

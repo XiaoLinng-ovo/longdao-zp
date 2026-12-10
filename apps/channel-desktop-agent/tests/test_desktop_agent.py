@@ -333,14 +333,44 @@ class ProtocolTests(unittest.TestCase):
             release.set()
 
     def test_unexpected_prepare_error_is_safe_and_does_not_close_the_viewable_session(self):
-        from desktop_agent.protocol import AgentError
-        with patch("desktop_agent.publication.BossPublication", side_effect=RuntimeError("private platform details")):
-            request = self.request("publication", command={"kind": "prepare", "content": {}})
-            with self.assertRaises(AgentError) as caught:
-                self.session.handle(request)
+        assigned = scope()
+        backend = FakeDesktop()
+        backend.browser = type("Browser", (), {"pid": 1})()
+        backend.paste_text = Mock()
+        session = DesktopSession(assigned, backend)
+        publication = Mock()
+        publication.prepare.side_effect = RuntimeError("private platform details")
+        with patch("desktop_agent.boss_form.BossFormAccessibility"), patch(
+            "desktop_agent.publication.BossPublication", return_value=publication
+        ):
+            request = {"id": 1, "method": "publication", "binding": assigned.copy(),
+                       "command": {"kind": "prepare", "content": {}}}
+            with self.assertRaises(AgentError) as caught: session.handle(request)
         self.assertEqual(caught.exception.code, "PUBLICATION_PREPARE_FAILED")
-        self.assertEqual(self.session.state, "active")
-        self.assertFalse(self.backend.closed)
+        self.assertEqual(session.state, "active")
+        self.assertFalse(backend.closed)
+        publication.prepare.assert_called_once_with({})
+        publication.invalidate.assert_called_once_with()
+        self.assertIn("frame", session.handle({"id": 2, "method": "view", "binding": assigned}))
+
+    def test_prepare_initialization_failure_keeps_desktop_viewable(self):
+        assigned = scope()
+        backend = FakeDesktop()
+        backend.browser = type("Browser", (), {"pid": 1})()
+        backend.paste_text = Mock()
+        session = DesktopSession(assigned, backend)
+        request = {"id": 1, "method": "publication", "binding": assigned,
+                   "command": {"kind": "prepare", "content": {}}}
+        with patch("desktop_agent.boss_form.BossFormAccessibility",
+                   side_effect=RuntimeError("private platform details")):
+            with self.assertRaises(AgentError) as caught:
+                session.handle(request)
+        self.assertEqual(caught.exception.code, "PUBLICATION_PREPARE_FAILED")
+        self.assertIsNone(session.publication)
+        self.assertEqual(session.state, "active")
+        self.assertFalse(backend.closed)
+        self.assertEqual(backend.calls, [])
+        self.assertIn("frame", session.handle({"id": 2, "method": "view", "binding": assigned}))
 
 
 class LauncherTests(unittest.TestCase):
