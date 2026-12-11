@@ -12,7 +12,7 @@ const view = (updates: Partial<ChannelLoginView> = {}): ChannelLoginView => ({ s
 let app: App | undefined, root: HTMLDivElement
 const originalShow = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal')
 async function flush() { for (let i = 0; i < 10; i++) { await Promise.resolve(); await nextTick() } }
-function mount(inspectionLogin?: ChannelLoginView) { app = createApp(ChannelLoginDialog, { connection, inspectionLogin }); app.mount(root) }
+function mount(inspectionLogin?: ChannelLoginView, status = connection.status, onClosed?: (...args: unknown[]) => void) { app = createApp(ChannelLoginDialog, { connection: { ...connection, status }, inspectionLogin, onClosed }); app.mount(root) }
 async function updateFrame() { root.querySelector<HTMLButtonElement>('[aria-label="刷新登录画面"]')!.click(); await flush() }
 function deferred<T>() { let resolve!: (value: T) => void; let reject!: (error: Error) => void; const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail }); return { promise, resolve, reject } }
 beforeEach(() => {
@@ -40,6 +40,19 @@ it('starts with exact connection revision and leaves the screenshot unchanged un
   expect(root.textContent).toContain('等待扫码或登录')
   expect(api.actPersonalLogin).not.toHaveBeenCalled()
 })
+it('queues close while a platform request is in flight and releases the session when it settles', async () => {
+  mount(); await flush()
+  const pending = deferred<ChannelLoginView>(); api.readPersonalLogin.mockReturnValueOnce(pending.promise)
+  root.querySelector<HTMLButtonElement>('[aria-label="刷新登录画面"]')!.click(); await flush()
+  const closeButton = root.querySelector<HTMLButtonElement>('[aria-label="关闭登录窗口"]')!
+  expect(closeButton.disabled).toBe(false)
+  closeButton.click(); await flush()
+  expect(api.stopPersonalLogin).not.toHaveBeenCalled()
+  expect(root.textContent).toContain('当前平台操作完成后将立即关闭')
+  pending.resolve(view({ sequence: 2 })); await flush()
+  expect(api.stopPersonalLogin).toHaveBeenCalledWith('connection', 'login-session')
+})
+
 it('uses an existing inspection desktop for input and releases it without another login or save', async () => {
   api.actPersonalLogin.mockResolvedValue(view({ sessionId: 'inspection-session', sequence: 2 }))
   mount(view({ sessionId: 'inspection-session' })); await flush()
@@ -230,7 +243,7 @@ it('keeps waiting after SMS submission, verifies automatically, then reports ver
   const closed = vi.fn()
   app = createApp(ChannelLoginDialog, { connection, onClosed: closed }); app.mount(root); await flush()
   const button = (text: string) => [...root.querySelectorAll<HTMLButtonElement>('button')].find(n => n.textContent?.includes(text))!
-  api.actPersonalLogin.mockResolvedValueOnce(view({ sequence: 2, guidedLoginProtocol: 1 }))
+  api.actPersonalLogin.mockResolvedValueOnce(view({ sequence: 2, guidedLoginProtocol: 1, loginFeedback: { state: 'ready', stage: 'sms_ready', reason: '短信表单就绪' } }))
   button('手机号登录').click(); await flush()
   const phone = root.querySelector<HTMLInputElement>('[aria-label="BOSS 手机号"]')!
   phone.value = '13800000000'; phone.dispatchEvent(new Event('input'))
@@ -251,7 +264,7 @@ it('keeps waiting after SMS submission, verifies automatically, then reports ver
 it('QR login waits for explicit confirmation and does not loop indefinitely on unknown verification', async () => {
   api.startPersonalLogin.mockResolvedValue(view({ guidedLoginProtocol: 1 }))
   api.actPersonalLogin.mockImplementation(async (_connection, _session, sequence, action) => view({ sequence: sequence + 1, guidedLoginProtocol: 1,
-    loginFeedback: { state: action.kind === 'login_mode' ? 'ready' : 'verifying', reason: '等待平台' } }))
+    loginFeedback: action.kind === 'login_mode' ? { state: 'ready', stage: 'qr_ready', reason: '二维码就绪' } : { state: 'verifying', reason: '等待平台' } }))
   mount(); await flush()
   const button = (text: string) => [...root.querySelectorAll<HTMLButtonElement>('button')].find(n => n.textContent?.includes(text))!
   button('二维码登录').click(); await flush()
@@ -265,6 +278,100 @@ it('QR login waits for explicit confirmation and does not loop indefinitely on u
   await vi.advanceTimersByTimeAsync(10000); await flush()
   expect(api.actPersonalLogin).toHaveBeenCalledTimes(calls)
   expect(api.actPersonalLogin.mock.calls.some(c => c[3].kind === 'save_session')).toBe(false)
+})
+
+it('closes QR login only after the verified session has been saved', async () => {
+  const closed = vi.fn()
+  api.startPersonalLogin.mockResolvedValue(view({ guidedLoginProtocol: 1 }))
+  api.actPersonalLogin
+    .mockResolvedValueOnce(view({ sequence: 2, guidedLoginProtocol: 1, loginFeedback: { state: 'ready', stage: 'qr_ready', reason: '二维码就绪' } }))
+    .mockResolvedValueOnce(view({ sequence: 3, guidedLoginProtocol: 1, state: 'save_failed', frame: null }))
+  api.readPersonalLogin.mockResolvedValueOnce(view({ sequence: 3, state: 'saved', loginVerified: true, frame: null }))
+  app = createApp(ChannelLoginDialog, { connection, onClosed: closed }); app.mount(root); await flush()
+  const button = (text: string) => [...root.querySelectorAll<HTMLButtonElement>('button')].find(n => n.textContent?.includes(text))!
+  button('二维码登录').click(); await flush()
+  button('已扫码').click(); await flush()
+  expect(api.actPersonalLogin).toHaveBeenLastCalledWith('connection', 'login-session', 2, { kind: 'verify_login' })
+  expect(closed).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(2500); await flush()
+  expect(closed).toHaveBeenCalledExactlyOnceWith(true, true)
+})
+
+it('retains a QR selection through missing frames and switches exactly once after a usable frame', async () => {
+  const unavailable = view({ guidedLoginProtocol: 1, state: 'page_unavailable', frame: null })
+  api.startPersonalLogin.mockResolvedValue(unavailable)
+  api.readPersonalLogin.mockResolvedValueOnce(unavailable).mockResolvedValueOnce(view({ sequence: 3, guidedLoginProtocol: 1 }))
+  api.actPersonalLogin.mockResolvedValueOnce(view({ sequence: 4, guidedLoginProtocol: 1, loginFeedback: { state: 'ready', stage: 'qr_ready', reason: '二维码就绪' } }))
+  mount(); await flush()
+  const button = (text: string) => [...root.querySelectorAll<HTMLButtonElement>('button')].find(n => n.textContent?.includes(text))
+  button('二维码登录')!.click(); await flush()
+  expect(button('已扫码')).toBeUndefined()
+  expect(api.actPersonalLogin).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(1500); await flush()
+  expect(button('已扫码')).toBeUndefined()
+  await vi.advanceTimersByTimeAsync(1500); await flush()
+  expect(api.actPersonalLogin).toHaveBeenCalledExactlyOnceWith('connection', 'login-session', 3, { kind: 'login_mode', mode: 'qr' })
+  expect(root.querySelector('img')).not.toBeNull()
+  expect(button('已扫码')).toBeDefined()
+})
+
+it('allows retrying the same QR mode but never exposes scan confirmation without QR evidence', async () => {
+  api.startPersonalLogin.mockResolvedValue(view({ guidedLoginProtocol: 1 }))
+  api.actPersonalLogin.mockResolvedValueOnce(view({ sequence: 2, guidedLoginProtocol: 1, loginFeedback: { state: 'needs_attention', reason: '未找到二维码' } }))
+    .mockResolvedValueOnce(view({ sequence: 3, guidedLoginProtocol: 1, loginFeedback: { state: 'ready', stage: 'authenticated', reason: '已有会话' } }))
+    .mockResolvedValueOnce(view({ state: 'saved', frame: null, loginVerified: true }))
+  mount(); await flush()
+  const button = (text: string) => [...root.querySelectorAll<HTMLButtonElement>('button')].find(n => n.textContent?.includes(text))
+  button('二维码登录')!.click(); await flush()
+  expect(button('已扫码')).toBeUndefined()
+  button('二维码登录')!.click(); await flush()
+  expect(button('已扫码')).toBeUndefined()
+  expect(api.actPersonalLogin).toHaveBeenCalledTimes(3)
+  expect(api.actPersonalLogin.mock.calls.at(-1)?.[3]).toEqual({ kind: 'verify_login' })
+})
+
+it.each(['ready_idle', 'session_saved', 'needs_verification'] as const)('automatically verifies a restored %s session and saves only trusted login proof', async status => {
+  const closed = vi.fn()
+  api.startPersonalLogin.mockResolvedValue(view({ guidedLoginProtocol: 1 }))
+  api.actPersonalLogin.mockResolvedValue(view({ state: 'saved', frame: null, loginVerified: true }))
+  mount(undefined, status, closed); await flush()
+  expect(api.actPersonalLogin).toHaveBeenCalledExactlyOnceWith('connection', 'login-session', 1, { kind: 'verify_login' })
+  expect(closed).toHaveBeenCalledWith(true, true)
+})
+
+it('does not treat a restored profile or inconclusive platform check as authenticated or send login messages', async () => {
+  const closed = vi.fn()
+  api.startPersonalLogin.mockResolvedValue(view({ guidedLoginProtocol: 1 }))
+  api.actPersonalLogin.mockResolvedValue(view({ sequence: 2, guidedLoginProtocol: 1, loginFeedback: { state: 'needs_attention', reason: '平台需要安全验证' } }))
+  mount(undefined, 'ready_idle', closed); await flush()
+  await vi.advanceTimersByTimeAsync(45000); await flush()
+  expect(api.actPersonalLogin).toHaveBeenCalledTimes(1)
+  expect(closed).not.toHaveBeenCalled()
+  expect(root.textContent).toContain('平台需要安全验证')
+})
+
+it('does not automatically verify an inspection desktop even if credentials were previously saved', async () => {
+  mount(view({ guidedLoginProtocol: 1 }), 'ready_idle'); await flush()
+  expect(api.actPersonalLogin).not.toHaveBeenCalled()
+})
+
+it('bounds the missing-frame retry window and cancels the pending selection on close', async () => {
+  const unavailable = view({ guidedLoginProtocol: 1, state: 'page_unavailable', frame: null })
+  api.startPersonalLogin.mockResolvedValue(unavailable)
+  api.readPersonalLogin.mockResolvedValue(unavailable)
+  mount(); await flush()
+  const button = (text: string) => [...root.querySelectorAll<HTMLButtonElement>('button')].find(n => n.textContent?.includes(text))
+  button('二维码登录')!.click(); await flush()
+  await vi.advanceTimersByTimeAsync(46000); await flush()
+  expect(root.textContent).toContain('平台画面加载超时')
+  expect(button('已扫码')).toBeUndefined()
+  expect(api.actPersonalLogin).not.toHaveBeenCalled()
+  button('二维码登录')!.click(); await flush()
+  root.querySelector<HTMLButtonElement>('[aria-label="关闭登录窗口"]')!.click(); await flush()
+  const count = api.readPersonalLogin.mock.calls.length
+  await vi.advanceTimersByTimeAsync(10000); await flush()
+  expect(api.readPersonalLogin).toHaveBeenCalledTimes(count)
+  expect(api.stopPersonalLogin).toHaveBeenCalledWith('connection', 'login-session')
 })
 
 function directInput(value: string) {

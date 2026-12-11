@@ -18,11 +18,14 @@ export function verifyRecoveryMigrationScope(approval, { allowAlreadyApplied = f
   assert.deepEqual(approval.files.filter(file => approval.pending.includes(file.name)), recoveryMigrations, 'REHEARSAL_MIGRATION_BYTES: Reviewed SQL bytes changed')
 }
 
-export async function fingerprintTables(client, { omitRoleReviewSchemas = [] } = {}) {
+export async function fingerprintTables(client, { omitRoleReviewSchemas = [], omitPublicationSupersededSchemas = [] } = {}) {
   const tables = (await client.query("SELECT n.nspname AS schema,c.relname AS name,c.relkind AS kind FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' AND c.relkind IN ('r','p','m') AND c.relispopulated ORDER BY n.nspname,c.relname")).rows
   const entries = []
   for (const table of tables) {
-    const projection = table.name === 'interview_live_sessions' && omitRoleReviewSchemas.includes(table.schema) ? "(to_jsonb(t)-'manual_transcript_roles')" : 'to_jsonb(t)'
+    let projection = table.name === 'interview_live_sessions' && omitRoleReviewSchemas.includes(table.schema) ? "(to_jsonb(t)-'manual_transcript_roles')" : 'to_jsonb(t)'
+    if (table.name === 'channel_publication_executions' && omitPublicationSupersededSchemas.includes(table.schema)) {
+      projection = "(" + projection + "-'superseded_at')"
+    }
     const result = (await client.query("SELECT count(*)::text AS rows,encode(sha256(convert_to(COALESCE(string_agg(digest,'' ORDER BY digest),''),'UTF8')),'hex') AS sha256 FROM (SELECT encode(sha256(convert_to(" + projection + "::text,'UTF8')),'hex') AS digest FROM " + quote(table.schema) + '.' + quote(table.name) + ' t) hashes')).rows[0]
     entries.push({ ...table, ...result })
   }

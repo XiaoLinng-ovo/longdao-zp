@@ -121,6 +121,31 @@ class LinuxDesktop:
             window = tree.parent
         return False
 
+    def pointer_click(self, x, y, validate):
+        self._alive()
+        from Xlib import X
+        screen = self.display.screen()
+        if not (0 <= x < screen.width_in_pixels and 0 <= y < screen.height_in_pixels):
+            raise AgentError('DESKTOP_POINTER_OUT_OF_BOUNDS')
+        if not self._browser_focused():
+            raise AgentError('DESKTOP_BROWSER_NOT_FOCUSED')
+        self.display.xtest_fake_input(X.MotionNotify, x=x, y=y)
+        self.display.sync()
+        time.sleep(.1)
+        # Hover may move the target or show an overlay. Validate before mouse-down.
+        validate()
+        self._alive()
+        pointer = screen.root.query_pointer()
+        if (pointer.root_x, pointer.root_y) != (x, y) or not self._browser_focused():
+            raise AgentError('DESKTOP_POINTER_TARGET_CHANGED')
+        try:
+            self.display.xtest_fake_input(X.ButtonPress, 1)
+            self.display.sync()
+            time.sleep(.08)
+        finally:
+            self.display.xtest_fake_input(X.ButtonRelease, 1)
+            self.display.sync()
+
     def act(self, action, permitted):
         self._alive()
         from Xlib import X, XK

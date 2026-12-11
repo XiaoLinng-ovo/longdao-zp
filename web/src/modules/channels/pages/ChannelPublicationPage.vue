@@ -11,6 +11,7 @@ import { listPersonalConnections, readPersonalLogin } from '../api'
 import { getPublicationExecution, getPublicationWorkspace, savePublicationDraft, startPublicationExecution } from '../publication-api'
 import ChannelLoginDialog from '../components/ChannelLoginDialog.vue'
 import ChannelPublicationStatusDialog from '../components/ChannelPublicationStatusDialog.vue'
+import { CHANNEL_PUBLICATION_REPUBLISHABLE_STATES } from '@smartrecruit-pro/contracts'
 
 const route = useRoute(), router = useRouter()
 const workspace = ref<ChannelPublicationWorkspace | null>(null)
@@ -34,7 +35,8 @@ const stale = computed(() => !!workspace.value && sourceHash.value !== workspace
 const missing = computed(() => content.value ? channelPublicationMissingFields(content.value) : [])
 const unavailable = computed(() => !selected.value || ['disabled', 'running'].includes(selected.value.status))
 const canSave = computed(() => !!content.value && !!workspace.value && !workspace.value.source.closed && !stale.value && !unavailable.value && !loading.value && !saving.value && !launching.value && !publication.value)
-const existingExecution = computed(() => workspace.value?.executions?.find(item => item.connectionId === selectedId.value && !['failed', 'cancelled'].includes(item.state)))
+const existingExecution = computed(() => workspace.value?.executions?.find(item => item.connectionId === selectedId.value && !item.supersededAt && !['failed', 'cancelled'].includes(item.state)))
+const canRepublish = computed(() => !!existingExecution.value && CHANNEL_PUBLICATION_REPUBLISHABLE_STATES.includes(existingExecution.value.state))
 const dismissedNotices = ref<string[]>([])
 const pageNotices = computed(() => {
   const task = existingExecution.value
@@ -48,7 +50,7 @@ const pageNotices = computed(() => {
 const executionLabels = { opening: '平台启动中', waiting_login: '待登录或填表', needs_attention: '需处理平台提示', awaiting_confirmation: '待确认发布',
   submitting: '提交结果待核对，请勿重复发布', submitted: '平台提示发布成功', pending_review: '平台审核中', published: '已发布', unknown: '提交结果待核对，请勿重复发布', failed: '未提交', cancelled: '已取消' }
 const canStart = computed(() => canSave.value && !!workspace.value?.submission.enabled && !dirty.value && !!draft.value && !missing.value.length
-  && workspace.value.source.jdConfirmed && workspace.value.source.specConfirmed && !existingExecution.value)
+  && workspace.value.source.jdConfirmed && workspace.value.source.specConfirmed && (!existingExecution.value || canRepublish.value))
 const assistantRequested = computed({
   get: () => content.value?.phoneExchangeAssistant === 'requested',
   set: (value: boolean) => { if (content.value) content.value.phoneExchangeAssistant = value ? 'requested' : 'disabled' },
@@ -153,6 +155,8 @@ function acknowledgeSource() {
 }
 async function openExecution(resume = false) {
   if (!selected.value || launching.value || publication.value || (!resume && !canStart.value)) return
+  const previous = !resume && canRepublish.value ? existingExecution.value : undefined
+  if (previous && !window.confirm('请先在 BOSS 核对上次发布结果。重新发布可能产生重复岗位，旧任务记录将保留。确认已核对并重新发布？')) return
   const currentScope = scope(), version = generation, account = selected.value
   launching.value = true; error.value = ''
   try {
@@ -166,7 +170,8 @@ async function openExecution(resume = false) {
       result = { execution, login }
     } else {
       result = { ...await startPublicationExecution(jobId.value, { connectionId: account.id, connectionRevision: account.revision,
-        expectedRevision: draft.value!.revision, expectedSourceHash: sourceHash.value }), autoPrepare: true }
+        expectedRevision: draft.value!.revision, expectedSourceHash: sourceHash.value,
+        ...(previous ? { previous: { id: previous.id, revision: previous.revision, platformChecked: true as const } } : {}) }), autoPrepare: true }
     }
     if (currentScope !== scope() || version !== generation) return
     publicationConnection.value = account
@@ -279,7 +284,7 @@ onBeforeUnmount(() => { generation++ })
         <footer class="publication-footer">
           <button type="submit" class="btn btn-primary" :disabled="!canSave"><Save :size="16" />{{ saving ? '保存中...' : '保存草稿' }}</button>
           <button v-if="existingExecution" type="button" class="btn btn-ghost" :disabled="launching" @click="openExecution(true)"><Send :size="16" />查看发布任务</button>
-          <button v-else type="button" class="btn btn-ghost" :disabled="!canStart" :title="dirty ? '请先保存草稿' : workspace.submission.reason" @click="openExecution()"><Send :size="16" />{{ launching ? '正在打开平台...' : '提交到 BOSS' }}</button>
+          <button v-if="!existingExecution || canRepublish" type="button" class="btn btn-ghost" :disabled="!canStart" :title="dirty ? '请先保存草稿' : workspace.submission.reason" @click="openExecution()"><Send :size="16" />{{ launching ? '正在打开平台...' : canRepublish ? '重新发布到 BOSS' : '提交到 BOSS' }}</button>
           <button v-if="existingExecution && selected" type="button" class="btn btn-ghost" :disabled="launching || !!publication" @click="statusOpen = true"><Eye :size="16" />查看当前状态</button>
         </footer>
       </form>

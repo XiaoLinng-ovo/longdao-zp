@@ -18,7 +18,6 @@ const execution = ref(props.execution)
 const inspection = ref<ChannelPublicationInspection | null>(null)
 const inspectionLabels = { not_found: 'BOSS 当前未查到该岗位', candidates_found: 'BOSS 当前同名职位查询结果',
   login_required: '需要重新登录 BOSS', unavailable: '本次平台核对未完成' }
-const conclusionLabels = { failed: '发布失败', pending_review: '审核中', published: '发布成功', unknown: '暂无法确认' }
 const frame = ref<ChannelLoginView['frame']>(null)
 const busy = ref(false), error = ref(''), frameMessage = ref(''), checkedAt = ref(''), capturedAt = ref('')
 const labels = { opening: '平台启动中', waiting_login: '等待登录或填表', needs_attention: '需处理平台提示',
@@ -91,11 +90,14 @@ onBeforeUnmount(() => { alive = false })
     <p v-if="busy" role="status" class="status-loading"><LoaderCircle :size="18" />正在恢复账号，进入 BOSS 职位管理并搜索岗位...</p>
     <p v-if="error" role="alert" class="status-error">{{ error }}</p>
     <section v-if="inspection" aria-label="平台核对结果" class="status-record" role="status">
-      <h4>{{ conclusionLabels[inspection.conclusion] }}<span v-if="inspection.state === 'not_found'">（平台未查到记录）</span></h4>
+      <h4>本次发布结果尚未确认<span v-if="inspection.state === 'not_found'">（名称查询未查到记录）</span></h4>
       <p class="status-conclusion-detail">{{ inspectionLabels[inspection.state] }}</p>
-      <p>核对岗位：{{ inspection.title }}</p><p>{{ inspection.reason }}</p>
+      <p>核对岗位：{{ inspection.title }}</p>
+      <p v-if="inspection.state === 'candidates_found'">同名结果只是候选，可能是历史职位，不能作为本次提交的发布回执。</p>
+      <p v-else>{{ inspection.reason }}</p>
+      <dl v-if="execution.snapshot" aria-label="本次提交内容"><template v-for="(value, label) in execution.snapshot.fields" :key="label"><dt>{{ label }}</dt><dd>{{ value }}</dd></template></dl>
       <ul v-if="inspection.evidence.length"><li v-for="item in inspection.evidence" :key="item">{{ item }}</li></ul>
-      <p v-if="inspection.state === 'not_found'" class="status-warning">按本次平台查询结果判定，当前未发布成功；这不是历史提交失败回执，原审计记录不变。</p>
+      <p v-if="inspection.state === 'not_found'" class="status-warning">未查到记录不代表提交失败，请勿重复发布，原审计记录不变。</p>
       <p>平台核对时间：{{ timestamp(inspection.checkedAt) }}（北京时间）</p>
     </section>
     <section aria-label="当前平台画面" class="status-platform">

@@ -55,6 +55,49 @@ beforeEach(() => {
 afterEach(() => { app?.unmount(); root?.remove(); vi.restoreAllMocks() })
 
 describe('channel publication preparation', () => {
+  it.each(['submitted', 'pending_review', 'published', 'unknown'] as const)('allows explicit republishing after %s and keeps the old task accessible', async (state) => {
+    const draft = saved({ content: { ...defaults, recruitmentType: 'social_full_time', salaryMin: 8000, salaryMax: 12000 } })
+    api.getPublicationWorkspace.mockResolvedValue({ ...workspace([draft]), submission: { enabled: true, reason: '' },
+      executions: [{ id: 'old-task', connectionId: 'a', state, revision: 4 }] })
+    api.startPublicationExecution.mockResolvedValue({ execution: { id: 'new-task', state: 'waiting_login' }, login: null })
+    await mount()
+    expect(button('查看发布任务')).toBeTruthy()
+    expect(button('查看当前状态')).toBeTruthy()
+    expect(button('重新发布到 BOSS').disabled).toBe(false)
+    vi.mocked(window.confirm).mockReturnValueOnce(false)
+    button('重新发布到 BOSS').click(); await flush()
+    expect(api.startPublicationExecution).not.toHaveBeenCalled()
+    button('重新发布到 BOSS').click(); button('重新发布到 BOSS').click(); await flush()
+    expect(api.startPublicationExecution).toHaveBeenCalledTimes(1)
+    expect(api.startPublicationExecution).toHaveBeenCalledWith('job', { connectionId: 'a', connectionRevision: 1,
+      expectedRevision: 3, expectedSourceHash: 'a'.repeat(64), previous: { id: 'old-task', revision: 4, platformChecked: true } })
+    expect(root.querySelector('[data-test="execution-dialog"]')?.textContent).toBe('waiting_login')
+  })
+  it.each(['failed', 'cancelled'] as const)('allows a fresh attempt after %s without replacing history', async (state) => {
+    const draft = saved({ content: { ...defaults, recruitmentType: 'social_full_time', salaryMin: 8000, salaryMax: 12000 } })
+    api.getPublicationWorkspace.mockResolvedValue({ ...workspace([draft]), submission: { enabled: true, reason: '' },
+      executions: [{ id: 'old-task', connectionId: 'a', state, revision: 4 }] })
+    api.startPublicationExecution.mockResolvedValue({ execution: { id: 'new-task', state: 'waiting_login' }, login: null })
+    await mount(); button('提交到 BOSS').click(); await flush()
+    expect(api.startPublicationExecution.mock.calls[0]![1]).not.toHaveProperty('previous')
+  })
+  it.each(['opening', 'waiting_login', 'needs_attention', 'awaiting_confirmation', 'submitting'] as const)('does not replace an active %s execution', async (state) => {
+    api.getPublicationWorkspace.mockResolvedValue({ ...workspace([saved()]), submission: { enabled: true, reason: '' },
+      executions: [{ id: 'old-task', connectionId: 'a', state, revision: 4 }] })
+    await mount()
+    expect(button('重新发布到 BOSS')).toBeUndefined()
+    expect(button('提交到 BOSS')).toBeUndefined()
+    expect(api.startPublicationExecution).not.toHaveBeenCalled()
+  })
+  it('ignores superseded executions when locating the current task', async () => {
+    api.getPublicationWorkspace.mockResolvedValue({ ...workspace([saved()]), executions: [
+      { id: 'old-task', connectionId: 'a', state: 'published', supersededAt: '2026-12-10T01:00:00Z' },
+      { id: 'current-task', connectionId: 'a', state: 'waiting_login' },
+    ] })
+    await mount(); button('查看当前状态').click(); await flush()
+    expect(root.querySelector('[data-test="status-dialog"]')?.textContent).toContain('current-task')
+    expect(button('重新发布到 BOSS')).toBeUndefined()
+  })
   it('opens the read-only status dialog for an existing task without launching publication', async () => {
     api.getPublicationWorkspace.mockResolvedValue({ ...workspace([saved()]), executions: [{ id: 'existing-task', connectionId: 'a', state: 'unknown', reason: '结果待核对' }] })
     await mount(); button('查看当前状态').click(); await flush()

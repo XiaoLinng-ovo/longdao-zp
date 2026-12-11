@@ -37,7 +37,7 @@ const needsLabel = computed(() => action.value === 'create' || action.value === 
 const canSubmit = computed(() => !saving.value && (!needsLabel.value || (label.value.trim().length > 0 && label.value.trim().length <= 80))
   && (action.value !== 'create' || (selectedProvider.value !== '' && availableProviders.value.includes(selectedProvider.value))))
 const statuses: Record<ChannelConnectionRecord['status'], string> = {
-  login_required: '待登录', session_saved: '资料已保存，登录待验证', ready_idle: '已登录', running: '执行中', needs_verification: '需在平台登录或验证', disabled: '已停用',
+  login_required: '待登录', session_saved: '资料已保存，登录待验证', ready_idle: '已登录', running: '连接占用中', needs_verification: '需在平台登录或验证', disabled: '已停用',
 }
 const providers = { boss: 'BOSS 直聘', liepin: '猎聘', '51job': '前程无忧' }
 
@@ -85,6 +85,31 @@ async function reload(more = false) {
     if (version === generation) loading.value = false
   }
 }
+let refreshingOccupied = false
+async function refreshOccupiedConnections() {
+  if (refreshingOccupied || loading.value || saving.value || action.value || loginTarget.value || !capabilities.value?.managementEnabled
+      || !items.value.some(item => item.status === 'running')) return
+  const version = generation
+  const scope = scopeKey()
+  const loadedCount = items.value.length
+  refreshingOccupied = true
+  try {
+    const refreshed: ChannelConnectionRecord[] = []
+    const seen = new Set<string>()
+    let cursor: string | null = null
+    do {
+      const page = await listPersonalConnections(cursor ?? undefined)
+      if (version !== generation || scope !== scopeKey() || loading.value || saving.value || action.value || loginTarget.value) return
+      refreshed.push(...page.items)
+      cursor = page.nextCursor
+      if (cursor && seen.has(cursor)) return
+      if (cursor) seen.add(cursor)
+    } while (cursor && refreshed.length < loadedCount)
+    items.value = refreshed
+    nextCursor.value = cursor
+  } catch { /* Keep the last known server state; a failed refresh must not unlock a connection. */ }
+  finally { refreshingOccupied = false }
+}
 async function submit() {
   if (!canSubmit.value || !action.value || !capabilities.value?.managementEnabled) return
   const version = generation
@@ -122,7 +147,8 @@ watch(() => [authSession.sessionId, authSession.user?.id, authSession.user?.work
   loginTarget.value = null
   void reload()
 }, { immediate: true })
-onBeforeUnmount(() => { generation += 1 })
+const occupiedPoll = setInterval(() => { void refreshOccupiedConnections() }, 5000)
+onBeforeUnmount(() => { generation += 1; clearInterval(occupiedPoll) })
 </script>
 
 <template>
@@ -140,6 +166,7 @@ onBeforeUnmount(() => { generation += 1 })
       <p v-if="!availableProviders.length" class="channel-availability" role="status">管理员尚未启用招聘渠道</p>
       <div class="channel-section-head"><h3>我的连接</h3><span>已加载 {{ items.length }} 个</span></div>
       <p v-if="!capabilities.loginEnabled" class="channel-availability">平台登录暂未开放 · 岗位发布与消息任务未启用</p>
+      <p v-if="items.some(item => item.status === 'running')" class="channel-availability" role="status">连接正在被登录窗口或其他任务占用，并不代表正在发布岗位。系统会自动刷新，释放后恢复操作。</p>
       <div class="channel-table-scroll">
         <table>
           <thead><tr><th scope="col">连接备注</th><th scope="col">招聘平台</th><th scope="col">登录状态</th><th scope="col">自动化</th><th scope="col">操作</th></tr></thead>

@@ -32,5 +32,17 @@ picker(document.querySelector('#experience'),'请选择经验要求',['不限','
 picker(document.querySelector('#education'),'请选择最低学历',['不限','初中及以下','中专/中技','高中','大专','本科','硕士','博士']);
 const salary=document.querySelector('#salary');
 picker(salary,'最低月薪',['6k','8k','9k'],()=>{if(salary.querySelectorAll('.ui-select-inner').length===1){picker(salary,'9k',['9k','10k','12k']);picker(salary,'12个月',['12个月','13个月','14个月'])}});
-document.querySelector('#publish').addEventListener('click',()=>{document.querySelector('#result').textContent='发布成功'});
+const scenario=location.hash.slice(1);
+const publish=document.querySelector('#publish');
+if(scenario==='offscreen')publish.style.marginTop='1400px';
+if(scenario==='disabled')publish.disabled=true;
+if(scenario==='duplicate')publish.after(publish.cloneNode(true));
+publish.addEventListener('click',()=>{
+  const marker=document.createElement('span');marker.textContent='OFFLINE_HANDLER_RECEIVED';document.body.append(marker);
+  if(scenario==='noop')return;
+  if(scenario==='validation'){
+    const error=document.createElement('div');error.className='ui-form-item-error';error.textContent='请选择职位类型';document.body.append(error);return;
+  }
+  document.querySelector('#result').textContent='发布成功';
+});
 </script></html>

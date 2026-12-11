@@ -378,7 +378,7 @@ onMounted(async () => {
 <template>
   <PageHeader title="岗位详情" :description="job?.title || ''">
     <div class="inline-actions">
-      <button class="btn btn-ghost" type="button" @click="router.back">返回列表</button>
+      <RouterLink class="btn btn-ghost" :to="{ name: 'jobs' }">返回列表</RouterLink>
       <button class="btn btn-ghost" type="button" @click="refresh">刷新</button>
       <button v-if="job" class="btn btn-primary" type="button" :disabled="acting" @click="openEditForm">编辑基础信息</button>
       <button v-if="job" class="btn btn-ghost" type="button" :disabled="acting" @click="router.push(`/jobs/${encodeURIComponent(job.id)}/channel-publication`)"><Send :size="15" />渠道发布</button>

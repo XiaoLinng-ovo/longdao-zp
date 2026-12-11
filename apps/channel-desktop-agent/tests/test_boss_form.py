@@ -31,6 +31,12 @@ class BossFormTests(unittest.TestCase):
         ui.nodes = lambda: [n for root in roots for n in ui.walk(root)]
         ui.check = lambda: None
         ui.document = lambda: None
+        ui.a.STATE_VISIBLE = 'visible'
+        ui.a.DESKTOP_COORDS = 0
+        ui.pointer_click = lambda x, y, validate: validate()
+        ui.pointer_target = lambda: (10, 20, 0, 0, 20, 40)
+        for root in roots:
+            root.queryComponent = lambda: None
         return ui
 
     def test_publish_button_matches_observed_classes_not_other_publish_actions(self):
@@ -69,7 +75,7 @@ class BossFormTests(unittest.TestCase):
         ui = self.ui([node("push button", "发布"), target])
         ui.has_verification = lambda: False
         clicked = []
-        ui.click = clicked.append
+        ui.pointer_click = lambda x, y, validate: (validate(), clicked.append(ui.publish_button()))
         ui.assert_submit_ready()
         ui.submit_once()
         self.assertEqual(clicked, [target])
@@ -85,13 +91,14 @@ class BossFormTests(unittest.TestCase):
     def test_submit_resolves_replaced_button_instead_of_reusing_stale_node(self):
         original = node("push button", "发布", "btn-v2 btn-sure-v2")
         replacement = node("push button", "发布", "btn-v2 btn-sure-v2")
+        replacement.queryComponent = lambda: None
         roots = [original]
         ui = self.ui(roots)
         ui.has_verification = lambda: False
         ui.assert_submit_ready()
         roots[:] = [replacement]
         clicked = []
-        ui.click = clicked.append
+        ui.pointer_click = lambda x, y, validate: (validate(), clicked.append(ui.publish_button()))
         ui.submit_once()
         self.assertEqual(clicked, [replacement])
 

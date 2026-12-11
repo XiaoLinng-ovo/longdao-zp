@@ -135,14 +135,35 @@ class DesktopSession:
                 if self.publication is None:
                     from .publication import BossPublication
                     from .boss_form import BossFormAccessibility
-                    self.publication = BossPublication(BossFormAccessibility(self.backend.browser.pid,
-                        lambda: self.state == "active" and self.clock() < self.expires, self.backend.paste_text), self.binding, self.clock)
+                    from .publication_diagnostics import PublicationDiagnostics
+                    ui = BossFormAccessibility(self.backend.browser.pid,
+                        lambda: self.state == "active" and self.clock() < self.expires, self.backend.paste_text,
+                        pointer_click=getattr(self.backend, 'pointer_click', None))
+                    ui.diagnostics = PublicationDiagnostics(self.binding["sessionId"], ui, self.backend.capture)
+                    self.publication = BossPublication(ui, self.binding, self.clock)
                 return self.publication.prepare(command["content"])
             except AgentError:
                 raise
-            except Exception:
+            except Exception as error:
                 # Preparing never submits. Invalidate confirmation but keep the desktop inspectable.
+                import json
+                import sys
+                import traceback
+                from pathlib import Path
+
+                diagnostic = {
+                    "publicationPrepareError": 1,
+                    "sessionId": self.binding["sessionId"],
+                    "errorType": type(error).__name__,
+                    "locations": [
+                        {"file": Path(frame.filename).name, "line": frame.lineno, "function": frame.name}
+                        for frame in traceback.extract_tb(error.__traceback__)[-12:]
+                    ],
+                }
+                print(json.dumps(diagnostic), file=sys.stderr, flush=True)
                 if self.publication is not None:
+                    self.publication.trace("exception", phase="prepare", errorType=diagnostic["errorType"],
+                                           locations=diagnostic["locations"])
                     self.publication.invalidate()
                 raise AgentError("PUBLICATION_PREPARE_FAILED") from None
         if method == "view":

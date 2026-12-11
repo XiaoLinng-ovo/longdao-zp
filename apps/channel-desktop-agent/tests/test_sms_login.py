@@ -16,7 +16,7 @@ class SmsLoginTests(unittest.TestCase):
         ui.login_attempted = False
         ui.check = lambda: None
         ui.assert_origin = lambda: None
-        ui.a = SimpleNamespace(STATE_CHECKED="checked", STATE_ENABLED="enabled")
+        ui.a = SimpleNamespace(STATE_CHECKED="checked", STATE_ENABLED="enabled", STATE_SHOWING="showing")
         self.checked = True
         self.phone = node("entry", "手机号")
         self.code = node("entry", "短信验证码")
@@ -130,13 +130,15 @@ class SmsLoginTests(unittest.TestCase):
         self.roots = [node("link", "职位管理"), node("link", "沟通")]
         return ui
 
-    def test_recruiter_origin_route_and_navigation_required_before_verified(self):
+    def test_dashboard_navigation_verifies_even_when_spa_keeps_login_route(self):
         ui = self.auth_ui()
         result = ui.guided({"kind": "verify_login"})
         self.assertTrue(result["loginVerified"])
         self.roots.pop()
         self.assertFalse(ui.guided({"kind": "verify_login"})["loginVerified"])
         ui = self.auth_ui("https://www.zhipin.com/web/user/")
+        self.assertTrue(ui.guided({"kind": "verify_login"})["loginVerified"])
+        self.roots.pop()
         self.assertFalse(ui.guided({"kind": "verify_login"})["loginVerified"])
 
     def test_remaining_login_form_or_challenge_never_verifies(self):
@@ -160,7 +162,56 @@ class SmsLoginTests(unittest.TestCase):
 
     def test_mode_selection_never_counts_as_verified_even_on_authenticated_page(self):
         ui = self.auth_ui()
-        self.assertFalse(ui.guided({"kind": "login_mode", "mode": "qr"})["loginVerified"])
+        result = ui.guided({"kind": "login_mode", "mode": "qr"})
+        self.assertFalse(result["loginVerified"])
+        self.assertEqual(result["loginFeedback"]["stage"], "authenticated")
+
+    def test_qr_requires_visible_image_and_title_and_never_verifies_scan(self):
+        ui = self.auth_ui("https://www.zhipin.com/web/user/")
+        image = node("image")
+        image.getAttributes = lambda: ["src:blob:https://www.zhipin.com/synthetic"]
+        title = node("static", "BOSS直聘APP扫码登录")
+        self.roots = [title, image]
+        result = ui.guided({"kind": "login_mode", "mode": "qr"})
+        self.assertEqual(result["loginFeedback"]["stage"], "qr_ready")
+        self.assertFalse(result["loginVerified"])
+        self.assertFalse(ui.guided({"kind": "verify_login"})["loginVerified"])
+        image.getState = lambda: SimpleNamespace(contains=lambda _: False)
+        result = ui.guided({"kind": "login_mode", "mode": "qr"})
+        self.assertEqual(result["loginFeedback"]["state"], "needs_attention")
+        self.assertNotIn("stage", result["loginFeedback"])
+        self.assertEqual(self.clicked, [])
+
+    def test_qr_switch_waits_for_visible_image_after_one_click(self):
+        ui = self.auth_ui("https://www.zhipin.com/web/user/")
+        switch = node("link", "APP扫码登录")
+        image = node("image")
+        image.getAttributes = lambda: ["src:blob:https://www.zhipin.com/synthetic"]
+        self.roots = [switch]
+        def ready_after_click(n):
+            self.clicked.append(n)
+            self.roots = [node("static", "BOSS直聘APP扫码登录"), image]
+        ui.observed_click = ready_after_click
+        with patch("desktop_agent.sms_login.time.sleep"):
+            result = ui.guided({"kind": "login_mode", "mode": "qr"})
+        self.assertEqual(result["loginFeedback"]["stage"], "qr_ready")
+        self.assertEqual(self.clicked, [switch])
+
+    def test_message_label_inside_sidebar_link_verifies_recruiter_workspace(self):
+        ui = self.auth_ui("https://www.zhipin.com/web/frame/recommend")
+        label = node("static", "消息")
+        link = node("link", children=[label])
+        self.roots = [node("link", "职位管理"), node("link", "推荐牛人"), link]
+        self.assertTrue(ui.guided({"kind": "verify_login"})["loginVerified"])
+        self.assertEqual(self.clicked, [])
+        for blocker in (node("static", "安全验证"), node("entry", "手机号")):
+            self.roots.append(blocker)
+            self.assertFalse(ui.guided({"kind": "verify_login"})["loginVerified"])
+            self.roots.pop()
+        label.getState = lambda: SimpleNamespace(contains=lambda _: False)
+        self.assertFalse(ui.guided({"kind": "verify_login"})["loginVerified"])
+        self.roots[-1] = node("static", "消息")
+        self.assertFalse(ui.guided({"kind": "verify_login"})["loginVerified"])
 
     def test_guided_commands_are_strict(self):
         for value in ({"kind": "login_mode", "mode": "password"}, {"kind": "verify_login", "loginVerified": True}):

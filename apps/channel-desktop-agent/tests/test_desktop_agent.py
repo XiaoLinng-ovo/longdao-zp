@@ -340,13 +340,18 @@ class ProtocolTests(unittest.TestCase):
         session = DesktopSession(assigned, backend)
         publication = Mock()
         publication.prepare.side_effect = RuntimeError("private platform details")
-        with patch("desktop_agent.boss_form.BossFormAccessibility"), patch(
+        stderr = io.StringIO()
+        with patch("sys.stderr", stderr), patch("desktop_agent.boss_form.BossFormAccessibility"), patch(
             "desktop_agent.publication.BossPublication", return_value=publication
         ):
             request = {"id": 1, "method": "publication", "binding": assigned.copy(),
                        "command": {"kind": "prepare", "content": {}}}
             with self.assertRaises(AgentError) as caught: session.handle(request)
         self.assertEqual(caught.exception.code, "PUBLICATION_PREPARE_FAILED")
+        diagnostic = json.loads(stderr.getvalue())
+        self.assertEqual(diagnostic["errorType"], "RuntimeError")
+        self.assertTrue(diagnostic["locations"])
+        self.assertNotIn("private platform details", stderr.getvalue())
         self.assertEqual(session.state, "active")
         self.assertFalse(backend.closed)
         publication.prepare.assert_called_once_with({})

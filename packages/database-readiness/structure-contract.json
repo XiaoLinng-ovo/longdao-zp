@@ -652,6 +652,11 @@
       "version": "0130",
       "name": "0130_payment_runtime_policy.sql",
       "sha256": "05c16c0d3afe701393e7fcb0bef76ea06947998870c99f2e2d4aac0f4c8a6225"
+    },
+    {
+      "version": "0131",
+      "name": "0131_channel_publication_republish.sql",
+      "sha256": "bc60fd8ca978010485bbc8b375e987cbef7f3caacd1eb56df9f1f57996beb914"
     }
   ],
   "public": [
@@ -7296,6 +7301,15 @@
             "generated": ""
           },
           {
+            "name": "superseded_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
             "name": "updated_at",
             "type": "timestamp with time zone",
             "default": "now()",
@@ -7323,7 +7337,7 @@
             "unique": true,
             "primary": false,
             "exclusion": false,
-            "definition": " USING btree (organization_id, connection_id, job_id) WHERE (state <> ALL (ARRAY['failed'::text, 'cancelled'::text]))",
+            "definition": " USING btree (organization_id, connection_id, job_id) WHERE ((superseded_at IS NULL) AND (state <> ALL (ARRAY['failed'::text, 'cancelled'::text])))",
             "nulls_not_distinct": false
           },
           {
@@ -29560,6 +29574,15 @@
             "generated": ""
           },
           {
+            "name": "superseded_at",
+            "type": "timestamp with time zone",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": null,
+            "generated": ""
+          },
+          {
             "name": "updated_at",
             "type": "timestamp with time zone",
             "default": "now()",
@@ -29587,7 +29610,7 @@
             "unique": true,
             "primary": false,
             "exclusion": false,
-            "definition": " USING btree (organization_id, connection_id, job_id) WHERE (state <> ALL (ARRAY['failed'::text, 'cancelled'::text]))",
+            "definition": " USING btree (organization_id, connection_id, job_id) WHERE ((superseded_at IS NULL) AND (state <> ALL (ARRAY['failed'::text, 'cancelled'::text])))",
             "nulls_not_distinct": false
           },
           {

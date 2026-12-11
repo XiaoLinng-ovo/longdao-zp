@@ -150,6 +150,61 @@ describe('personal recruitment channel management', () => {
     expect(api.listPersonalConnections).toHaveBeenLastCalledWith('cursor-1')
     expect(root.querySelectorAll('tbody tr')).toHaveLength(2)
   })
+  it('explains an occupied connection without implying publication and unlocks only after a server refresh', async () => {
+    vi.useFakeTimers()
+    try {
+      api.getConnectionCapabilities.mockResolvedValue({ ...capabilities, loginEnabled: true })
+      api.listPersonalConnections.mockResolvedValue({ items: [connection({ status: 'running' })], nextCursor: null })
+      mount(); await flush()
+      expect(root.querySelector('.channel-status')?.textContent).toBe('连接占用中')
+      expect(root.textContent).toContain('并不代表正在发布岗位')
+      expect(namedButton('登录 上海招聘账号').disabled).toBe(true)
+      api.listPersonalConnections.mockRejectedValueOnce(new Error('network'))
+      await vi.advanceTimersByTimeAsync(5000); await flush()
+      expect(namedButton('登录 上海招聘账号').disabled).toBe(true)
+      api.listPersonalConnections.mockResolvedValue({ items: [connection({ status: 'needs_verification', revision: 8 })], nextCursor: null })
+      await vi.advanceTimersByTimeAsync(5000); await flush()
+      expect(root.querySelector('.channel-status')?.textContent).toBe('需在平台登录或验证')
+      expect(namedButton('登录 上海招聘账号').disabled).toBe(false)
+      expect(namedButton('修改 上海招聘账号 的备注').disabled).toBe(false)
+      const requests = api.listPersonalConnections.mock.calls.length
+      await vi.advanceTimersByTimeAsync(10000); await flush()
+      expect(api.listPersonalConnections).toHaveBeenCalledTimes(requests)
+    } finally { vi.useRealTimers() }
+  })
+  it('refreshes occupied connections across loaded pages without removing previously loaded rows', async () => {
+    vi.useFakeTimers()
+    try {
+      const first = connection({ status: 'running' })
+      const second = connection({ id: 'connection-b', label: '第二账号', status: 'running' })
+      api.listPersonalConnections.mockResolvedValueOnce({ items: [first], nextCursor: 'page-2' })
+        .mockResolvedValueOnce({ items: [second], nextCursor: null })
+      mount(); await flush()
+      button('加载更多').click(); await flush()
+      api.listPersonalConnections.mockResolvedValueOnce({ items: [{ ...first, status: 'needs_verification', revision: 8 }], nextCursor: 'page-2' })
+        .mockResolvedValueOnce({ items: [{ ...second, status: 'needs_verification', revision: 8 }], nextCursor: null })
+      await vi.advanceTimersByTimeAsync(5000); await flush()
+      expect(api.listPersonalConnections.mock.calls.slice(-2)).toEqual([[undefined], ['page-2']])
+      expect(root.querySelectorAll('tbody tr')).toHaveLength(2)
+      expect(namedButton('修改 上海招聘账号 的备注').disabled).toBe(false)
+      expect(namedButton('修改 第二账号 的备注').disabled).toBe(false)
+    } finally { vi.useRealTimers() }
+  })
+  it('does not apply an occupied connection poll after the workspace changes', async () => {
+    vi.useFakeTimers()
+    try {
+      api.listPersonalConnections.mockResolvedValueOnce({ items: [connection({ status: 'running' })], nextCursor: null })
+      mount(); await flush()
+      const pending = deferred<{ items: ChannelConnectionRecord[]; nextCursor: null }>()
+      api.listPersonalConnections.mockReturnValueOnce(pending.promise)
+      await vi.advanceTimersByTimeAsync(5000); await flush()
+      api.listPersonalConnections.mockResolvedValueOnce({ items: [connection({ id: 'new', label: '新工作区账号' })], nextCursor: null })
+      authSession.user!.workspaceId = 'workspace-b'; await flush()
+      pending.resolve({ items: [connection({ status: 'needs_verification' })], nextCursor: null }); await flush()
+      expect(root.textContent).toContain('新工作区账号')
+      expect(root.textContent).not.toContain('上海招聘账号')
+    } finally { vi.useRealTimers() }
+  })
   it('does not present saved browser data as a verified platform login', async () => {
     api.listPersonalConnections.mockResolvedValue({ items: [connection({ status: 'session_saved' })], nextCursor: null })
     mount(); await flush()

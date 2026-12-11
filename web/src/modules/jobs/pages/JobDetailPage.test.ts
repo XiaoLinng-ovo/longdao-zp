@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, nextTick, type App } from 'vue'
-import { createMemoryHistory, createRouter } from 'vue-router'
+import { createApp, h, nextTick, type App } from 'vue'
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import JobDetailPage from './JobDetailPage.vue'
 import { generateJobSpec, generateJobDescription, type ApiJob, getJob, updateJob, jobAction, listActiveAiSkills, listJobDescriptionVersions, listJobSpecVersions } from '../api'
 import { apiClient } from '../../../shared/api'
@@ -21,11 +21,16 @@ let app: App | undefined
 let root: HTMLDivElement
 async function flush() { for (let i = 0; i < 16; i++) { await Promise.resolve(); await nextTick() } }
 async function mount() {
-  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/jobs/:id', component: { template: '<div />' } }] })
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/jobs', name: 'jobs', component: { template: '<div>岗位管理</div>' } },
+    { path: '/jobs/:id', name: 'job-detail', component: JobDetailPage },
+    { path: '/jobs/:id/channel-publication', component: { template: '<div>渠道岗位发布</div>' } },
+  ] })
   await router.push('/jobs/new-job?recruitmentRequestId=legacy-query-must-be-ignored')
   root = document.createElement('div'); document.body.appendChild(root)
-  app = createApp(JobDetailPage); app.use(router); app.mount(root)
+  app = createApp({ render: () => h(RouterView) }); app.use(router); app.mount(root)
   await flush()
+  return router
 }
 function publishButton() { return [...root.querySelectorAll<HTMLButtonElement>('.actions-panel button')].find(button => button.textContent?.trim() === '发布')! }
 beforeEach(() => {
@@ -38,6 +43,27 @@ beforeEach(() => {
   vi.mocked(loadDepartments).mockResolvedValue([])
 })
 afterEach(() => { app?.unmount(); app = undefined; root?.remove(); vi.resetAllMocks() })
+
+describe('岗位详情返回列表', () => {
+  const click = (label: string) => [...root.querySelectorAll<HTMLElement>('a, button')].find(item => item.textContent?.trim() === label)!.click()
+
+  it('从渠道发布返回详情后，返回列表不会回到发布页', async () => {
+    const router = await mount()
+    click('渠道发布'); await flush()
+    expect(router.currentRoute.value.path).toBe('/jobs/new-job/channel-publication')
+    await router.push('/jobs/new-job'); await flush()
+    click('返回列表'); await flush()
+    expect(router.currentRoute.value.name).toBe('jobs')
+    expect(root.textContent).toContain('岗位管理')
+    expect(jobAction).not.toHaveBeenCalled()
+  })
+
+  it('直接打开岗位详情时也能返回岗位列表', async () => {
+    const router = await mount()
+    click('返回列表'); await flush()
+    expect(router.currentRoute.value.path).toBe('/jobs')
+  })
+})
 
 describe('独立岗位详情与发布', () => {
   it('无关联岗位可以发布，不从 URL 引入需求关联也不读取需求接口', async () => {

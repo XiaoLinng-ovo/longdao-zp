@@ -16,6 +16,9 @@ function fixture(claim = true, updated = true) {
   const client = {
     async query(sql: string, values?: readonly unknown[]) {
       calls.push({ sql, ...(values ? { values } : {}) })
+      if (sql.startsWith('SELECT status,revision')) return { rows: [{ status: 'ready_idle', revision: 1, credentialRevision: 1, credentialEnvelope: envelope }] }
+      if (sql.startsWith('SELECT n AS slot')) return { rows: [{ slot: 1 }] }
+      if (sql.startsWith('INSERT INTO public.channel_login_runtime_claims')) return { rows: [{ expiresAt: new Date('2026-12-11T12:00:00Z') }] }
       if (sql.startsWith('DELETE')) return { rows: claim ? [{ connection_revision: 2 }] : [] }
       if (sql.startsWith('UPDATE') || sql.startsWith('SELECT id')) return { rows: updated ? [{ id: scope.connectionId }] : [] }
       return { rows: [] }
@@ -31,8 +34,8 @@ test('verified profile saves ready_idle and verification time without enabling a
   await f.store.finish(scope, 'session', 'runtime', envelope, true)
   const update = f.calls.find(call => call.sql.startsWith('UPDATE'))!
   assert.equal(update.values?.[6], true)
-  assert.ok(update.sql.includes("WHEN $7::boolean THEN 'ready_idle'"))
-  assert.ok(update.sql.includes('last_verified_at=CASE WHEN $7::boolean THEN clock_timestamp() ELSE NULL END'))
+  assert.ok(update.sql.includes("THEN 'ready_idle'"))
+  assert.ok(update.sql.includes('last_verified_at=CASE WHEN $7::boolean THEN clock_timestamp()'))
   assert.match(update.sql, /automation_enabled=false/)
   assert.ok(update.sql.includes("revision=$4 AND status='running'"))
   assert.equal(f.calls.at(-1)?.sql, 'COMMIT')
@@ -47,6 +50,23 @@ test('manual save and close never promote an unverified profile', async () => {
     assert.match(update.sql, /ELSE 'needs_verification' END/)
     assert.match(update.sql, /IS NULL THEN 'login_required'/)
   }
+})
+test('opening a login window preserves prior verification without enabling automation', async () => {
+  const f = fixture()
+  const reservation = await f.store.acquire(scope, 1, 'session', 'runtime', 1)
+  const update = f.calls.find(call => call.sql.startsWith('UPDATE'))!
+  assert.doesNotMatch(update.sql, /last_verified_at/)
+  assert.match(update.sql, /automation_enabled=false/)
+  assert.deepEqual(reservation.credentialEnvelope, envelope)
+})
+test('closing without replacing credentials retains last verification but an unverified replacement clears it', async () => {
+  const f = fixture()
+  await f.store.finish(scope, 'session', 'runtime', null)
+  const update = f.calls.find(call => call.sql.startsWith('UPDATE'))!
+  assert.equal(update.values?.[5], null)
+  assert.equal(update.values?.[6], false)
+  assert.ok(update.sql.includes('$6::jsonb IS NULL AND last_verified_at IS NOT NULL'))
+  assert.ok(update.sql.includes('WHEN $6::jsonb IS NULL THEN last_verified_at ELSE NULL END'))
 })
 test('idempotent save retry requires the exact snapshot and verification outcome', async () => {
   for (const verified of [true, false]) {

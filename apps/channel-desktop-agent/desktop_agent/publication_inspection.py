@@ -25,8 +25,8 @@ class BossPublicationInspection(BossAccessibility):
                 if len(states) != 1:
                     return 'unknown', []
                 state = states.pop()
-                return {'开放中': 'published', '审核中': 'pending_review', '审核未通过': 'failed',
-                        '已关闭': 'unknown', '待开放': 'unknown'}[state], ['同名职位行状态：' + state]
+                # A row status is evidence about a candidate, not this submission.
+                return 'unknown', ['同名候选职位行状态：' + state]
             if node.getRoleName() in ('document web', 'document frame'):
                 break
             node = node.parent
@@ -36,11 +36,6 @@ class BossPublicationInspection(BossAccessibility):
         super().check()
         if time.monotonic() >= getattr(self, '_inspection_deadline', float('inf')):
             raise PublicationPause('平台核对等待超时，请稍后重新核对；未执行发布。')
-
-    def trusted_document(self, doc):
-        # This long-lived process may still cache the restored tab's about:blank URI.
-        doc.clear_cache()
-        return super().trusted_document(doc)
 
     def inspect(self, title):
         if not isinstance(title, str) or not title.strip() or len(title) > 100 or any(ord(c) < 32 for c in title):
@@ -126,13 +121,10 @@ class BossPublicationInspection(BossAccessibility):
                 signature = (empty, len(matches), tuple(labels))
                 if not loading and signature == previous and (empty or matches):
                     if empty and not matches:
-                        return {'state': 'not_found', 'conclusion': 'failed', 'title': title, 'reason': '按本次平台核对规则判定发布失败：BOSS 职位管理的全部状态中搜索该岗位返回暂无数据。此结论不是历史提交失败回执。',
+                        return {'state': 'not_found', 'conclusion': 'unknown', 'title': title, 'reason': '本次名称查询未查到职位；可能尚未同步或搜索条件不匹配，不能据此判定本次提交失败。请勿重复发布。',
                                 'evidence': ['职位管理', '全部', '搜索职位名称：' + title, '暂无数据']}
                     conclusion, evidence = self.row_conclusion(matches)
-                    reason = {'published': '当前唯一同名职位显示开放中，平台核对结论为发布成功。',
-                              'pending_review': '当前唯一同名职位显示审核中，平台核对结论为审核中。',
-                              'failed': '当前唯一同名职位显示审核未通过，平台核对结论为发布失败。',
-                              'unknown': '查到同名职位，但无法唯一确认职位行状态，请在动态平台画面中核对。'}[conclusion]
+                    reason = '仅查到同名候选职位，尚未关联本次提交。即使薪资等字段一致，也可能是历史职位；不能据此判定本次发布结果。'
                     return {'state': 'candidates_found', 'conclusion': conclusion, 'title': title,
                             'reason': reason + ' 同名查询结论不回写原提交审计记录。',
                             'evidence': ['职位管理', '全部', '搜索职位名称：' + title, '同名结果：' + str(len(matches))] + evidence}

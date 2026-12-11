@@ -64,6 +64,14 @@ class BossPublication:
         self.consumed = False
         self.content = None
 
+    def trace(self, stage, **detail):
+        try:
+            callback = getattr(self.ui, "publication_trace", None)
+            if callback:
+                callback(stage, **detail)
+        except Exception:
+            pass
+
     def invalidate(self):
         self.pending = None
 
@@ -82,10 +90,14 @@ class BossPublication:
         if self.consumed:
             raise AgentError("PUBLICATION_ALREADY_SUBMITTED")
         self.invalidate()
+        self.trace("prepare_started")
         try:
             content = validate_content(content)
+            self.trace("prepare_validated")
             self.guard()
+            self.trace("prepare_origin_checked")
             self.ui.open_publication()
+            self.trace("prepare_form_opened")
             self.guard()
             original_identity = self.ui.identity()
             self.ui.select("招聘类型", RECRUITMENT[content["recruitmentType"]])
@@ -137,26 +149,41 @@ class BossPublication:
             self.pending = (proof, actual, self.clock() + 120)
             return {"state": "awaiting_confirmation", "digest": proof, "snapshot": snapshot}
         except PublicationPause as error:
+            self.trace("prepare_paused")
             return {"state": "needs_attention", "reason": error.reason}
 
     def submit(self, proof):
+        self.trace("submit_received")
         pending = self.pending
         self.pending = None
         if self.consumed or not pending or proof != pending[0] or self.clock() >= pending[2]:
+            self.trace("confirmation_rejected")
             raise AgentError("PUBLICATION_CONFIRMATION_STALE")
         # Compare fresh platform state, not only the earlier screenshot or submitted draft.
         try:
+            self.trace("readback_started")
             if self.readback() != pending[1]:
+                self.trace("readback_changed")
                 return {"state": "needs_attention", "reason": "账号、公司或表单已变化，请重新填表并确认"}
             self.ui.assert_submit_ready()
+            self.trace("readiness_passed")
         except PublicationPause as error:
+            self.trace("readiness_blocked", errorType=type(error).__name__)
             return {"state": "needs_attention", "reason": error.reason}
         self.consumed = True
+        stage = 'click'
         try:
+            self.trace("before_click")
             self.ui.submit_once()
+            stage = 'receipt'
+            self.trace("after_click")
             result = self.ui.result()
             if result not in ("submitted", "pending_review", "published"):
                 result = "unknown"
-            return {"state": result, "reason": "提交结果待核对，请勿重复发布" if result == "unknown" else "平台已返回发布结果"}
-        except Exception:
-            return {"state": "unknown", "reason": "提交结果待核对，请勿重复发布"}
+            self.trace("result", outcome=result)
+            return {"state": result, "reason": "发布动作调用已返回，但不能据此确认平台接收；等待后未识别到本次成功或审核回执，请查看原窗口，勿重复发布" if result == "unknown" else "平台已返回发布结果"}
+        except Exception as error:
+            self.trace("exception", phase=stage, errorType=type(error).__name__)
+            return {"state": "unknown", "reason": (
+                "发布点击结果不确定，不能安全重试；请查看原窗口，勿重复发布" if stage == 'click' else
+                "发布点击后读取平台回执中断，结果不确定；请查看原窗口，勿重复发布")}

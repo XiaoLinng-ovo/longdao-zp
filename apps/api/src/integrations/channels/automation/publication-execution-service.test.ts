@@ -82,6 +82,26 @@ test('unsupported or empty experience is blocked before starting or preparing th
   }
 })
 
+test('republishing forwards explicit checked task revision and rejects malformed confirmation before starting', async () => {
+  const f = fixture()
+  const input = { connectionId, expectedRevision: 3, expectedSourceHash: source.hash, connectionRevision: 1 }
+  const create = f.store.create.bind(f.store)
+  let received: unknown
+  f.store.create = async (...args: unknown[]) => { received = args; return create() }
+  for (const previous of [null, {}, { id: randomUUID(), revision: 1, platformChecked: false },
+    { id: 'invalid', revision: 1, platformChecked: true }, { id: randomUUID(), revision: 0, platformChecked: true },
+    { id: randomUUID(), revision: 1, platformChecked: true, extra: true }]) {
+    await assert.rejects(f.service.start(source, { ...input, previous }), { code: 'CHANNEL_PUBLICATION_INPUT_INVALID' })
+  }
+  assert.equal(f.starts, 0)
+  assert.equal(received, undefined)
+  const previous = { id: randomUUID(), revision: 4, platformChecked: true }
+  await f.service.start(source, { ...input, previous })
+  assert.deepEqual(received, [source.jobId, connectionId, 3, source.hash, 1, previous])
+  assert.equal(f.starts, 1)
+  assert.equal(f.published, 0)
+})
+
 test('start opens one isolated login and prepare produces an actual snapshot without publishing', async () => {
   const f = fixture(), { execution } = await f.start()
   assert.equal(execution.state, 'waiting_login'); assert.equal(execution.sessionId, sessionId)
@@ -98,11 +118,19 @@ test('confirmed submission commits intent first and duplicate confirmations cann
 })
 test('transport failure becomes a durable unknown result, never a retryable failed start', async () => {
   const f = fixture(), { execution } = await f.start(), prepared = await f.service.prepare(source, execution.id, execution.revision)
+  const trace: unknown[][] = []
+  const info = console.info
+  console.info = (...args: unknown[]) => { trace.push(args) }
+  try {
   f.failPublication()
   const result = await f.service.confirm(source, prepared.id, prepared.revision, digest)
   assert.equal(result.state, 'unknown'); assert.equal(f.published, 1)
+  assert.equal(result.reason, '发布执行器返回异常，平台是否接收无法确认；请查看原窗口，勿重复发布')
+  assert.deepEqual(trace.map(args => JSON.parse(String(args[0]).replace(/^\[channel-publication-confirm\] /u, '')).stage),
+    ['received', 'intent_saved', 'desktop_error', 'result_saved'])
   await assert.rejects(f.service.confirm(source, prepared.id, result.revision, digest))
   await assert.rejects(f.start())
+  } finally { console.info = info }
 })
 test('source changes, incomplete source and stale drafts reject without an external publish', async () => {
   const f = fixture(), { execution } = await f.start()

@@ -154,6 +154,9 @@ def main():
         try:
             print(json.dumps(run_smoke(LinuxDesktop)))
             return 0
+        except AgentError as error:
+            print(json.dumps({"offlineDesktopPassed": False, "code": error.code, "authenticated": False}))
+            return 1
         except Exception:
             print('{"offlineDesktopPassed":false,"code":"DESKTOP_OFFLINE_SMOKE_FAILED","authenticated":false}')
             return 1

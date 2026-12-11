@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import type { ChannelPublicationExecution, ChannelPublicationExecutionState, ChannelPublicationSnapshot } from '@smartrecruit-pro/contracts'
+import { CHANNEL_PUBLICATION_REPUBLISHABLE_STATES, type ChannelPublicationExecution, type ChannelPublicationExecutionState,
+  type ChannelPublicationRepublishConfirmation, type ChannelPublicationSnapshot } from '@smartrecruit-pro/contracts'
 import { organizationSchemaName } from '../../../db/tenant-context.js'
 import type { RepositoryPool } from '../../../recruiting/repositories/types.js'
 import { ChannelLoginError } from './login-store.js'
@@ -7,7 +8,8 @@ import { normalizeChannelScope } from './scope.js'
 
 const columns = `e.id,e.connection_id AS "connectionId",e.job_id AS "jobId",e.draft_revision AS "draftRevision",
  e.source_hash AS "sourceHash",e.session_id AS "sessionId",e.state,e.revision,e.snapshot,
- e.confirmation_digest AS "confirmationDigest",e.confirmation_expires_at AS "confirmationExpiresAt",e.reason,e.updated_at AS "updatedAt"`
+ e.confirmation_digest AS "confirmationDigest",e.confirmation_expires_at AS "confirmationExpiresAt",e.reason,e.updated_at AS "updatedAt",
+ e.superseded_at AS "supersededAt"`
 const conflict = () => new ChannelLoginError(409, 'CHANNEL_PUBLICATION_EXECUTION_CONFLICT', '发布任务已变化或结果待核对，请刷新，勿重复发布')
 export interface ExecutionPatch {
   state: ChannelPublicationExecutionState; sessionId?: string; snapshot?: ChannelPublicationSnapshot
@@ -27,7 +29,8 @@ export class ChannelPublicationExecutionStore {
   async list(jobId: string): Promise<ChannelPublicationExecution[]> {
     return (await this.pool.query<ChannelPublicationExecution>(`SELECT ${columns} FROM ${this.schema}.channel_publication_executions e
      WHERE e.organization_id=$1 AND e.owner_user_id=$2 AND e.job_id=$3 AND ${this.allowed}
-     ORDER BY e.created_at DESC LIMIT 100`, [this.organizationId, this.ownerUserId, jobId])).rows
+     ORDER BY (e.superseded_at IS NULL AND e.state NOT IN ('failed','cancelled')) DESC,e.created_at DESC,e.id DESC LIMIT 100`,
+    [this.organizationId, this.ownerUserId, jobId])).rows
   }
   async get(jobId: string, id: string): Promise<ChannelPublicationExecution> {
     const result = await this.pool.query<ChannelPublicationExecution>(`SELECT ${columns} FROM ${this.schema}.channel_publication_executions e
@@ -45,18 +48,38 @@ export class ChannelPublicationExecutionStore {
     [this.organizationId, this.ownerUserId, connectionId])
     return !!result.rows[0]
   }
-  async create(jobId: string, connectionId: string, draftRevision: number, sourceHash: string, connectionRevision: number): Promise<ChannelPublicationExecution> {
+  async create(jobId: string, connectionId: string, draftRevision: number, sourceHash: string, connectionRevision: number,
+    previous?: ChannelPublicationRepublishConfirmation): Promise<ChannelPublicationExecution> {
+    const client = previous ? await this.pool.connect() : undefined
+    let broken = false
     try {
-      const result = await this.pool.query<ChannelPublicationExecution>(`INSERT INTO ${this.schema}.channel_publication_executions AS e
+      if (client && previous) {
+        if (previous.platformChecked !== true) throw conflict()
+        await client.query('BEGIN')
+        const superseded = await client.query(`UPDATE ${this.schema}.channel_publication_executions e SET
+         superseded_at=clock_timestamp(),revision=revision+1
+         WHERE e.organization_id=$1 AND e.owner_user_id=$2 AND e.job_id=$3 AND e.connection_id=$4
+         AND e.id=$5 AND e.revision=$6 AND e.superseded_at IS NULL AND e.state=ANY($7::text[]) AND ${this.allowed} RETURNING e.id`,
+        [this.organizationId, this.ownerUserId, jobId, connectionId, previous.id, previous.revision, CHANNEL_PUBLICATION_REPUBLISHABLE_STATES])
+        if (superseded.rows.length !== 1) throw conflict()
+      }
+      const result = await (client ?? this.pool).query<ChannelPublicationExecution>(`INSERT INTO ${this.schema}.channel_publication_executions AS e
        (organization_id,owner_user_id,connection_id,job_id,draft_revision,source_hash)
        SELECT $1,$2,c.id,d.job_id,d.revision,d.source_hash FROM ${this.schema}.channel_browser_connections c
        JOIN ${this.schema}.channel_publication_drafts d ON d.organization_id=c.organization_id AND d.owner_user_id=c.owner_user_id AND d.connection_id=c.id
        WHERE c.organization_id=$1 AND c.owner_user_id=$2 AND c.id=$4 AND c.provider='boss' AND c.status NOT IN ('disabled','running')
-       AND c.revision=$7 AND d.job_id=$3 AND d.revision=$5 AND d.source_hash=$6 AND ${this.allowed} RETURNING ${columns}`,
+       AND c.revision=$7 AND d.job_id=$3 AND d.revision=$5 AND d.source_hash=$6 AND ${this.allowed}
+       AND NOT EXISTS(SELECT 1 FROM public.channel_login_runtime_claims r WHERE r.organization_id=$1 AND r.owner_user_id=$2 AND r.connection_id=c.id)
+       RETURNING ${columns}`,
       [this.organizationId, this.ownerUserId, jobId, connectionId, draftRevision, sourceHash, connectionRevision])
       if (!result.rows[0]) throw conflict()
+      await client?.query('COMMIT')
       return result.rows[0]
-    } catch (error) { if ((error as { code?: string }).code === '23505') throw conflict(); throw error }
+    } catch (error) {
+      if (client) try { await client.query('ROLLBACK') } catch { broken = true }
+      if ((error as { code?: string }).code === '23505') throw conflict()
+      throw error
+    } finally { client?.release(broken) }
   }
   async transition(jobId: string, id: string, revision: number, from: ChannelPublicationExecutionState[], patch: ExecutionPatch,
     confirmDigest?: string): Promise<ChannelPublicationExecution> {
@@ -66,7 +89,7 @@ export class ChannelPublicationExecutionStore {
      confirmation_digest=$9,confirmation_expires_at=CASE WHEN $9::text IS NULL THEN NULL ELSE clock_timestamp()+interval '120 seconds' END,
      reason=$10,updated_at=clock_timestamp()
      WHERE e.organization_id=$1 AND e.owner_user_id=$2 AND e.job_id=$3 AND e.id=$4 AND e.revision=$5
-     AND e.state=ANY($11::text[]) AND ${this.allowed}
+     AND e.state=ANY($11::text[]) AND e.superseded_at IS NULL AND ${this.allowed}
      AND ($12::boolean=false OR (e.confirmation_digest=$13 AND e.confirmation_expires_at>clock_timestamp()
        AND EXISTS(SELECT 1 FROM ${this.schema}.channel_publication_drafts d
         WHERE d.organization_id=$1 AND d.owner_user_id=$2 AND d.job_id=$3 AND d.connection_id=e.connection_id

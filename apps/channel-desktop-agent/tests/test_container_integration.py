@@ -68,7 +68,17 @@ class ContainerPeer:
 
     def frame(self):
         from PIL import Image
-        frame = self.value("view")
+        # A newly launched offline desktop may report an unusable initial frame.
+        # Allow a bounded startup wait; never ignore another protocol error.
+        deadline = time.monotonic() + 15
+        while True:
+            result = self.request("view")
+            if result.get("ok") is True:
+                frame = result["value"]
+                break
+            if result.get("code") != "DESKTOP_FRAME_NOT_READY" or time.monotonic() >= deadline:
+                raise AssertionError("Container view failed: " + str(result.get("code")))
+            time.sleep(0.25)
         image = Image.open(io.BytesIO(base64.b64decode(frame["frame"]["image"].split(",", 1)[1])))
         return frame, image.convert("RGB")
 

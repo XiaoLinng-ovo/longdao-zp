@@ -1,4 +1,4 @@
-import type { ChannelLoginView, ChannelPublicationDraft, ChannelPublicationExecution, ChannelPublicationWorkspace, SaveChannelPublicationDraft } from '@smartrecruit-pro/contracts'
+import type { ChannelLoginView, ChannelPublicationDraft, ChannelPublicationExecution, ChannelPublicationWorkspace, ChannelPublicationRepublishConfirmation, SaveChannelPublicationDraft } from '@smartrecruit-pro/contracts'
 import { apiClient } from '../../shared/api'
 import type { ChannelPublicationInspection, ChannelPublicationInspectionSession } from '@smartrecruit-pro/contracts'
 
@@ -15,7 +15,7 @@ export async function getPublicationWorkspace(jobId: string): Promise<ChannelPub
 export async function savePublicationDraft(jobId: string, input: SaveChannelPublicationDraft): Promise<ChannelPublicationDraft> {
   return (await apiClient.postJson<ChannelPublicationDraft>(path(jobId), input)).data
 }
-export async function startPublicationExecution(jobId: string, input: { connectionId: string; connectionRevision: number; expectedRevision: number; expectedSourceHash: string }): Promise<{ execution: ChannelPublicationExecution; login: ChannelLoginView }> {
+export async function startPublicationExecution(jobId: string, input: { connectionId: string; connectionRevision: number; expectedRevision: number; expectedSourceHash: string; previous?: ChannelPublicationRepublishConfirmation }): Promise<{ execution: ChannelPublicationExecution; login: ChannelLoginView }> {
   return (await apiClient.postJson<{ execution: ChannelPublicationExecution; login: ChannelLoginView }>(`${path(jobId)}/executions`, input)).data
 }
 export async function getPublicationExecution(jobId: string, id: string): Promise<ChannelPublicationExecution> {

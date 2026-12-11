@@ -5,7 +5,7 @@ export interface RepositoryQueryExecutor {
 }
 
 export interface RepositoryClient extends RepositoryQueryExecutor {
-  release(): void
+  release(error?: Error | boolean): void
 }
 
 export interface RepositoryPool extends RepositoryQueryExecutor {

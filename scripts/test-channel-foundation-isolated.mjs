@@ -296,6 +296,27 @@ try {
   assert.equal((await pool.query('SELECT count(*)::int AS count FROM public.channel_publication_executions')).rows[0].count, 0)
   console.log('PASS durable execution/confirmation concurrency, tenant and revoked-member isolation, expiry, draft fencing and crash/unknown replay prevention; no platform requests')
 
+  const previous = { id: execution.id, revision: execution.revision, platformChecked: true }
+  await assert.rejects(executions.create(jobA, connectionA.id, 4, 'a'.repeat(64), nextRevision, { ...previous, revision: previous.revision + 1 }), { code: 'CHANNEL_PUBLICATION_EXECUTION_CONFLICT' })
+  await assert.rejects(executions.create(jobA, connectionA.id, 4, 'a'.repeat(64), nextRevision + 1, previous), { code: 'CHANNEL_PUBLICATION_EXECUTION_CONFLICT' })
+  assert.equal((await executions.get(jobA, execution.id)).supersededAt, null, 'failed insert must roll back supersession')
+  const retries = await Promise.allSettled(Array.from({ length: 8 }, () => executions.create(jobA, connectionA.id, 4, 'a'.repeat(64), nextRevision, previous)))
+  assert.equal(retries.filter(item => item.status === 'fulfilled').length, 1)
+  let retry = retries.find(item => item.status === 'fulfilled').value
+  const old = await executions.get(jobA, execution.id)
+  assert.equal(old.state, 'unknown'); assert.ok(old.supersededAt)
+  assert.deepEqual(old.snapshot, platformSnapshot)
+  assert.equal((await executions.list(jobA))[0].id, retry.id)
+  await assert.rejects(executions.transition(jobA, old.id, old.revision, ['unknown'], { state: 'failed' }), { code: 'CHANNEL_PUBLICATION_EXECUTION_CONFLICT' })
+  await assert.rejects(executions.create(jobA, connectionA.id, 4, 'a'.repeat(64), nextRevision, { id: retry.id, revision: retry.revision, platformChecked: true }), { code: 'CHANNEL_PUBLICATION_EXECUTION_CONFLICT' })
+  for (const state of ['submitted', 'pending_review', 'published']) {
+    await pool.query(`UPDATE ${a.schema}.channel_publication_executions SET state=$2 WHERE id=$1`, [retry.id, state])
+    const attempt = await executions.create(jobA, connectionA.id, 4, 'a'.repeat(64), nextRevision, { id: retry.id, revision: retry.revision, platformChecked: true })
+    assert.equal((await executions.get(jobA, retry.id)).state, state)
+    retry = attempt
+  }
+  console.log('PASS explicit republish preserves outcomes, rolls back failed starts, rejects stale/active tasks and fences eight concurrent replacements; no platform requests')
+
   await pool.query(`INSERT INTO ${a.schema}.channel_browser_connections(organization_id,owner_user_id,provider,label)
     SELECT $1,$2,'boss','synthetic-'||n FROM generate_series(1,1000) n`, [a.organizationId, a.ownerUserId])
   assert.equal((await pool.query(`SELECT count(*)::int AS count FROM ${a.schema}.channel_browser_connections`)).rows[0].count, 1002)

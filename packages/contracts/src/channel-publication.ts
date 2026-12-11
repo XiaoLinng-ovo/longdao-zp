@@ -71,6 +71,12 @@ export interface ChannelPublicationWorkspace {
 
 export type ChannelPublicationExecutionState = 'opening' | 'waiting_login' | 'needs_attention' | 'awaiting_confirmation'
   | 'submitting' | 'submitted' | 'pending_review' | 'published' | 'unknown' | 'failed' | 'cancelled'
+export const CHANNEL_PUBLICATION_REPUBLISHABLE_STATES: readonly ChannelPublicationExecutionState[] = ['submitted', 'pending_review', 'published', 'unknown']
+export interface ChannelPublicationRepublishConfirmation {
+  id: string
+  revision: number
+  platformChecked: true
+}
 export interface ChannelPublicationSnapshot {
   identity: Record<string, string>
   fields: Record<string, string>
@@ -91,6 +97,7 @@ export interface ChannelPublicationExecution {
   confirmationExpiresAt: string | null
   reason: string
   updatedAt: string
+  supersededAt?: string | null
 }
 
 export interface ChannelPublicationInspection {

@@ -39,7 +39,7 @@ class InspectionTests(unittest.TestCase):
     def test_all_status_empty_search_is_evidence_not_a_failure_verdict(self):
         result = self.inspect()
         self.assertEqual(result['state'], 'not_found')
-        self.assertEqual(result['conclusion'], 'failed')
+        self.assertEqual(result['conclusion'], 'unknown')
         self.assertIn('全部', result['evidence'])
         self.assertIn('暂无数据', result['evidence'])
         self.ui.fill.assert_called_once_with('搜索职位名称', 'JAVA工程师')
@@ -52,15 +52,16 @@ class InspectionTests(unittest.TestCase):
         self.assertEqual(self.inspect()['conclusion'], 'unknown')
 
     def test_status_is_taken_from_one_bounded_row_not_navigation_tabs(self):
-        for status, expected in [('开放中', 'published'), ('审核中', 'pending_review'), ('审核未通过', 'failed'), ('已关闭', 'unknown')]:
+        for status in ('开放中', '审核中', '审核未通过', '已关闭'):
             title = self.label('JAVA工程师')
             row = SimpleNamespace(parent=None, getAttributes=lambda: [], getRoleName=lambda: 'list item')
             title.parent = row
             self.ui.walk = Mock(return_value=[title, self.label(status)])
             self.ui.nodes.return_value = [self.label('开放中'), self.label('审核未通过'), title, self.label(status)]
             result = self.inspect()
-            self.assertEqual(result['conclusion'], expected)
-            self.assertIn('同名职位行状态：' + status, result['evidence'])
+            self.assertEqual(result['conclusion'], 'unknown')
+            self.assertIn('同名候选职位行状态：' + status, result['evidence'])
+            self.assertNotIn('发布成功', result['reason'])
 
     def test_multiple_titles_and_conflicting_row_states_are_unknown(self):
         title = self.label('JAVA工程师')

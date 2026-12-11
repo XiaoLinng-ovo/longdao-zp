@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from desktop_agent.accessibility import BossAccessibility, control_name
 from desktop_agent.publication import PublicationPause
@@ -72,6 +72,41 @@ class AccessibilityTests(unittest.TestCase):
         with patch("desktop_agent.accessibility.time.sleep"):
             ui.click(node)
         self.assertEqual(performed, [0])
+
+    def test_publication_action_is_traced_once_without_inferred_success(self):
+        for accepted in (True, False):
+            ui = self.ui([])
+            ui.document = lambda: None
+            events, calls = [], []
+            ui.diagnostics = lambda stage, **detail: events.append((stage, detail))
+            node = Node("push button", "publish")
+            node.queryAction = lambda: SimpleNamespace(nActions=1, getName=lambda i: "click",
+                doAction=lambda i: calls.append(i) or accepted)
+            ui.publish_button = lambda: node
+            ui._publication_click = True
+            with patch("desktop_agent.accessibility.time.sleep"):
+                if accepted:
+                    ui.click(node)
+                else:
+                    with self.assertRaises(PublicationPause):
+                        ui.click(node)
+            self.assertEqual(calls, [0])
+            self.assertEqual(events[-1], ("action_returned", {"accepted": accepted}))
+            self.assertTrue(ui._publication_click)
+
+    def test_evidence_captures_button_bounds_but_excludes_editable_feedback(self):
+        button = Node("push button", "发布")
+        button.getAttributes = lambda: ["class:btn-v2 btn-sure-v2"]
+        button.queryComponent = lambda: SimpleNamespace(getExtents=lambda coords: SimpleNamespace(x=10, y=900, width=100, height=40))
+        feedback = Node("alert", children=[Node("static", "validation message"), Node("entry", "private job description")])
+        feedback.getAttributes = lambda: []
+        ui = self.ui([button, feedback])
+        ui.a.DESKTOP_COORDS = 0
+        evidence = ui.publication_evidence()
+        self.assertEqual(evidence["publishButtons"][0]["bounds"]["y"], 900)
+        self.assertTrue(evidence["publishButtons"][0]["enabled"])
+        self.assertEqual(evidence["feedback"], [{"role": "alert", "text": ["validation message"]}])
+        self.assertNotIn("private job description", str(evidence))
 
     def test_empty_initial_accessibility_tree_is_waited_for_without_clicking(self):
         ui = self.ui([])
@@ -159,6 +194,7 @@ class AccessibilityTests(unittest.TestCase):
                              ("https://www.zhipin.com.evil.invalid/", False), ("https://evil.invalid/?www.zhipin.com", False),
                              ("file:///tmp/form.html", False), ("https://www.zhipin.com:444/", False)):
             ui = object.__new__(BossAccessibility)
+            ui.check = lambda: None
             doc = SimpleNamespace(queryDocument=lambda: SimpleNamespace(getAttributeValue=lambda _: url))
             ui.document_node = lambda: doc
             if allowed:
@@ -166,6 +202,34 @@ class AccessibilityTests(unittest.TestCase):
             else:
                 with self.assertRaises(PublicationPause):
                     BossAccessibility.document(ui)
+
+    def test_trusted_document_refreshes_accessibility_cache_before_reading_uri(self):
+        ui = object.__new__(BossAccessibility)
+        ui.check = lambda: None
+        state = {"uri": "about:blank"}
+        refreshes = 0
+
+        def clear_cache():
+            nonlocal refreshes
+            refreshes += 1
+            if refreshes == 2:
+                state["uri"] = "https://www.zhipin.com/web/boss/"
+
+        doc = SimpleNamespace(clear_cache=clear_cache,
+                              queryDocument=lambda: SimpleNamespace(getAttributeValue=lambda _: state["uri"]))
+        with patch("desktop_agent.accessibility.time.sleep"):
+            self.assertIs(ui.trusted_document(doc), doc)
+        self.assertEqual(refreshes, 2)
+
+    def test_persistent_blank_document_times_out_without_trusting_it(self):
+        ui = object.__new__(BossAccessibility)
+        ui.check = lambda: None
+        doc = SimpleNamespace(clear_cache=lambda: None,
+                              queryDocument=lambda: SimpleNamespace(getAttributeValue=lambda _: "about:blank"))
+        with patch("desktop_agent.accessibility.time.monotonic", side_effect=(0, 6)), \
+                patch("desktop_agent.accessibility.time.sleep"):
+            with self.assertRaises(PublicationPause):
+                ui.trusted_document(doc)
 
     def test_duplicate_control_labels_fail_instead_of_selecting_first(self):
         ui = self.ui([Node("push button", "发布"), Node("push button", "发布")])
@@ -214,3 +278,26 @@ class AccessibilityTests(unittest.TestCase):
         ui = self.ui([Node("push button", "发布"), Node("status bar", children=[Node("static", "发布成功")])])
         with self.assertRaises(PublicationPause):
             ui.assert_submit_ready()
+
+    def test_offscreen_receipt_is_currently_not_detected(self):
+        receipt = Node("status bar", children=[Node("static", "发布成功")])
+        receipt.getState = lambda: SimpleNamespace(contains=lambda state: state == "visible")
+        self.assertIsNone(self.ui([receipt]).result_marker())
+
+    def test_inline_validation_is_not_a_success_receipt(self):
+        error = Node("section", children=[Node("static", "请选择职位类型")])
+        self.assertIsNone(self.ui([error]).result_marker())
+
+    def test_delayed_receipt_is_read_without_repeating_submit(self):
+        ui = self.ui([])
+        ui.result_marker = Mock(side_effect=[None] * 15 + ['submitted'])
+        with patch('desktop_agent.accessibility.time.sleep'):
+            self.assertEqual(ui.result(), 'submitted')
+        self.assertEqual(ui.result_marker.call_count, 16)
+
+    def test_receipt_wait_is_bounded_and_does_not_infer_success(self):
+        ui = self.ui([])
+        ui.result_marker = Mock(return_value=None)
+        with patch('desktop_agent.accessibility.time.sleep'):
+            self.assertEqual(ui.result(), 'unknown')
+        self.assertEqual(ui.result_marker.call_count, 40)

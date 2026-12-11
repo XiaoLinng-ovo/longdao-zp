@@ -57,7 +57,7 @@ export interface ChannelLoginView {
   smsLoginProtocol?: 1
   guidedLoginProtocol?: 1
   loginVerified?: true
-  loginFeedback?: { state: 'ready' | 'verifying' | 'needs_attention'; reason: string }
+  loginFeedback?: { state: 'ready' | 'verifying' | 'needs_attention'; reason: string; stage?: 'qr_ready' | 'sms_ready' | 'authenticated' }
   smsFeedback?: { state: 'awaiting_code' | 'needs_attention' | 'login_clicked'; reason: string }
 }
 

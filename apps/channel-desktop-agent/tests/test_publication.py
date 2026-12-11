@@ -225,6 +225,35 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.prepare()["state"], "needs_attention")
         self.assertEqual(self.ui.clicks, 0)
 
+    def test_diagnostic_stage_order_and_unknown_outcome(self):
+        events = []
+        self.ui.publication_trace = lambda stage, **detail: events.append((stage, detail))
+        self.ui.result_state = "unknown"
+        prepared = self.prepare()
+        self.assertEqual(self.agent.submit(prepared["digest"])["state"], "unknown")
+        self.assertEqual([stage for stage, _ in events], ["prepare_started", "prepare_validated",
+            "prepare_origin_checked", "prepare_form_opened", "submit_received", "readback_started",
+            "readiness_passed", "before_click", "after_click", "result"])
+        self.assertEqual(events[-1][1], {"outcome": "unknown"})
+        self.assertEqual(self.ui.clicks, 1)
+
+    def test_broken_diagnostics_cannot_block_or_repeat_submit(self):
+        def fail(*args, **kwargs):
+            raise RuntimeError("diagnostics failed")
+        self.ui.publication_trace = fail
+        prepared = self.prepare()
+        self.assertEqual(self.agent.submit(prepared["digest"])["state"], "submitted")
+        self.assertEqual(self.ui.clicks, 1)
+
+    def test_result_failure_is_distinguished_from_click_failure(self):
+        events = []
+        self.ui.publication_trace = lambda stage, **detail: events.append((stage, detail))
+        self.ui.fail_result = True
+        prepared = self.prepare()
+        self.assertEqual(self.agent.submit(prepared["digest"])["state"], "unknown")
+        self.assertEqual(events[-1], ("exception", {"phase": "receipt", "errorType": "RuntimeError"}))
+        self.assertEqual(self.ui.clicks, 1)
+
     def test_invalid_content_is_rejected_before_any_platform_action(self):
         for changes in ({"phoneExchangeAssistant": "if_available"}, {"salaryMin": True}, {"recruitmentType": "full_time"},
                         {"education": "invented"}, {"description": ""}, {"script": "evil"}):

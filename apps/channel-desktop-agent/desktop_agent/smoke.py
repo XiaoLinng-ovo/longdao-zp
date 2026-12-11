@@ -41,24 +41,30 @@ def run_smoke(create_backend):
         request("act", frameId=frame["frameId"], sequence=frame["sequence"], action=action)
 
     passed = False
+    stage = "initial_frame"
     try:
         # Verify actual pixels, not a successful spawn or a merely non-empty JPEG.
         for attempt in range(10):
-            frame, image = frame_and_image()
             try:
+                frame, image = frame_and_image()
                 color_target(image, (57, 123, 99), 10000)
                 input_point = color_target(image, (224, 201, 59), 2000)
                 break
-            except AgentError:
-                if attempt == 9:
+            except AgentError as error:
+                if error.code not in ("DESKTOP_FRAME_NOT_READY", "DESKTOP_SMOKE_PIXELS_MISSING") or attempt == 9:
                     raise
                 time.sleep(1)
+        stage = "focus_input"
         perform(frame, {"kind": "click", **input_point})
         frame, _ = frame_and_image()
+        stage = "type_ascii"
         perform(frame, {"kind": "text", "text": "probe-123"})
         frame, image = frame_and_image()
+        stage = "locate_button"
         button = color_target(image, (34, 108, 158), 1000)
+        stage = "submit_input"
         perform(frame, {"kind": "click", **button})
+        stage = "verify_result"
         for attempt in range(5):
             _, image = frame_and_image()
             try:
@@ -69,6 +75,8 @@ def run_smoke(create_backend):
                     raise
                 time.sleep(0.2)
         passed = True
+    except AgentError:
+        raise AgentError("DESKTOP_SMOKE_" + stage.upper()) from None
     finally:
         if not session.close()["terminationConfirmed"]:
             raise AgentError("DESKTOP_SMOKE_TERMINATION_UNCONFIRMED")
@@ -87,12 +95,12 @@ def run_profile_smoke(create_backend):
     second = create_backend(profile_archive=archive)
     try:
         for attempt in range(10):
-            jpeg, _, _ = second.capture()
             try:
+                jpeg, _, _ = second.capture()
                 color_target(Image.open(io.BytesIO(jpeg)).convert("RGB"), (216, 65, 83), 5000)
                 break
-            except AgentError:
-                if attempt == 9:
+            except AgentError as error:
+                if error.code not in ("DESKTOP_FRAME_NOT_READY", "DESKTOP_SMOKE_PIXELS_MISSING") or attempt == 9:
                     raise
                 time.sleep(0.5)
     finally:

@@ -3,21 +3,30 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import { LoaderCircle, LogIn, QrCode, Send, Smartphone } from '@lucide/vue'
 import type { ChannelLoginAction, ChannelLoginView } from '@smartrecruit-pro/contracts'
 
-const props = defineProps<{ view: ChannelLoginView; busy: boolean; verifying: boolean; pending?: string }>()
-const emit = defineEmits<{ action: [action: ChannelLoginAction]; verify: [] }>()
-const mode = ref<'qr' | 'sms' | null>(null)
+const props = defineProps<{ view: ChannelLoginView; mode: 'qr' | 'sms' | null; modePending: boolean; busy: boolean; verifying: boolean; pending?: string }>()
+const emit = defineEmits<{ select: [mode: 'qr' | 'sms']; action: [action: ChannelLoginAction]; verify: [] }>()
 const phone = ref(''), code = ref(''), consent = ref(false), requested = ref(false), remaining = ref(0)
 let timer: ReturnType<typeof setInterval> | undefined
-const blocked = computed(() => props.busy || props.verifying || ['save_failed', 'saved', 'recovery_required', 'closed'].includes(props.view.state))
+const blocked = computed(() => props.busy || props.verifying || props.modePending || ['save_failed', 'saved', 'recovery_required', 'closed'].includes(props.view.state))
+const hasFrame = computed(() => props.view.state === 'waiting_login' && !!props.view.frame)
+const stage = computed(() => hasFrame.value && props.view.loginFeedback?.state === 'ready' ? props.view.loginFeedback.stage : undefined)
+const verificationStatus = computed(() => {
+  if (props.view.state === 'save_failed') return '本地保存失败'
+  if (props.view.state === 'saved') return props.view.loginVerified ? '已核验并保存' : '未确认平台登录'
+  if (stage.value === 'authenticated') return '平台登录已识别，尚未保存'
+  if (props.verifying) return '正在核验，尚未确认保存'
+  return '平台登录尚未核验成功'
+})
+const smsReady = computed(() => hasFrame.value && (stage.value === 'sms_ready' || !!props.view.smsFeedback))
 const codeStep = computed(() => requested.value && (props.view.smsFeedback?.state === 'awaiting_code' || props.view.smsFeedback?.state === 'needs_attention' || props.view.smsFeedback?.state === 'login_clicked'))
-const progress = computed(() => props.view.state === 'save_failed' ? '正在重试保存登录状态，请稍候。' : props.verifying ? '正在核验 BOSS 登录并保存状态，请稍候。' : props.pending === 'sms_request' ? '正在填写手机号并请求验证码，请稍候。' : props.pending === 'sms_login' ? '正在提交验证码，请稍候。' : '正在切换登录方式，请稍候。')
+const progress = computed(() => props.view.state === 'save_failed' ? '正在重试保存登录状态，请稍候。' : props.verifying ? '正在核验 BOSS 登录并保存状态，请稍候。' : props.modePending || !hasFrame.value ? '正在等待 BOSS 页面加载，请稍候。' : props.pending === 'sms_request' ? '正在填写手机号并请求验证码，请稍候。' : props.pending === 'sms_login' ? '正在提交验证码，请稍候。' : '正在切换登录方式，请稍候。')
 function select(value: 'qr' | 'sms') {
-  if (blocked.value || value === mode.value) return
-  mode.value = value; code.value = ''
-  emit('action', { kind: 'login_mode', mode: value })
+  if (blocked.value) return
+  if (value !== props.mode) { code.value = ''; requested.value = false }
+  emit('select', value)
 }
 function requestCode() {
-  if (blocked.value || remaining.value || !/^1[3-9][0-9]{9}$/.test(phone.value) || !consent.value) return
+  if (blocked.value || !smsReady.value || remaining.value || !/^1[3-9][0-9]{9}$/.test(phone.value) || !consent.value) return
   requested.value = true; code.value = ''; remaining.value = 60
   clearInterval(timer)
   const until = Date.now() + 60000
@@ -25,7 +34,7 @@ function requestCode() {
   emit('action', { kind: 'sms_request', phone: phone.value, acceptPolicy: true })
 }
 function submitCode() {
-  if (blocked.value || !codeStep.value || !/^[0-9]{6}$/.test(code.value)) return
+  if (blocked.value || !smsReady.value || !codeStep.value || !/^[0-9]{6}$/.test(code.value)) return
   const value = code.value; code.value = ''
   emit('action', { kind: 'sms_login', code: value })
 }
@@ -34,6 +43,7 @@ onBeforeUnmount(() => { clearInterval(timer); phone.value = ''; code.value = '' 
 
 <template>
   <section class="guided-login" aria-label="选择 BOSS 登录方式" :aria-busy="blocked">
+    <p class="verification-status" role="status">{{ verificationStatus }}</p>
     <div class="login-modes" role="group" aria-label="登录方式">
       <button type="button" class="btn" :aria-pressed="mode === 'qr'" :disabled="blocked" @click="select('qr')"><QrCode :size="18" />二维码登录</button>
       <button type="button" class="btn" :aria-pressed="mode === 'sms'" :disabled="blocked" @click="select('sms')"><Smartphone :size="18" />手机号登录</button>
@@ -42,24 +52,28 @@ onBeforeUnmount(() => { clearInterval(timer); phone.value = ''; code.value = '' 
     <template v-else>
       <p v-if="view.loginFeedback && (!codeStep || mode === 'qr' || view.loginFeedback.state === 'needs_attention')" role="status">{{ view.loginFeedback.reason }}</p>
       <p v-if="view.smsFeedback && mode === 'sms'" role="status">{{ view.smsFeedback.reason }}</p>
-      <form v-if="mode === 'sms' && !codeStep" class="login-form" @submit.prevent="requestCode">
+      <form v-if="mode === 'sms' && smsReady && !codeStep" class="login-form" @submit.prevent="requestCode">
         <label>手机号<span class="phone-input"><span>+86</span><input v-model="phone" type="tel" inputmode="numeric" autocomplete="tel-national" maxlength="11" aria-label="BOSS 手机号" :disabled="requested" /></span></label>
         <label class="consent"><input v-model="consent" type="checkbox" :disabled="requested" />我已阅读并同意下方 BOSS 页面中的《用户协议》和《隐私政策》，授权本次短信登录</label>
         <button type="submit" class="btn btn-primary" :disabled="!/^1[3-9][0-9]{9}$/.test(phone) || !consent || remaining > 0"><Send :size="16" />发送验证码</button>
       </form>
-      <form v-if="mode === 'sms' && codeStep" class="login-form" aria-label="输入短信验证码" @submit.prevent="submitCode">
+      <form v-if="mode === 'sms' && smsReady && codeStep" class="login-form" aria-label="输入短信验证码" @submit.prevent="submitCode">
         <h4>输入短信验证码</h4>
         <label>短信验证码<input v-model="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" aria-label="BOSS 短信验证码" /></label>
         <div class="login-actions"><button type="submit" class="btn btn-primary" :disabled="!/^[0-9]{6}$/.test(code)"><LogIn :size="16" />确认并登录</button><button type="button" class="btn" :disabled="remaining > 0" @click="requestCode"><Send :size="16" />{{ remaining ? remaining + ' 秒后重发' : '重新发送验证码' }}</button></div>
       </form>
-      <div v-if="mode === 'qr'" class="login-actions"><button type="button" class="btn btn-primary" @click="emit('verify')"><QrCode :size="18" />已扫码，确认登录</button></div>
-      <button v-if="view.loginFeedback?.state === 'needs_attention' || (mode === 'sms' && view.smsFeedback?.state === 'login_clicked')" type="button" class="btn" @click="emit('verify')"><LogIn :size="16" />继续核验登录</button>
+      <div v-if="mode === 'qr' && stage === 'qr_ready'" class="login-actions"><button type="button" class="btn btn-primary" @click="emit('verify')"><QrCode :size="18" />已扫码，确认登录</button></div>
+      <button v-else-if="stage === 'authenticated'" type="button" class="btn btn-primary" @click="emit('verify')"><LogIn :size="16" />已有登录会话，核验并保存</button>
+      <button v-else-if="hasFrame && (view.loginFeedback?.state === 'verifying' || view.loginFeedback?.state === 'needs_attention' || (mode === 'sms' && view.smsFeedback?.state === 'login_clicked'))" type="button" class="btn" @click="emit('verify')"><LogIn :size="16" />继续核验登录</button>
+      <p v-if="hasFrame && view.loginFeedback?.state === 'needs_attention'" role="status">平台画面可能已登录，但本系统尚未确认登录结果。无需因核验失败而退出平台账号。</p>
+      <p v-else-if="mode === 'qr' && !view.loginFeedback && stage !== 'qr_ready' && stage !== 'authenticated'" role="status">尚未取得二维码确认结果。</p>
     </template>
   </section>
 </template>
 
 <style scoped>
 .guided-login { border-block: 1px solid #d8e1eb; padding: 16px 0; }
+.verification-status { margin: 0 0 12px; font-weight: 600; }
 .login-modes, .login-actions { display: flex; flex-wrap: wrap; gap: 12px; }
 .login-modes { margin-bottom: 16px; }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 40px; border-radius: 6px; }

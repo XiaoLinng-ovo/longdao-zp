@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -211,6 +211,20 @@ test('start without an approved release cannot create a daemon or change the env
   await assert.rejects(control('start', { root, env: { ENV_FILE_PATH: profile, RUNTIME_HOME: join(root, 'state') } }), /RELEASE_REQUIRED/)
   assert.equal(await readFile(profile, 'utf8'), content)
   assert.equal((await readdir(join(root, 'state'))).includes('operation.lock'), false)
+}))
+
+test('doctor uses the selected runtime profile instead of a release-local environment file', () => fixture(async root => {
+  const profile = join(root, '.env'), release = join(root, 'release'), state = join(root, 'state')
+  await mkdir(join(release, 'apps', 'api'), { recursive: true })
+  await writeFile(join(release, 'apps', 'api', 'package.json'), '{}')
+  await symlink(join(resolve(import.meta.dirname, '../../apps/api'), 'node_modules'), join(release, 'apps', 'api', 'node_modules'), 'junction')
+  await writeFile(profile, 'PORT=3210\n')
+  await writeFile(join(release, '.env'), 'PORT=4321\n')
+  await mkdir(state, { recursive: true })
+  await writeFile(join(state, 'active-release.json'), JSON.stringify({ id: 'fixture', directory: release }))
+  const report = await control('doctor', { root, env: { ENV_FILE_PATH: profile, RUNTIME_HOME: state } })
+  assert.equal(report.checks[0].detail.profile, profile)
+  assert.equal(report.checks[0].detail.ports.api, 3210)
 }))
 
 test('status never reports an unmanaged set of healthy endpoints as a ready managed instance', () => fixture(async root => {

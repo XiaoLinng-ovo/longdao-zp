@@ -64,7 +64,12 @@ export async function control(action, { root = resolve(import.meta.dirname, '..'
   catch (error) { if (error.code !== 'ENOENT') throw error }
   const release = selected >= 0 ? resolve(args[selected + 1]) : active?.directory
   const requireSameOrigin = Boolean(release && (!active || resolve(active.directory) !== resolve(release)))
-  if (action === 'doctor') return diagnose(release || root, { audit: args.includes('--audit'), env, requireSameOrigin })
+  // Doctor must inspect the same explicit profile used by status/start, not a
+  // release-local `.env` that is absent from sealed artifacts by design.
+  if (action === 'doctor') {
+    const configuration = readRuntimeConfig(root, env)
+    return diagnose(release || root, { audit: args.includes('--audit'), env: configuration.env, requireSameOrigin })
+  }
   if (action === 'logs') {
     const lines = {}
     for (const name of ['controller', 'api', 'worker', 'web']) {

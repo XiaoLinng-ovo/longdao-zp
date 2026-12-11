@@ -39,7 +39,14 @@ try {
   assert.deepEqual(approval.files, plan.snapshot.files)
   const result = await runMigrations(pool, join(release, 'db/migrations'), { approval })
   const oldTables = new Set(original.map(table => table.schema + '.' + table.name))
-  const after = await fingerprintTables(pool)
+  const republishOnly = expectedPending.length === 1 && expectedPending[0] === '0131'
+  const republishSchemas = republishOnly ? ['public', ...(await pool.query("SELECT schema_name FROM public.organization_schemas WHERE schema_name <> 'public'")).rows.map(row => row.schema_name)] : []
+  for (const schema of republishSchemas) {
+    assert.match(schema, /^(public|company_[0-9a-f]{32})$/)
+    assert.equal((await pool.query('SELECT count(*)::int AS count FROM "' + schema + '".channel_publication_executions WHERE superseded_at IS NOT NULL')).rows[0].count, 0,
+      'Migration must not supersede any existing execution')
+  }
+  const after = await fingerprintTables(pool, { omitPublicationSupersededSchemas: republishSchemas })
   verifyTableFingerprints(original, after.filter(table => oldTables.has(table.schema + '.' + table.name)), { excludeLedger: true })
   const pending = (await inspectMigrationApproval(pool, join(release, 'db/migrations'))).pending
   assert.deepEqual(pending, [])

@@ -1,5 +1,5 @@
 import { channelPublicationMissingFields, type ChannelConnectionRecord, type ChannelConnectionScope, type ChannelLoginView, type ChannelPublicationExecution, type ChannelPublicationInspection,
-  type ChannelPublicationSnapshot, type ChannelPublicationSource } from '@smartrecruit-pro/contracts'
+  type ChannelPublicationSnapshot, type ChannelPublicationSource, type ChannelPublicationRepublishConfirmation } from '@smartrecruit-pro/contracts'
 import { ChannelLoginError } from './login-store.js'
 import type { ChannelLoginService } from './login-service.js'
 import type { ChannelPublicationStore } from './publication-store.js'
@@ -11,6 +11,8 @@ const invalid = () => new ChannelLoginError(400, 'CHANNEL_PUBLICATION_INPUT_INVA
 const unavailable = () => new ChannelLoginError(409, 'CHANNEL_PUBLICATION_EXECUTION_UNAVAILABLE', '发布任务已过期或结果待核对，请勿重复发布')
 const preparable = ['waiting_login', 'needs_attention', 'awaiting_confirmation'] as const
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
+const confirmationErrorCodes = new Set(['CHANNEL_LOGIN_NOT_FOUND', 'CHANNEL_LOGIN_STALE', 'DESKTOP_SESSION_INACTIVE',
+  'DESKTOP_BROWSER_CLOSED', 'PUBLICATION_CONFIRMATION_STALE', 'CHANNEL_DESKTOP_TIMEOUT', 'CHANNEL_DESKTOP_UNAVAILABLE'])
 
 export function publicationSnapshot(value: unknown): ChannelPublicationSnapshot {
   if (!record(value) || !record(value.identity) || !record(value.fields) || !Array.isArray(value.warnings)
@@ -55,15 +57,21 @@ export class ChannelPublicationExecutionService {
       if (!record(result) || !allowed.includes(String(result.state)) || !['failed', 'pending_review', 'published', 'unknown'].includes(String(result.conclusion)) || result.title !== title
         || typeof result.reason !== 'string' || result.reason.length > 1000 || !Array.isArray(result.evidence)
         || result.evidence.length > 20 || result.evidence.some(item => typeof item !== 'string' || item.length > 500)) throw unavailable()
-      if ((result.state === 'not_found' && result.conclusion !== 'failed')
-        || (['login_required', 'unavailable'].includes(String(result.state)) && result.conclusion !== 'unknown')) throw unavailable()
+      if (['login_required', 'unavailable'].includes(String(result.state)) && result.conclusion !== 'unknown') throw unavailable()
+      // Older executors may infer a verdict from a title-only search. Never expose it as a submission receipt.
+      const titleOnly = ['not_found', 'candidates_found'].includes(String(result.state))
+      const reason = titleOnly ? result.state === 'not_found'
+        ? '本次名称查询未查到职位，不能据此判定本次提交失败。请勿重复发布。'
+        : '查到同名候选职位，但未关联本次提交；可能是历史职位，不能据此确认本次发布结果。' : result.reason
       // The new session is evidence only. Never overwrite the original submission ledger.
+      let frameUnavailable = false
       const view = await this.login.read(binding, session.sessionId).catch(error => {
-        if (result.state !== 'unavailable' && result.state !== 'login_required') throw error
         if (interactive) throw error
+        frameUnavailable = true
         return { ...session!, frame: null }
       })
-      const inspection: ChannelPublicationInspection = { state: result.state as ChannelPublicationInspection['state'], conclusion: result.conclusion as ChannelPublicationInspection['conclusion'], title, reason: result.reason,
+      const inspection: ChannelPublicationInspection = { state: result.state as ChannelPublicationInspection['state'], conclusion: 'unknown', title,
+        reason: frameUnavailable ? reason + ' 本次平台截图读取失败，查询信息已保留；不是发布回执。' : reason,
         evidence: result.evidence as string[], checkedAt: new Date().toISOString(), frame: view.frame }
       handedOff = interactive && ['waiting_login', 'page_unavailable', 'verification_pending'].includes(view.state)
       if (interactive && !handedOff) throw unavailable()
@@ -85,7 +93,13 @@ export class ChannelPublicationExecutionService {
   }
   async start(source: ChannelPublicationSource, input: Record<string, unknown>): Promise<{ execution: ChannelPublicationExecution; login: ChannelLoginView }> {
     this.eligible(source)
-    if (Object.keys(input).length !== 4 || typeof input.connectionId !== 'string' || !/^[a-f0-9-]{36}$/.test(input.connectionId)
+    const previous = input.previous
+    if ((Object.keys(input).length !== (previous === undefined ? 4 : 5))
+      || Object.keys(input).some(key => !['connectionId', 'expectedRevision', 'connectionRevision', 'expectedSourceHash', 'previous'].includes(key))
+      || (previous !== undefined && (!record(previous) || Object.keys(previous).length !== 3
+        || typeof previous.id !== 'string' || !/^[a-f0-9-]{36}$/.test(previous.id)
+        || !Number.isSafeInteger(previous.revision) || Number(previous.revision) < 1 || previous.platformChecked !== true))
+      || typeof input.connectionId !== 'string' || !/^[a-f0-9-]{36}$/.test(input.connectionId)
       || !Number.isSafeInteger(input.expectedRevision) || Number(input.expectedRevision) < 1
       || !Number.isSafeInteger(input.connectionRevision) || Number(input.connectionRevision) < 1
       || input.expectedSourceHash !== source.hash) throw invalid()
@@ -93,7 +107,8 @@ export class ChannelPublicationExecutionService {
     const draft = (await this.drafts.list(source.jobId)).find(item => item.connectionId === input.connectionId)
     if (!draft || draft.revision !== input.expectedRevision || draft.sourceHash !== source.hash
       || draft.content.title !== source.title || channelPublicationMissingFields(draft.content).length) throw invalid()
-    const execution = await this.store.create(source.jobId, input.connectionId, draft.revision, source.hash, Number(input.connectionRevision))
+    const execution = await this.store.create(source.jobId, input.connectionId, draft.revision, source.hash, Number(input.connectionRevision),
+      previous as ChannelPublicationRepublishConfirmation | undefined)
     let view: ChannelLoginView | undefined
     try {
       view = await this.login.start(this.binding(execution), Number(input.connectionRevision))
@@ -129,20 +144,54 @@ export class ChannelPublicationExecutionService {
       { state: 'awaiting_confirmation', snapshot, confirmationDigest: result.digest })
   }
   async confirm(source: ChannelPublicationSource, id: string, revision: number, digest: string): Promise<ChannelPublicationExecution> {
-    this.eligible(source)
-    let execution = await this.store.get(source.jobId, id)
-    if (execution.sourceHash !== source.hash || !execution.sessionId || !this.login.publication
-      || typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) throw unavailable()
-    // Commit intent before touching the platform. A crash leaves a blocking, non-retryable ledger entry.
-    execution = await this.store.transition(source.jobId, id, revision, ['awaiting_confirmation'], { state: 'submitting' }, digest)
+    const started = performance.now()
+    const trace = (stage: string, outcome?: string) => {
+      // No draft, account, proof, raw platform text or error message goes to logs.
+      const executionId = /^[0-9a-f-]{36}$/.test(id) ? id : undefined
+      try { console.info('[channel-publication-confirm] ' + JSON.stringify({ executionId, stage, outcome, elapsedMs: Math.round(performance.now() - started) })) }
+      catch { /* A log write failure must not change the publish flow. */ }
+    }
+    trace('received')
+    let execution: ChannelPublicationExecution
+    try {
+      this.eligible(source)
+      execution = await this.store.get(source.jobId, id)
+      if (execution.sourceHash !== source.hash || !execution.sessionId || !this.login.publication
+        || typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) throw unavailable()
+      // Commit intent before touching the platform. A crash leaves a blocking, non-retryable ledger entry.
+      execution = await this.store.transition(source.jobId, id, revision, ['awaiting_confirmation'], { state: 'submitting' }, digest)
+    } catch (error) { trace('stopped_before_dispatch'); throw error }
+    trace('intent_saved')
     let result: unknown
-    try { result = await this.login.publication(this.binding(execution), execution.sessionId!, { kind: 'submit', digest }) }
-    catch { result = { state: 'unknown' } }
+    let desktopReturned = false
+    let unknownReason = '发布请求响应中断，无法确认平台是否接收；请查看原窗口，勿重复发布'
+    try {
+      result = await this.login.publication(this.binding(execution), execution.sessionId!, { kind: 'submit', digest })
+      desktopReturned = true
+    } catch (error) {
+      const code = error instanceof ChannelLoginError && confirmationErrorCodes.has(error.code) ? error.code : 'UNCLASSIFIED'
+      trace('desktop_error', code)
+      unknownReason = code === 'CHANNEL_DESKTOP_TIMEOUT'
+        ? '执行器等待超时，无法确认点击或平台回执阶段；请查看原窗口，勿重复发布'
+        : code === 'PUBLICATION_CONFIRMATION_STALE'
+          ? '平台确认凭据已失效，未确认本次点击；请检查原窗口'
+          : code === 'DESKTOP_SESSION_INACTIVE' || code === 'DESKTOP_BROWSER_CLOSED' || code === 'CHANNEL_LOGIN_NOT_FOUND'
+            ? '原平台会话已关闭，无法读取提交结果；请勿重复发布'
+            : code === 'UNCLASSIFIED'
+              ? '发布执行器返回异常，平台是否接收无法确认；请查看原窗口，勿重复发布'
+              : '发布请求响应中断，无法确认平台是否接收；请查看原窗口，勿重复发布'
+      result = { state: 'unknown', reason: unknownReason }
+    }
     const state = record(result) && ['submitted', 'pending_review', 'published', 'needs_attention'].includes(String(result.state))
       ? result.state as 'submitted' | 'pending_review' | 'published' | 'needs_attention' : 'unknown'
-    return this.store.transition(source.jobId, id, execution.revision, ['submitting'], { state,
-      reason: state === 'unknown' ? '提交结果待核对，请勿重复发布' : record(result) && typeof result.reason === 'string'
-        ? result.reason.slice(0, 1000) : '请核对平台结果' })
+    if (desktopReturned) trace('desktop_result', state)
+    try {
+      const saved = await this.store.transition(source.jobId, id, execution.revision, ['submitting'], { state,
+        reason: record(result) && typeof result.reason === 'string'
+          ? result.reason.slice(0, 1000) : '请核对平台结果' })
+      trace('result_saved', state)
+      return saved
+    } catch (error) { trace('result_save_failed', state); throw error }
   }
   async close(jobId: string, id: string, revision: number): Promise<ChannelPublicationExecution> {
     const execution = await this.store.get(jobId, id)

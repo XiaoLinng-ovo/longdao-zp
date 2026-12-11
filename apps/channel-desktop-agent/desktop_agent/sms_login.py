@@ -20,26 +20,40 @@ class BossSmsLogin(BossAccessibility):
         doc = self.document()
         uri = urlparse(doc.queryDocument().getAttributeValue("URI"))
         nodes = self.nodes()
-        if self.challenge():
+        if self.challenge(nodes):
             return {"state": "needs_attention", "reason": "请在下方 BOSS 画面中完成安全验证，然后继续核验登录。"}
         errors = ("验证码错误", "验证码已过期", "验证码不正确", "验证码失效", "账号异常")
         if any(any(marker in clean(n.name) for marker in errors) for n in nodes):
             return {"state": "needs_attention", "reason": "平台未接受本次登录，请核对验证码、有效期及账号状态后重试。"}
         login_visible = any(n.getRoleName() == "entry" and clean(n.name) in ("手机号", "短信验证码") for n in nodes)
-        recruiter_path = re.match(r"^/web/(boss|frame|chat)(/|$)", uri.path)
         controls = {control_name(n.name) for n in nodes if n.getRoleName() in ("link", "push button", "menu item")}
+        # Some sidebar links expose the message label only as a static child.
+        has_messages = bool(controls.intersection(("沟通", "消息"))) or (
+            "推荐牛人" in controls and any(
+                child is not None and child.getRoleName() == "static"
+                and control_name(child.name) in ("沟通", "消息")
+                and child.getState().contains(self.a.STATE_SHOWING)
+                for link in nodes if link.getRoleName() == "link" and link.getState().contains(self.a.STATE_SHOWING)
+                for child in link
+            )
+        )
         # A URL, cookie, QR scan, or click alone never establishes recruiter login.
-        if recruiter_path and not login_visible and "职位管理" in controls and controls.intersection(("沟通", "消息")):
-            return {"state": "ready", "reason": "已识别到 BOSS 招聘端登录状态。"}
+        # The SPA may keep /web/user/ in the address bar after rendering the recruiter workspace.
+        # Require the distinctive dashboard navigation pair and no login form instead of trusting a route.
+        if not login_visible and "职位管理" in controls and has_messages:
+            return {"state": "ready", "stage": "authenticated", "reason": "已识别到 BOSS 招聘端登录状态。"}
         return {"state": "verifying", "reason": "正在等待 BOSS 确认登录状态，请稍候。"}
 
     def select_mode(self, mode):
         self.check()
         self.assert_origin()
-        if self.verification()["state"] == "ready":
-            return {"state": "ready", "reason": "已存在平台会话，请确认并核验保存。"}
+        evidence = self.verification()
+        if evidence["state"] == "ready":
+            return {"state": "ready", "stage": "authenticated", "reason": "已存在平台会话，请核验并保存。"}
+        if evidence["state"] == "needs_attention":
+            return evidence
         if mode == "qr" and self.qr_visible():
-            return {"state": "ready", "reason": "请使用 BOSS App 扫码，完成后点击已扫码并确认。"}
+            return {"state": "ready", "stage": "qr_ready", "reason": "请使用 BOSS App 扫码，完成后点击已扫码并确认。"}
         labels = ("扫码登录", "APP扫码登录") if mode == "qr" else ("手机号登录", "验证码登录/注册")
         candidates = [n for n in self.nodes() if clean(n.name) in labels]
         if candidates:
@@ -57,12 +71,12 @@ class BossSmsLogin(BossAccessibility):
                 time.sleep(.25)
             else:
                 raise PublicationPause("尚未识别到完整二维码，请查看下方 BOSS 画面并刷新二维码。")
-        return {"state": "ready", "reason": "请使用 BOSS App 扫码，完成后点击已扫码并确认。" if mode == "qr" else "请输入手机号并确认协议。"}
+        return {"state": "ready", "stage": "qr_ready" if mode == "qr" else "sms_ready", "reason": "请使用 BOSS App 扫码，完成后点击已扫码并确认。" if mode == "qr" else "请输入手机号并确认协议。"}
 
     def qr_visible(self):
         nodes = self.nodes()
-        return (any(clean(n.name) == "BOSS直聘APP扫码登录" for n in nodes)
-                and any(n.getRoleName() == "image" and any(a.startswith("src:blob:https://www.zhipin.com/") for a in n.getAttributes()) for n in nodes))
+        return (any(clean(n.name) == "BOSS直聘APP扫码登录" and n.getState().contains(self.a.STATE_SHOWING) for n in nodes)
+                and any(n.getRoleName() == "image" and n.getState().contains(self.a.STATE_SHOWING) and any(a.startswith("src:blob:https://www.zhipin.com/") for a in n.getAttributes()) for n in nodes))
 
     def guided(self, command):
         try:
@@ -78,8 +92,9 @@ class BossSmsLogin(BossAccessibility):
             raise PublicationPause("登录控件未找到或不唯一：" + label)
         return nodes[0]
 
-    def challenge(self):
-        return any(clean(n.name) in ("安全验证", "请完成安全验证", "滑动验证", "请完成下方验证") for n in self.nodes())
+    def challenge(self, nodes=None):
+        return any(clean(n.name) in ("安全验证", "请完成安全验证", "滑动验证", "请完成下方验证")
+                   for n in (self.nodes() if nodes is None else nodes))
 
     def assert_login(self):
         self.check()

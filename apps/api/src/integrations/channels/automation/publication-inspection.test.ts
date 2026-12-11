@@ -35,7 +35,7 @@ function fixture() {
 test('inspection uses a fresh scoped session without altering the submission ledger', async () => {
   const f = fixture(), before = structuredClone(f.execution), result = await f.run()
   assert.equal(result.state, 'not_found'); assert.equal(result.title, 'Original title')
-  assert.equal(result.conclusion, 'failed')
+  assert.equal(result.conclusion, 'unknown')
   assert.ok(Date.parse(result.checkedAt)); assert.equal(f.stops, 1); assert.deepEqual(f.execution, before)
 })
 test('interactive inspection hands the queried desktop to the caller without changing the original ledger', async () => {
@@ -60,26 +60,31 @@ test('inspection rejects in-flight tasks and occupied desktop before opening a s
   const f = fixture(); f.setReleased(false)
   await assert.rejects(f.run(), { code: 'CHANNEL_PUBLICATION_DESKTOP_BUSY' }); assert.equal(f.starts, 0)
 })
-test('row conclusions preserve published, review and rejected states without changing the original ledger', async () => {
+test('legacy title-only verdicts are downgraded without changing the original ledger', async () => {
   for (const conclusion of ['published', 'pending_review', 'failed', 'unknown']) {
     const f = fixture(), before = structuredClone(f.execution)
     f.setResult({ state: 'candidates_found', conclusion, title: 'Original title', reason: 'Row evidence', evidence: ['Row status'] })
-    assert.equal((await f.run()).conclusion, conclusion); assert.deepEqual(f.execution, before)
+    const result = await f.run()
+    assert.equal(result.conclusion, 'unknown'); assert.deepEqual(f.execution, before)
+    assert.match(result.reason, /历史职位/)
   }
   const f = fixture()
   f.setResult({ state: 'not_found', conclusion: 'published', title: 'Original title', reason: '', evidence: [] })
-  await assert.rejects(f.run()); assert.equal(f.stops, 1)
+  assert.equal((await f.run()).conclusion, 'unknown'); assert.equal(f.stops, 1)
 })
 test('inspection refuses a cross-owner account', async () => {
   const f = fixture(); f.connection.ownerUserId = randomUUID()
   await assert.rejects(f.run()); assert.equal(f.starts, 0)
 })
-test('malformed evidence and failed capture always close the isolated session', async () => {
+test('malformed evidence closes the isolated session; failed capture retains an unknown query result', async () => {
   for (const result of [null, { state: 'published' }, { state: 'not_found', title: 'Other title', reason: '', evidence: [] },
     { state: 'not_found', title: 'Original title', reason: '', evidence: [42] }]) {
     const f = fixture(); f.setResult(result); await assert.rejects(f.run()); assert.equal(f.stops, 1)
   }
-  const f = fixture(); f.failRead(); await assert.rejects(f.run(), /capture failed/); assert.equal(f.stops, 1)
+  const f = fixture(); f.failRead()
+  const result = await f.run()
+  assert.equal(result.conclusion, 'unknown'); assert.equal(result.frame, null)
+  assert.match(result.reason, /截图读取失败/); assert.equal(f.stops, 1)
 })
 test('unconfirmed cleanup is not returned as a successful inspection', async () => {
   const f = fixture(); f.failCleanup()

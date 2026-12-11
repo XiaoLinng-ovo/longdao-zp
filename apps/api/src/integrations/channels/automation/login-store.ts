@@ -48,7 +48,7 @@ export class PostgresChannelLoginStore implements ChannelLoginStore {
        WHERE NOT EXISTS(SELECT 1 FROM public.channel_login_runtime_claims c WHERE c.slot=n) ORDER BY n LIMIT 1`, [capacity])
       if (!free.rows[0]) throw new ChannelLoginError(429, 'CHANNEL_LOGIN_CAPACITY', '登录窗口已满，请稍后重试')
       await client.query(`UPDATE ${schema}.channel_browser_connections SET status='running',revision=revision+1,
-       automation_enabled=false,last_verified_at=NULL,updated_at=clock_timestamp() WHERE id=$1`, [scope.connectionId])
+       automation_enabled=false,updated_at=clock_timestamp() WHERE id=$1`, [scope.connectionId])
       const reservation = await client.query<{ expiresAt: Date }>(`INSERT INTO public.channel_login_runtime_claims
        (slot,session_id,runtime_id,organization_id,owner_user_id,connection_id,connection_revision,expires_at)
        VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '10 minutes') RETURNING expires_at AS "expiresAt"`,
@@ -115,8 +115,9 @@ export class PostgresChannelLoginStore implements ChannelLoginStore {
       if (claim.rows[0]) {
         const updated = await client.query(`UPDATE ${schema}.channel_browser_connections SET
          status=CASE WHEN COALESCE($6::jsonb,credential_envelope) IS NULL THEN 'login_required'
-          WHEN $7::boolean THEN 'ready_idle' ELSE 'needs_verification' END,
-         last_verified_at=CASE WHEN $7::boolean THEN clock_timestamp() ELSE NULL END,
+          WHEN $7::boolean OR ($6::jsonb IS NULL AND last_verified_at IS NOT NULL) THEN 'ready_idle' ELSE 'needs_verification' END,
+         last_verified_at=CASE WHEN $7::boolean THEN clock_timestamp()
+          WHEN $6::jsonb IS NULL THEN last_verified_at ELSE NULL END,
          credential_revision=CASE WHEN $6::jsonb IS NULL THEN credential_revision ELSE $5 END,
          credential_envelope=COALESCE($6::jsonb,credential_envelope),automation_enabled=false,
          revision=revision+1,updated_at=clock_timestamp()

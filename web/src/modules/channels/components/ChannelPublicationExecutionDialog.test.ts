@@ -69,7 +69,7 @@ it('requires an explicit confirmation and blocks duplicate clicks while awaiting
   let resolve!: (value: ChannelPublicationExecution) => void
   api.actPublicationExecution.mockReturnValueOnce(new Promise(done => { resolve = done }))
   button('确认真实发布').click(); await flush(); button('确认真实发布').click(); await flush()
-  expect(root.querySelector('[aria-label="发布结果"]')?.textContent).toContain('正在等待平台回执')
+  expect(root.querySelector('[aria-label="发布结果"]')?.textContent).toContain('尚未收到平台结果')
   expect(root.querySelector('img')).toBeNull()
   expect(api.actPublicationExecution.mock.calls.filter(call => call[2] === 'confirm')).toHaveLength(1)
   expect(button('确认真实发布').disabled).toBe(true)
@@ -91,6 +91,21 @@ it('a lost submit response re-reads the durable task and never retries the submi
   expect(api.getPublicationExecution).toHaveBeenCalledWith('job', 'execution')
   expect(api.actPublicationExecution.mock.calls.filter(call => call[2] === 'confirm')).toHaveLength(1)
   expect(root.textContent).toContain('结果待核对'); expect(root.textContent).not.toContain('确认真实发布')
+})
+it('keeps a read-only original desktop when a confirmed click has no receipt and never retries', async () => {
+  mount(); await flush()
+  const unknown = { ...prepared(), state: 'unknown' as const, revision: 6, confirmationDigest: null }
+  api.actPublicationExecution.mockResolvedValueOnce(unknown)
+  button('确认真实发布').click(); await flush()
+  const screen = root.querySelector('[aria-label="原发布窗口画面"]')!
+  expect(screen.querySelector('img')).not.toBeNull()
+  expect(screen.querySelector('textarea')).toBeNull()
+  expect(root.textContent).not.toContain('确认真实发布')
+  const reads = api.readPersonalLogin.mock.calls.length
+  button('刷新原窗口画面').click(); await flush()
+  expect(api.readPersonalLogin.mock.calls.length).toBe(reads + 1)
+  expect(api.actPublicationExecution.mock.calls.filter(call => call[2] === 'confirm')).toHaveLength(1)
+  expect(api.actPersonalLogin).not.toHaveBeenCalled()
 })
 it('a simultaneous task-read failure still removes the confirmation action', async () => {
   mount(); await flush(); api.actPublicationExecution.mockRejectedValueOnce(new Error('offline'))

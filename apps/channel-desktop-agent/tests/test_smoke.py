@@ -1,5 +1,6 @@
 import io
 import unittest
+from unittest.mock import patch
 
 from desktop_agent.protocol import AgentError
 from desktop_agent.smoke import color_target, run_smoke
@@ -21,7 +22,7 @@ class ColorTests(unittest.TestCase):
         with self.assertRaises(AgentError):
             color_target(FakeImage(), (200, 200, 200), 1)
 
-    def test_smoke_verifies_exact_typed_value_and_cleans_up(self):
+    def test_smoke_waits_for_initial_frame_verifies_input_and_cleans_up(self):
         # Synthetic JPEGs test the smoke logic, not Linux/browser compatibility.
         try:
             from PIL import Image, ImageDraw
@@ -33,11 +34,15 @@ class ColorTests(unittest.TestCase):
             text = ""
             recorded = False
             calls = []
+            captures = 0
 
             def is_alive(self):
                 return not self.closed
 
             def capture(self):
+                self.captures += 1
+                if self.captures == 1:
+                    raise AgentError("DESKTOP_FRAME_NOT_READY")
                 image = Image.new("RGB", (1280, 800), "white")
                 draw = ImageDraw.Draw(image)
                 draw.rectangle((100, 100, 450, 150), fill=(224, 201, 59))
@@ -70,6 +75,32 @@ class ColorTests(unittest.TestCase):
         self.assertTrue(backend.recorded)
         self.assertTrue(backend.closed)
         self.assertEqual([value["kind"] for value in backend.calls], ["click", "text", "click"])
+
+    def test_startup_retry_is_bounded_and_does_not_mask_other_errors(self):
+        class Backend:
+            closed = False
+            captures = 0
+            code = "DESKTOP_FRAME_NOT_READY"
+
+            def is_alive(self):
+                return not self.closed
+
+            def capture(self):
+                self.captures += 1
+                raise AgentError(self.code)
+
+            def close(self):
+                self.closed = True
+                return True
+
+        for code, captures in (("DESKTOP_FRAME_NOT_READY", 10), ("DESKTOP_FRAME_INVALID", 1)):
+            with self.subTest(code=code), patch("desktop_agent.smoke.time.sleep"):
+                backend = Backend()
+                backend.code = code
+                with self.assertRaisesRegex(AgentError, "DESKTOP_SMOKE_INITIAL_FRAME"):
+                    run_smoke(lambda: backend)
+                self.assertEqual(backend.captures, captures)
+                self.assertTrue(backend.closed)
 
 
 if __name__ == "__main__":

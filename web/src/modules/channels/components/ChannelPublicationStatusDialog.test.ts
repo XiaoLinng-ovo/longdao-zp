@@ -25,6 +25,7 @@ function mount() {
 }
 const button = (text: string) => [...root.querySelectorAll<HTMLButtonElement>('button')].find(n => n.textContent?.includes(text))!
 beforeEach(() => {
+  picture.expiresAt = new Date(Date.now() + 10 * 60_000).toISOString()
   Object.values(api).forEach(mock => mock.mockReset()); closed.mockReset()
   api.getPublicationExecution.mockResolvedValue(task)
   api.inspectPublicationExecution.mockResolvedValue({ state: 'not_found', conclusion: 'failed', title: 'JAVA工程师', reason: '全部状态中搜索返回暂无数据',
@@ -46,7 +47,7 @@ it('opens with a fresh stored task and a newly read platform image without publi
   expect(api.getPublicationExecution).toHaveBeenCalledWith('job', 'execution')
   expect(api.inspectPublicationExecution).toHaveBeenCalledWith('job', 'execution')
   expect(root.querySelector('[aria-label="平台核对结果"]')?.textContent).toContain('BOSS 当前未查到该岗位')
-  expect(root.querySelector('[aria-label="平台核对结果"] h4')?.textContent).toContain('发布失败（平台未查到记录）')
+  expect(root.querySelector('[aria-label="平台核对结果"] h4')?.textContent).toContain('本次发布结果尚未确认（名称查询未查到记录）')
   expect(root.querySelector('[aria-label="平台核对结果"]')?.textContent).toContain('暂无数据')
   expect(root.textContent).toContain('无法确认是否发布成功')
   expect(root.textContent).toContain('2026/12/07 11:54:46')
@@ -117,10 +118,10 @@ it('shows a concrete login requirement rather than silently returning an old unk
   api.inspectPublicationExecution.mockResolvedValue({ state: 'login_required', title: 'JAVA工程师', reason: '请先重新登录渠道账号', evidence: [], checkedAt: '', frame: null }); mount(); await flush()
   expect(root.querySelector('img')).toBeNull(); expect(root.querySelector('[aria-label="平台核对结果"]')?.textContent).toContain('需要重新登录 BOSS')
 })
-it.each([['published', '发布成功'], ['pending_review', '审核中'], ['failed', '发布失败'], ['unknown', '暂无法确认']])('shows the current platform conclusion %s', async (conclusion, label) => {
+it.each(['published', 'pending_review', 'failed', 'unknown'])('does not treat a title-only verdict %s as a receipt', async (conclusion) => {
   api.inspectPublicationExecution.mockResolvedValue({ state: 'candidates_found', conclusion, title: 'JAVA工程师', reason: '职位行状态', evidence: [], checkedAt: '', frame: picture.frame })
   mount(); await flush()
-  expect(root.querySelector('[aria-label="平台核对结果"] h4')?.textContent).toBe(label)
+  expect(root.querySelector('[aria-label="平台核对结果"] h4')?.textContent).toBe('本次发布结果尚未确认')
   expect(api.actPublicationExecution).not.toHaveBeenCalled()
 })
 it('can close while reading and ignores a late task result without terminating the desktop', async () => {

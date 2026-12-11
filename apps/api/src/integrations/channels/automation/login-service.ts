@@ -216,11 +216,14 @@ export class LocalChannelLoginService implements ChannelLoginService {
       if (entry.saveRequested) throw stale()
       if (action.kind === 'login_mode' || action.kind === 'verify_login') {
         if (!entry.guidedReady) throw new ChannelLoginError(409, 'CHANNEL_GUIDED_LOGIN_UNAVAILABLE', '当前执行器尚不支持引导登录，请升级执行器')
+        entry.loginFeedback = undefined
+        if (action.kind === 'login_mode') entry.smsFeedback = undefined
         const result = await entry.child.request('act', { action }) as { loginFeedback?: ChannelLoginView['loginFeedback']; loginVerified?: boolean }
         if (!result?.loginFeedback || !['ready', 'verifying', 'needs_attention'].includes(result.loginFeedback.state)
+          || (result.loginFeedback.stage !== undefined && (result.loginFeedback.state !== 'ready' || !['qr_ready', 'sms_ready', 'authenticated'].includes(result.loginFeedback.stage)))
           || typeof result.loginFeedback.reason !== 'string' || result.loginFeedback.reason.length > 500) throw new ChannelLoginError(503, 'CHANNEL_LOGIN_RESULT_INVALID', '登录状态核验结果不明，尚未保存')
         entry.loginFeedback = result.loginFeedback
-        if (action.kind === 'verify_login' && result.loginVerified === true && result.loginFeedback.state === 'ready') {
+        if (action.kind === 'verify_login' && result.loginVerified === true && result.loginFeedback.state === 'ready' && (!result.loginFeedback.stage || result.loginFeedback.stage === 'authenticated')) {
           entry.loginVerified = true
           entry.saveRequested = true
           return this.save(entry)
