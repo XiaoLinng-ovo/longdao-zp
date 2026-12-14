@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smartrecruit-boss-service"
+version = "0.1.0"
+description = "Standalone BOSS execution workflows and Windows browser runner"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+windows = ["playwright>=1.48,<2", "psutil>=6,<8"]
+
+[tool.setuptools.packages.find]
+include = ["boss_service*"]
