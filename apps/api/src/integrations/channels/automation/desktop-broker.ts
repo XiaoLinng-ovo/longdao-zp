@@ -13,7 +13,8 @@ import { ChannelLoginError } from './login-store.js'
 import { desktopError } from './desktop-errors.js'
 
 type Binding = ChannelConnectionScope & { sessionId: string; generation: number }
-interface Entry { binding: Binding; child: LoginChild; busy: boolean; expires: number; closed: boolean; result?: unknown; cleanup?: Promise<void> | undefined }
+interface Entry { binding: Binding; child: LoginChild; busy: boolean; expires: number; closed: boolean; result?: unknown;
+  cleanup?: Promise<void> | undefined; idle?: Promise<void>; signalIdle?: (() => void) | undefined; stopRequested?: boolean }
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
 const hash = (value: string) => createHash('sha256').update(value).digest()
 const MAX_BODY = 6 * 1024 * 1024
@@ -131,7 +132,15 @@ export function createDesktopBroker({ token, capacity = 2, now = Date.now, confi
         reply(res, entries.has(binding.sessionId) ? 503 : 200,
           entries.has(binding.sessionId) ? { ok: false } : { ok: true, value: { closed: true } }); return
       }
-      if (entry.busy) { reply(res, 409, { ok: false }); return }
+      if (entry.busy) {
+        if (method !== 'stop' || data.capture === true || !entry.idle) { reply(res, 409, { ok: false }); return }
+        entry.stopRequested = true
+        await entry.idle
+        await discard(entry)
+        reply(res, entries.has(binding.sessionId) ? 503 : 200,
+          entries.has(binding.sessionId) ? { ok: false } : { ok: true, value: { closed: true } }); return
+      }
+      if (entry.stopRequested && method !== 'stop' && method !== 'release') { reply(res, 409, { ok: false }); return }
       if (method === 'release') { await discard(entry); reply(res, 200, { ok: true, value: { closed: !entries.has(binding.sessionId) } }); return }
       if (now() >= entry.expires) {
         await discard(entry)
@@ -145,6 +154,7 @@ export function createDesktopBroker({ token, capacity = 2, now = Date.now, confi
         reply(res, 410, { ok: false }); return
       }
       entry.busy = true
+      entry.idle = new Promise(resolve => { entry.signalIdle = resolve })
       try {
         const value = await entry.child.request(method as 'init' | 'view' | 'act' | 'stop' | 'publication', method === 'init'
           ? { binding, profileArchive: data.profileArchive ?? null }
@@ -160,7 +170,10 @@ export function createDesktopBroker({ token, capacity = 2, now = Date.now, confi
         if (!await confirmAbsent(entry.binding, entry.child)) throw error
         entry.closed = true; entry.result = { closed: true }
         reply(res, 200, { ok: true, value: entry.result })
-      } finally { entry.busy = false }
+      } finally {
+        entry.busy = false
+        entry.signalIdle?.(); entry.signalIdle = undefined; delete entry.idle
+      }
     } catch (error) {
       const safe = desktopError(error instanceof ChannelLoginError ? error.code : undefined)
       if (!res.headersSent) reply(res, 503, { ok: false, code: safe.code })

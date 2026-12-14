@@ -7,7 +7,7 @@ const messages: Record<string, string> = {
   PUBLICATION_CONTENT_INVALID: '发布内容不符合平台要求，请检查发布草稿',
   PUBLICATION_PREPARE_FAILED: '平台填表执行异常，请查看平台画面',
   PUBLICATION_CONFIRMATION_STALE: '平台表单确认已失效，无法继续本次确认',
-  CHANNEL_DESKTOP_TIMEOUT: '平台执行器响应超时，会话状态无法确认，请关闭旧任务后重新打开平台',
+  CHANNEL_DESKTOP_TIMEOUT: '平台执行器响应超时，请在渠道账号的运行会话区域检查并恢复。若已确认发布，请先核对平台结果',
   CHANNEL_DESKTOP_UNAVAILABLE: '平台执行器连接异常，无法确认浏览器状态，请关闭任务后重试',
 }
 

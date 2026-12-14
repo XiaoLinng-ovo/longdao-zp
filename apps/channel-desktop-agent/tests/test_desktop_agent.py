@@ -336,12 +336,13 @@ class ProtocolTests(unittest.TestCase):
         assigned = scope()
         backend = FakeDesktop()
         backend.browser = type("Browser", (), {"pid": 1})()
+        backend.playwright = Mock()
         backend.paste_text = Mock()
         session = DesktopSession(assigned, backend)
         publication = Mock()
         publication.prepare.side_effect = RuntimeError("private platform details")
         stderr = io.StringIO()
-        with patch("sys.stderr", stderr), patch("desktop_agent.boss_form.BossFormAccessibility"), patch(
+        with patch("sys.stderr", stderr), patch("desktop_agent.playwright_form.BossPlaywrightForm"), patch(
             "desktop_agent.publication.BossPublication", return_value=publication
         ):
             request = {"id": 1, "method": "publication", "binding": assigned.copy(),
@@ -362,11 +363,12 @@ class ProtocolTests(unittest.TestCase):
         assigned = scope()
         backend = FakeDesktop()
         backend.browser = type("Browser", (), {"pid": 1})()
+        backend.playwright = Mock()
         backend.paste_text = Mock()
         session = DesktopSession(assigned, backend)
         request = {"id": 1, "method": "publication", "binding": assigned,
                    "command": {"kind": "prepare", "content": {}}}
-        with patch("desktop_agent.boss_form.BossFormAccessibility",
+        with patch("desktop_agent.playwright_form.BossPlaywrightForm",
                    side_effect=RuntimeError("private platform details")):
             with self.assertRaises(AgentError) as caught:
                 session.handle(request)

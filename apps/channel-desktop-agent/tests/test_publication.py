@@ -220,6 +220,32 @@ class PublicationTests(unittest.TestCase):
         result = self.prepare()
         self.assertEqual(self.agent.submit(result["digest"])["state"], "unknown")
 
+    def test_preclick_pause_is_not_reported_as_uncertain_click(self):
+        self.ui.clicked = False
+        def blocked():
+            raise PublicationPause("occluded before click")
+        self.ui.submit_once = blocked
+        prepared = self.prepare()
+        result = self.agent.submit(prepared["digest"])
+        self.assertEqual(result, {"state": "needs_attention", "reason": "occluded before click"})
+        self.assertEqual(self.ui.clicks, 0)
+
+    def test_pause_after_click_remains_unknown(self):
+        self.ui.clicked = True
+        def interrupted():
+            raise PublicationPause("page changed during click")
+        self.ui.submit_once = interrupted
+        prepared = self.prepare()
+        self.assertEqual(self.agent.submit(prepared["digest"])["state"], "unknown")
+
+    def test_validation_reason_is_returned_after_click(self):
+        self.ui.result_state = "needs_attention"
+        self.ui.validation_reason = "required category"
+        prepared = self.prepare()
+        result = self.agent.submit(prepared["digest"])
+        self.assertEqual(result, {"state": "needs_attention", "reason": "required category"})
+        self.assertEqual(self.ui.clicks, 1)
+
     def test_bad_origin_never_clicks(self):
         self.ui.origin = False
         self.assertEqual(self.prepare()["state"], "needs_attention")

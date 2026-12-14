@@ -48,6 +48,13 @@ export class ChannelPublicationExecutionStore {
     [this.organizationId, this.ownerUserId, connectionId])
     return !!result.rows[0]
   }
+  async restoreSuperseded(jobId: string, id: string, revision: number): Promise<void> {
+    await this.pool.query(`UPDATE ${this.schema}.channel_publication_executions e SET
+      superseded_at=NULL,revision=e.revision+1,updated_at=clock_timestamp()
+      WHERE e.organization_id=$1 AND e.owner_user_id=$2 AND e.job_id=$3 AND e.id=$4
+      AND e.revision=$5 AND e.superseded_at IS NOT NULL AND e.state=ANY($6::text[]) AND ${this.allowed}`,
+    [this.organizationId, this.ownerUserId, jobId, id, revision, CHANNEL_PUBLICATION_REPUBLISHABLE_STATES])
+  }
   async create(jobId: string, connectionId: string, draftRevision: number, sourceHash: string, connectionRevision: number,
     previous?: ChannelPublicationRepublishConfirmation): Promise<ChannelPublicationExecution> {
     const client = previous ? await this.pool.connect() : undefined
@@ -64,8 +71,8 @@ export class ChannelPublicationExecutionStore {
         if (superseded.rows.length !== 1) throw conflict()
       }
       const result = await (client ?? this.pool).query<ChannelPublicationExecution>(`INSERT INTO ${this.schema}.channel_publication_executions AS e
-       (organization_id,owner_user_id,connection_id,job_id,draft_revision,source_hash)
-       SELECT $1,$2,c.id,d.job_id,d.revision,d.source_hash FROM ${this.schema}.channel_browser_connections c
+       (organization_id,owner_user_id,connection_id,job_id,draft_revision,source_hash,session_id)
+       SELECT $1,$2,c.id,d.job_id,d.revision,d.source_hash,gen_random_uuid() FROM ${this.schema}.channel_browser_connections c
        JOIN ${this.schema}.channel_publication_drafts d ON d.organization_id=c.organization_id AND d.owner_user_id=c.owner_user_id AND d.connection_id=c.id
        WHERE c.organization_id=$1 AND c.owner_user_id=$2 AND c.id=$4 AND c.provider='boss' AND c.status NOT IN ('disabled','running')
        AND c.revision=$7 AND d.job_id=$3 AND d.revision=$5 AND d.source_hash=$6 AND ${this.allowed}

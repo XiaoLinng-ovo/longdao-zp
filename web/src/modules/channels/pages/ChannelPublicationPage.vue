@@ -176,7 +176,13 @@ async function openExecution(resume = false) {
     if (currentScope !== scope() || version !== generation) return
     publicationConnection.value = account
     publication.value = { ...result, jobId: jobId.value }
-  } catch (cause) { if (currentScope === scope()) error.value = describeApiFailure(cause, '打开平台发布任务失败').message }
+  } catch (cause) {
+    if (currentScope === scope()) {
+      error.value = describeApiFailure(cause, '打开平台发布任务失败').message
+      launching.value = false
+      await reload(false)
+    }
+  }
   finally { launching.value = false }
 }
 function closeExecution() { publication.value = null; publicationConnection.value = null; void reload(false) }

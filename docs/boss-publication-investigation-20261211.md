@@ -108,6 +108,12 @@ No deployment, migration, ledger rewrite, or new real submission occurred.
 Sanitized host ingestion and private evidence export remain unfinished;
 the diagnostics patch must not be represented as production-ready.
 
+## Playwright migration checkpoint
+
+岗位发布流程已切换到 Python Playwright 的 persistent Chromium context。发布按钮通过同源 DOM 语义和结构动态定位，要求唯一、可见、启用，并先用 Playwright actionability trial 检查，再 hover 和二次 trial，最后只执行一次真实 `locator.click()`。没有固定坐标、`force=True`、DOM 脚本点击或私有 BOSS 发布 API。
+
+点击前失败返回 `needs_attention`，点击已发出但没有可见成功/审核回执返回 `unknown`，不会自动重试。离线探针覆盖正常、屏幕外自动滚动、禁用、重复按钮、表单校验和无回执场景；测试只证明本地 fixture 的浏览器行为，不代表本轮已向 BOSS 真实提交。登录和只读岗位检查仍使用旧的 AT-SPI 基础能力。
+
 ## Source checkpoint: dynamic pointer submission
 
 The final submit path now resolves a unique publish control through AT-SPI,

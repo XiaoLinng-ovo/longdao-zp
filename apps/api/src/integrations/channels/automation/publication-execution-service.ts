@@ -27,7 +27,7 @@ export function publicationSnapshot(value: unknown): ChannelPublicationSnapshot 
 
 export class ChannelPublicationExecutionService {
   constructor(private readonly scope: Omit<ChannelConnectionScope, 'connectionId'>,
-    private readonly store: Pick<ChannelPublicationExecutionStore, 'create' | 'list' | 'get' | 'transition' | 'isDesktopReleased'>,
+    private readonly store: Pick<ChannelPublicationExecutionStore, 'create' | 'list' | 'get' | 'transition' | 'isDesktopReleased' | 'restoreSuperseded'>,
     private readonly drafts: Pick<ChannelPublicationStore, 'list'>, private readonly login: ChannelLoginService,
     private readonly inspectionConnection?: (id: string) => Promise<ChannelConnectionRecord>) {}
   list(jobId: string) { return this.store.list(jobId) }
@@ -107,18 +107,27 @@ export class ChannelPublicationExecutionService {
     const draft = (await this.drafts.list(source.jobId)).find(item => item.connectionId === input.connectionId)
     if (!draft || draft.revision !== input.expectedRevision || draft.sourceHash !== source.hash
       || draft.content.title !== source.title || channelPublicationMissingFields(draft.content).length) throw invalid()
-    const execution = await this.store.create(source.jobId, input.connectionId, draft.revision, source.hash, Number(input.connectionRevision),
-      previous as ChannelPublicationRepublishConfirmation | undefined)
+    const republish = previous as ChannelPublicationRepublishConfirmation | undefined
+    const execution = await this.store.create(source.jobId, input.connectionId, draft.revision, source.hash, Number(input.connectionRevision), republish)
     let view: ChannelLoginView | undefined
     try {
-      view = await this.login.start(this.binding(execution), Number(input.connectionRevision))
+      view = await this.login.start(this.binding(execution), Number(input.connectionRevision), execution.sessionId ?? undefined)
       const saved = await this.store.transition(source.jobId, execution.id, execution.revision, ['opening'],
         { state: 'waiting_login', sessionId: view.sessionId })
       return { execution: saved, login: view }
     } catch (error) {
       if (view) await this.login.stop(this.binding(execution), view.sessionId).catch(() => undefined)
-      await this.store.transition(source.jobId, execution.id, execution.revision, ['opening'],
-        { state: 'failed', reason: '平台桌面启动失败，未提交岗位' }).catch(() => undefined)
+      const released = await this.store.isDesktopReleased(execution.connectionId).catch(() => false)
+      const failed = await this.store.transition(source.jobId, execution.id, execution.revision, ['opening'],
+        { state: released ? 'failed' : 'needs_attention', reason: released
+          ? '平台桌面启动失败，未提交岗位，运行资源已释放'
+          : '平台桌面启动异常，本次未提交岗位，运行会话关闭尚未确认，请检查并恢复' }).catch(() => undefined)
+      if (!released && execution.sessionId && failed?.sessionId !== execution.sessionId) {
+        await this.store.transition(source.jobId, execution.id, execution.revision, ['opening'],
+          { state: 'needs_attention', sessionId: execution.sessionId,
+            reason: '平台桌面启动异常，本次未提交岗位，运行会话关闭尚未确认，请检查并恢复' }).catch(() => undefined)
+      }
+      if (republish && !released) await this.store.restoreSuperseded(source.jobId, republish.id, republish.revision + 1).catch(() => undefined)
       throw error
     }
   }
@@ -195,7 +204,7 @@ export class ChannelPublicationExecutionService {
   }
   async close(jobId: string, id: string, revision: number): Promise<ChannelPublicationExecution> {
     const execution = await this.store.get(jobId, id)
-    if (execution.revision !== revision || execution.state === 'submitting' || execution.state === 'opening') throw unavailable()
+    if (execution.revision !== revision || execution.state === 'submitting') throw unavailable()
     if (execution.sessionId) {
       try {
         const stopped = await this.login.stop(this.binding(execution), execution.sessionId)
@@ -206,7 +215,9 @@ export class ChannelPublicationExecutionService {
           || !await this.store.isDesktopReleased(execution.connectionId)) throw error
       }
     }
-    if (!preparable.includes(execution.state as typeof preparable[number])) return execution
-    return this.store.transition(jobId, id, revision, [...preparable], { state: 'cancelled', reason: '用户关闭，未提交岗位' })
+    if (!execution.sessionId && !await this.store.isDesktopReleased(execution.connectionId))
+      throw new ChannelLoginError(409, 'CHANNEL_LOGIN_RECOVERY_REQUIRED', '该历史任务未关联运行会话，请使用账号的检查并恢复入口')
+    if (execution.state !== 'opening' && !preparable.includes(execution.state as typeof preparable[number])) return execution
+    return this.store.transition(jobId, id, revision, ['opening', ...preparable], { state: 'cancelled', reason: '用户关闭，未提交岗位' })
   }
 }

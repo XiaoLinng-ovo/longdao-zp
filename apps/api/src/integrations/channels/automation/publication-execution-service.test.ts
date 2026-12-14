@@ -23,12 +23,13 @@ function fixture() {
   const view: ChannelLoginView = { sessionId, sequence: 1, state: 'waiting_login', expiresAt: new Date(Date.now() + 60_000).toISOString(), frame: null }
   const store = {
     async isDesktopReleased() { return released },
+    async restoreSuperseded(_jobId: string, _id: string, _revision: number) {},
     async list() { return current ? [structuredClone(current)] : [] },
     async get() { if (!current) throw Error('not found'); return structuredClone(current) },
     async create() {
       if (current && !['failed', 'cancelled'].includes(current.state)) throw Error('conflict')
       current = { id: randomUUID(), jobId: source.jobId, connectionId, draftRevision: 3, sourceHash: source.hash,
-        sessionId: null, state: 'opening', revision: 1, snapshot: null, confirmationDigest: null,
+        sessionId, state: 'opening', revision: 1, snapshot: null, confirmationDigest: null,
         confirmationExpiresAt: null, reason: '', updatedAt: new Date().toISOString() }
       return structuredClone(current)
     },
@@ -60,7 +61,7 @@ function fixture() {
       content: { ...source.defaults, recruitmentType: 'social_full_time', experience, salaryMin: 8000, salaryMax: 12000 }, status: 'draft', updatedAt: '' }] } }, login)
   const start = () => service.start(source, { connectionId, expectedRevision: 3, expectedSourceHash: source.hash, connectionRevision: 1 })
   return { service, start, store, get published() { return published }, get starts() { return starts }, get stopCount() { return stopCount },
-    failPublication() { failPublication = true }, failStart() { failStart = true }, failPrepare(error: Error) { prepareError = error }, changeDraft() { draftRevision++ },
+    failPublication() { failPublication = true }, failStart(desktopReleased: boolean) { failStart = true; released = desktopReleased }, failPrepare(error: Error) { prepareError = error }, changeDraft() { draftRevision++ },
     setResult(value: unknown) { result = value },
     setExperience(value: ChannelPublicationContent['experience']) { experience = value },
     missingSession(desktopReleased: boolean) { stopError = new ChannelLoginError(404, 'CHANNEL_LOGIN_NOT_FOUND', 'missing'); released = desktopReleased },
@@ -190,8 +191,14 @@ test('a crash after durable submitting intent blocks cancellation and later star
   assert.equal(f.published, 0)
 })
 test('opening failure can be retried because no platform publish occurred', async () => {
-  const f = fixture(); f.failStart(); await assert.rejects(f.start())
+  const f = fixture(); f.failStart(true); await assert.rejects(f.start())
   assert.equal((await f.store.get()).state, 'failed'); assert.equal(f.published, 0)
+})
+test('opening failure retains the reserved session when desktop release is unconfirmed', async () => {
+  const f = fixture(); f.failStart(false); await assert.rejects(f.start())
+  assert.equal((await f.store.get()).state, 'needs_attention')
+  assert.equal((await f.store.get()).sessionId, sessionId)
+  assert.equal(f.published, 0)
 })
 test('platform pre-click pause returns to needs attention, arbitrary success assertions become unknown', async () => {
   for (const state of ['needs_attention', 'invented_success']) {

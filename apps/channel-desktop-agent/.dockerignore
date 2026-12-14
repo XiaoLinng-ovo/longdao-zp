@@ -1,6 +1,7 @@
 *
 !Dockerfile
 !entrypoint.sh
+!requirements.txt
 !desktop_agent/
 !desktop_agent/*.py
 !fixtures/

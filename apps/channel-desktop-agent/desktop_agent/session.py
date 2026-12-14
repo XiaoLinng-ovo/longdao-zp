@@ -134,11 +134,10 @@ class DesktopSession:
             try:
                 if self.publication is None:
                     from .publication import BossPublication
-                    from .boss_form import BossFormAccessibility
+                    from .playwright_form import BossPlaywrightForm
                     from .publication_diagnostics import PublicationDiagnostics
-                    ui = BossFormAccessibility(self.backend.browser.pid,
-                        lambda: self.state == "active" and self.clock() < self.expires, self.backend.paste_text,
-                        pointer_click=getattr(self.backend, 'pointer_click', None))
+                    ui = BossPlaywrightForm(self.backend.playwright.context,
+                        lambda: self.state == "active" and self.clock() < self.expires)
                     ui.diagnostics = PublicationDiagnostics(self.binding["sessionId"], ui, self.backend.capture)
                     self.publication = BossPublication(ui, self.binding, self.clock)
                 return self.publication.prepare(command["content"])

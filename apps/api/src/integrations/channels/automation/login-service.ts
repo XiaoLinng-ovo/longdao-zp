@@ -10,7 +10,7 @@ import { remoteLoginChild } from './remote-login-child.js'
 import type { RepositoryPool } from '../../../recruiting/repositories/types.js'
 
 export interface ChannelLoginService {
-  start(scope: ChannelConnectionScope, expectedRevision: number): Promise<ChannelLoginView>
+  start(scope: ChannelConnectionScope, expectedRevision: number, sessionId?: string): Promise<ChannelLoginView>
   read(scope: ChannelConnectionScope, sessionId: string): Promise<ChannelLoginView>
   act(scope: ChannelConnectionScope, sessionId: string, sequence: number, action: ChannelLoginAction): Promise<ChannelLoginView>
   stop(scope: ChannelConnectionScope, sessionId: string): Promise<ChannelLoginView>
@@ -64,7 +64,7 @@ export class LocalChannelLoginService implements ChannelLoginService {
       ...(state === 'saved' && entry.loginVerified ? { loginVerified: true as const } : {}) }
   }
   private async finish(entry: Entry): Promise<ChannelLoginView> {
-    if (entry.terminal) return entry.terminal
+    if (entry.terminal && entry.terminal.state !== 'recovery_required') return entry.terminal
     try {
       if (!entry.stopped) {
         const stopped = await entry.child.request('stop', { capture: false }) as { closed?: boolean }
@@ -77,7 +77,10 @@ export class LocalChannelLoginService implements ChannelLoginService {
       // A timeout/crash is not proof of browser termination. Keep its durable capacity slot.
       await this.store.recovery(entry.scope, entry.reservation.sessionId, this.runtimeId).catch(() => undefined)
       entry.terminal = this.terminal(entry, 'recovery_required')
-    } finally { entry.child.abandon(); entry.pendingSnapshot = undefined; entry.pendingEnvelope = undefined }
+      entry.lastAction = this.now()
+      return entry.terminal
+    }
+    entry.child.abandon(); entry.pendingSnapshot = undefined; entry.pendingEnvelope = undefined
     entry.lastAction = this.now()
     return entry.terminal
   }
@@ -95,7 +98,6 @@ export class LocalChannelLoginService implements ChannelLoginService {
       } catch {
         await this.store.recovery(entry.scope, entry.reservation.sessionId, this.runtimeId).catch(() => undefined)
         entry.terminal = this.terminal(entry, 'recovery_required')
-        entry.child.abandon()
         return entry.terminal
       }
     }
@@ -142,10 +144,12 @@ export class LocalChannelLoginService implements ChannelLoginService {
       ...(entry.loginFeedback ? { loginFeedback: entry.loginFeedback } : {}),
       ...(entry.smsFeedback ? { smsFeedback: entry.smsFeedback } : {}) }
   }
-  async start(input: ChannelConnectionScope, expectedRevision: number): Promise<ChannelLoginView> {
+  async start(input: ChannelConnectionScope, expectedRevision: number, requestedSessionId: string = randomUUID()): Promise<ChannelLoginView> {
     const scope = normalizeChannelScope(input)
     if (this.closing || scope.provider !== 'boss') throw new ChannelLoginError(503, 'CHANNEL_LOGIN_DISABLED', '渠道登录服务未启用')
-    const reservation = await this.store.acquire(scope, expectedRevision, randomUUID(), this.runtimeId, this.capacity)
+    if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(requestedSessionId))
+      throw new ChannelLoginError(400, 'CHANNEL_LOGIN_INPUT_INVALID', '登录参数无效')
+    const reservation = await this.store.acquire(scope, expectedRevision, requestedSessionId, this.runtimeId, this.capacity)
     if (this.closing) {
       await this.store.finish(scope, reservation.sessionId, this.runtimeId, null)
       throw new ChannelLoginError(503, 'CHANNEL_LOGIN_DISABLED', '登录服务正在关闭')
@@ -184,7 +188,12 @@ export class LocalChannelLoginService implements ChannelLoginService {
       await this.store.assertActive(scope, reservation.sessionId, this.runtimeId)
       try { return await this.render(entry) }
       catch { return this.terminal(entry, 'page_unavailable') }
-    } catch (error) { await this.finish(entry); throw error }
+    } catch (error) {
+      const stopped = await this.finish(entry)
+      if (stopped.state === 'recovery_required')
+        throw new ChannelLoginError(503, 'CHANNEL_LOGIN_RECOVERY_REQUIRED', '桌面启动异常，关闭尚未确认，请检查并恢复运行会话')
+      throw error
+    }
     finally { entry.busy = false }
   }
   private async operate(input: ChannelConnectionScope, sessionId: string,
@@ -268,7 +277,11 @@ export class LocalChannelLoginService implements ChannelLoginService {
   async sweep(): Promise<void> {
     for (const [id, entry] of this.entries) {
       if (entry.busy) continue
-      if (entry.terminal) { if (this.now() - entry.lastAction > 60_000) this.entries.delete(id); continue }
+      if (entry.terminal) {
+        if (entry.terminal.state === 'recovery_required') continue
+        if (this.now() - entry.lastAction > 60_000) this.entries.delete(id)
+        continue
+      }
       if (this.now() >= Date.parse(entry.reservation.expiresAt)) {
         await this.stop(entry.scope, id).catch(() => undefined)
       }

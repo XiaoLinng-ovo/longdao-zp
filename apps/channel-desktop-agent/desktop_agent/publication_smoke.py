@@ -1,36 +1,11 @@
-"""Offline-only real Chromium accessibility probe. Never reads platform accounts."""
+"""Offline-only real Chromium Playwright probe. Never reads platform accounts."""
 import json
 import time
 import sys
 from pathlib import Path
 
-from .accessibility import BossAccessibility
-from .boss_form import BossFormAccessibility
 from .linux_backend import LinuxDesktop
 from .publication import BossPublication, PublicationPause
-
-
-class FixtureAccessibility(BossAccessibility):
-    def document(self):
-        doc = self.document_node()
-        if doc.queryDocument().getAttributeValue("URI") != (Path(__file__).resolve().parents[1] / "fixtures/publication-probe.html").as_uri():
-            raise PublicationPause("Offline probe origin mismatch")
-        return doc
-
-
-class ObservedFixtureAccessibility(BossFormAccessibility):
-    def document(self):
-        doc = self.document_node()
-        deadline = time.monotonic() + 5
-        while True:
-            doc.clear_cache()
-            uri = doc.queryDocument().getAttributeValue("URI")
-            if uri.split("#", 1)[0] == (Path(__file__).resolve().parents[1] / "fixtures/boss-form-probe.html").as_uri():
-                break
-            if uri != "about:blank" or time.monotonic() >= deadline:
-                raise PublicationPause("Offline observed form origin mismatch: " + uri)
-            time.sleep(.2)
-        return doc
 
 
 def main():
@@ -41,9 +16,9 @@ def main():
     observed = bool(args and args[0] == "--observed-form")
     scenario = args[1] if len(args) == 2 and observed else "normal"
     if args not in ([], ["--observed-form"]) and (not observed or len(args) != 2 or scenario not in
-            ("offscreen", "noop", "validation", "disabled", "duplicate")):
+            ("normal", "offscreen", "noop", "validation", "disabled", "duplicate")):
         raise RuntimeError("Unsupported offline probe arguments")
-    fixture = Path(__file__).resolve().parents[1] / ("fixtures/boss-form-probe.html" if observed else "fixtures/publication-probe.html")
+    fixture = Path(__file__).resolve().parents[1] / "fixtures/boss-form-probe.html"
     def arguments(profile, login=False, proxy=None):
         args = browser_arguments(profile, login, proxy)
         return args[:-1] + ["--app=" + fixture.as_uri() + ("#" + scenario if observed else "")]
@@ -51,8 +26,11 @@ def main():
         backend = LinuxDesktop()
     try:
         time.sleep(2)
-        adapter = ObservedFixtureAccessibility if observed else FixtureAccessibility
-        ui = adapter(backend.browser.pid, paste_text=backend.paste_text, pointer_click=backend.pointer_click)
+        from .playwright_form import BossPlaywrightForm
+        class OfflineForm(BossPlaywrightForm):
+            def trusted_url(self, url):
+                return url.split('#', 1)[0] == fixture.as_uri()
+        ui = OfflineForm(backend.playwright.context)
         from .publication_diagnostics import PublicationDiagnostics
         ui.diagnostics = PublicationDiagnostics("offline-" + scenario, ui, backend.capture)
         agent = BossPublication(ui, {"sessionId": "offline-only", "generation": 1})
@@ -70,14 +48,14 @@ def main():
             Path("/artifacts/offline-publication.jpg").write_bytes(backend.capture()[0])
         before = ui.publication_evidence()
         result = agent.submit(prepared["digest"])
-        handler_received = any(node.name == "OFFLINE_HANDLER_RECEIVED" for node in ui.nodes())
-        expected = "needs_attention" if scenario in ("disabled", "duplicate") else "unknown" if scenario in ("noop", "validation") else "submitted"
+        handler_received = backend.playwright.page.get_by_text("OFFLINE_HANDLER_RECEIVED", exact=True).count() == 1
+        expected = "needs_attention" if scenario in ("disabled", "duplicate", "validation") else "unknown" if scenario == "noop" else "submitted"
         print(json.dumps({"scenario": scenario, "state": result["state"], "expected": expected,
                           "handlerReceived": handler_received, "before": before,
                           "after": ui.publication_evidence()}, ensure_ascii=True), flush=True)
         if result["state"] != expected or (observed and handler_received != (scenario not in ("disabled", "duplicate"))):
             raise RuntimeError("Offline submit failed")
-        print(json.dumps({"offlineAccessibilityPassed": True, "platformAcceptance": "not_run", "state": result["state"]}), flush=True)
+        print(json.dumps({"offlinePlaywrightPassed": True, "platformAcceptance": "not_run", "state": result["state"]}), flush=True)
     finally:
         if not backend.close():
             raise RuntimeError("Desktop termination unconfirmed")

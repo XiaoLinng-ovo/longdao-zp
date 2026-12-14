@@ -45,6 +45,7 @@ class LinuxDesktop:
             raise AgentError("DESKTOP_RESOLUTION_INVALID")
         self.root = Path(tempfile.mkdtemp(prefix="smartrecruit-desktop-p0-"))
         self.browser = None
+        self.playwright = None
         self.wm = None
         self.closed = False
         self.profile_ready = False
@@ -61,7 +62,9 @@ class LinuxDesktop:
                 from .profile import restore_profile
                 restore_profile(self.profile, profile_archive)
             self.wm = self._start(["/usr/bin/openbox"], env)
-            self.browser = self._start(browser_arguments(self.profile, login, proxy), env)
+            from .playwright_browser import PlaywrightBrowser
+            self.playwright = PlaywrightBrowser(self.profile, browser_arguments(self.profile, login, proxy), env)
+            self.browser = self.playwright
             time.sleep(1)
             if self.browser.poll() is not None:
                 raise AgentError("DESKTOP_BROWSER_START_FAILED")
@@ -218,6 +221,8 @@ class LinuxDesktop:
         self.display.sync()
 
     def _close_browser_window(self):
+        if getattr(self, "playwright", None) is not None:
+            return self.playwright.close()
         if self.browser is None or self.browser.poll() is not None:
             return False
         from Xlib import X, protocol
@@ -292,6 +297,8 @@ class LinuxDesktop:
             except Exception:
                 self.profile_ready = False
         confirmed = True
+        if getattr(self, "playwright", None) is not None:
+            confirmed = self.playwright.ensure_stopped()
         for process in reversed(self._groups):
             try:
                 # Stop the whole process group, not only the Chrome parent PID.

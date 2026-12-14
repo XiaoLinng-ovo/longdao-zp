@@ -1,4 +1,4 @@
-"""Fail-closed BOSS form workflow over desktop accessibility, never private APIs/CDP."""
+"""Fail-closed BOSS form workflow over the session's browser adapter."""
 import hashlib
 import json
 import secrets
@@ -178,12 +178,18 @@ class BossPublication:
             stage = 'receipt'
             self.trace("after_click")
             result = self.ui.result()
+            if result == "needs_attention":
+                self.trace("result", outcome=result)
+                return {"state": result, "reason": getattr(self.ui, 'validation_reason', None) or "请检查平台表单校验提示"}
             if result not in ("submitted", "pending_review", "published"):
                 result = "unknown"
             self.trace("result", outcome=result)
             return {"state": result, "reason": "发布动作调用已返回，但不能据此确认平台接收；等待后未识别到本次成功或审核回执，请查看原窗口，勿重复发布" if result == "unknown" else "平台已返回发布结果"}
         except Exception as error:
             self.trace("exception", phase=stage, errorType=type(error).__name__)
+            if (stage == "click" and isinstance(error, PublicationPause)
+                    and getattr(self.ui, "clicked", None) is False):
+                return {"state": "needs_attention", "reason": error.reason}
             return {"state": "unknown", "reason": (
                 "发布点击结果不确定，不能安全重试；请查看原窗口，勿重复发布" if stage == 'click' else
                 "发布点击后读取平台回执中断，结果不确定；请查看原窗口，勿重复发布")}

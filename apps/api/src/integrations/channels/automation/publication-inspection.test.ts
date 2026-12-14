@@ -18,6 +18,7 @@ function fixture() {
     async get(jobId, id) { assert.equal(jobId, execution.jobId); assert.equal(id, execution.id); return structuredClone(execution) },
     async list() { return [] }, async create() { throw Error('must not create') },
     async transition() { throw Error('must not mutate the original ledger') },
+    async restoreSuperseded() { throw Error('must not mutate the original ledger') },
     async isDesktopReleased(id) { assert.equal(id, connection.id); return released },
   }, { async list() { throw Error('must not use a mutable draft') } }, {
     async start(binding, revision) { assert.deepEqual(binding, { ...scope, connectionId: connection.id }); assert.equal(revision, 7); starts++; return view },
