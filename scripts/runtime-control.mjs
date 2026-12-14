@@ -62,8 +62,10 @@ export async function control(action, { root = resolve(import.meta.dirname, '..'
   let active
   try { active = JSON.parse(readFileSync(join(state, 'active-release.json'), 'utf8')) }
   catch (error) { if (error.code !== 'ENOENT') throw error }
-  const release = selected >= 0 ? resolve(args[selected + 1]) : active?.directory
-  const requireSameOrigin = Boolean(release && (!active || resolve(active.directory) !== resolve(release)))
+  if (selected >= 0 && args.includes('--source')) throw new Error('RUNTIME_MODE: Choose --source or --release')
+  const source = args.includes('--source') || (selected < 0 && active?.mode === 'source')
+  const release = args.includes('--source') ? root : selected >= 0 ? resolve(args[selected + 1]) : active?.directory
+  const requireSameOrigin = Boolean(release && (source || !active || resolve(active.directory) !== resolve(release)))
   // Doctor must inspect the same explicit profile used by status/start, not a
   // release-local `.env` that is absent from sealed artifacts by design.
   if (action === 'doctor') {
@@ -98,7 +100,7 @@ export async function control(action, { root = resolve(import.meta.dirname, '..'
     let manifest, configurationHash
     if (action === 'start') {
       if (!release) throw new Error('RELEASE_REQUIRED: Run npm run runtime:prepare, then runtime:start -- --release <candidate>. Startup never builds or migrates.')
-      manifest = await verifyRelease(release)
+      manifest = source ? { id: 'source' } : await verifyRelease(release)
       const report = await diagnose(release, { env: configuration.env, requireSameOrigin })
       if (!report.ready) {
         log('error', 'PRECHECK_FAILED: ' + report.checks.filter(item => !item.ok).map(item => item.name + ': ' + item.message).join('; '))
@@ -163,7 +165,7 @@ export async function control(action, { root = resolve(import.meta.dirname, '..'
       const deadline = Date.now() + 60000
       do { probes = await probeRuntime(configuration.ports, manifest.id); if (probes.ready) break; await delay(1000) } while (Date.now() < deadline)
       if (!probes.ready) throw new Error('STARTUP_NOT_READY: ' + Object.keys(probes.checks).filter(key => !probes.checks[key].ok).join(', ') + '. See runtime:logs; active release unchanged.')
-      const next = { id: manifest.id, directory: release, configurationHash, activatedAt: new Date().toISOString() }
+      const next = { id: manifest.id, mode: source ? 'source' : 'release', directory: release, configurationHash, activatedAt: new Date().toISOString() }
       const temporary = join(state, 'active-release.json.tmp')
       writeFileSync(temporary, JSON.stringify(next, null, 2), { mode: 0o600 })
       renameSync(temporary, join(state, 'active-release.json'))

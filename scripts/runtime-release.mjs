@@ -126,6 +126,8 @@ export async function prepareRelease(root, destination, { pnpmCli, pnpmStore, pr
   let previousRelease = previousReleaseDirectory ? {directory:resolve(previousReleaseDirectory)} : undefined
   try { if (!previousRelease) previousRelease = JSON.parse(await readFile(join(root, 'logs/runtime/active-release.json'), 'utf8')) }
   catch (error) { if (error.code !== 'ENOENT') throw error }
+  // Only sealed releases have a manifest from which public assets can be retained.
+  if (previousRelease?.mode === 'source') previousRelease = undefined
   if (previousRelease) {
     if (!previousReleaseDirectory && !inside(join(root, 'logs/runtime/releases'), resolve(previousRelease.directory))) throw new Error('RELEASE_ASSET: Previous release escapes runtime directory')
     await retainPreviousWebAssets(destination, previousRelease.directory)

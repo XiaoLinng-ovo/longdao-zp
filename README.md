@@ -58,8 +58,8 @@ Windows 源码环境可以直接双击仓库根目录的 `一键启动.bat`，�
 .\start-all.bat
 ```
 
-该脚本会检查并尝试启动本机 PostgreSQL、准备 `.env`、启动 API/Worker/Web，然后打开浏览器。若 `.env` 将 `FUNASR_BASE_URL` 配置为本机 `http://127.0.0.1:10095/transcribe`，一键启动也会自动启动本地 FunASR；如果服务已运行则复用。若同时配置本机 `FASTER_WHISPER_BASE_URL=http://127.0.0.1:10096/transcribe`，一键启动也会按需启动 faster-whisper 后备服务。两个服务都采用懒加载，模型在第一次实际转写时加载。源码模式下如果未配置 MinIO，会自动使用本地 `data/resumes/quarantine` 目录保存简历文件。
-如果 `3100`、`4001` 或 `5174` 已被其他项目占用，启动脚本会校验服务身份，并为龙道招聘系统自动选择后续可用端口，避免误打开其他应用。
+该脚本默认从当前工作区构建 API、Worker、Web 和共享包，再以受管理的本机进程直接启动代码；不会启动 Docker Compose，也不会自动执行数据库迁移或开发种子。`--release <目录>` 可显式启动已有的校验发布包；常规部署仍可使用发布包入口。端口被占用时脚本停止并报告，不会接管或杀死其他进程。PostgreSQL 继续使用 `.env` 中配置的现有本机数据库。若 `.env` 配置了本机 `OCR_SERVICE_URL`、`FUNASR_BASE_URL` 或 `FASTER_WHISPER_BASE_URL`，一键启动会检查服务身份并复用已有服务，否则在对应 Python 虚拟环境存在且端口空闲时启动源码服务。FunASR、faster-whisper 的模型按其服务配置加载，可能需要预热或下载。渠道网页登录继续使用独立的 Docker 浏览器执行器，不属于主应用容器启动。
+如果 `3100`、`4001` 或 `5174` 已被其他项目占用，启动脚本会停止并报告冲突，不会切换端口或接管其他应用。
 
 ## Docker 部署
 
