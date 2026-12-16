@@ -167,6 +167,29 @@ test('enabled platforms can be selected without API credentials; disabled platfo
   } finally { allowedProviders = ['boss']; current = record() }
 })
 
+test('logout clears only the authenticated connection after explicit confirmation', async () => {
+  current = { ...record(), status: 'ready_idle', revision: 4, bossCliBound: true }
+  const loggedOut: Array<{ organizationId: string; ownerUserId: string; connectionId: string; revision: number }> = []
+  login = {
+    async start() { throw new Error('unexpected start') },
+    async read() { throw new Error('unexpected read') },
+    async act() { throw new Error('unexpected act') },
+    async stop() { throw new Error('unexpected stop') },
+    async logout(scope, revision) {
+      loggedOut.push({ organizationId: scope.organizationId, ownerUserId: scope.ownerUserId, connectionId: scope.connectionId, revision })
+      current = { ...current, status: 'login_required', revision: current.revision + 1, bossCliBound: false }
+    },
+    async close() {},
+  }
+  try {
+    assert.equal((await request(`/${connectionId}/logout`, 'POST', { expectedRevision: 4 })).status, 400)
+    assert.equal((await request(`/${connectionId}/logout`, 'POST', { expectedRevision: 4, confirmed: false })).status, 400)
+    assert.equal((await request(`/${otherId}/logout`, 'POST', { expectedRevision: 4, confirmed: true })).status, 404)
+    assert.equal((await request(`/${connectionId}/logout`, 'POST', { expectedRevision: 4, confirmed: true })).status, 200)
+    assert.deepEqual(loggedOut, [{ organizationId, ownerUserId, connectionId, revision: 4 }])
+  } finally { login = undefined }
+})
+
 test('recovery requires confirmation and current revision, and stays inside the authenticated connection scope', async () => {
   current = { ...record(), status: 'running', revision: 2 }
   const recovered: Array<{ organizationId: string; ownerUserId: string; connectionId: string; revision: number }> = []

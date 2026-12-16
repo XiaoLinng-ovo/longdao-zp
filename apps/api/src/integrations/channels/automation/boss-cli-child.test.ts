@@ -153,6 +153,18 @@ test('business operations run only after the scoped directory proves the exact b
   assert.deepEqual(f.calls, ['hr.whoami'])
 })
 
+test('supports logout and local publication status/cancel commands only for a bound account directory', async t => {
+  const cancelled = { publicationId: id, state: 'cancelled' }
+  const f = await fixture(t, command => command === 'logout' ? { message: '已退出登录' }
+    : command === 'hr.jobs.publish.status' ? { publicationId: id, state: 'submitted', result: { jobId: 'receipt-1' } }
+      : command === 'hr.jobs.publish.cancel' ? cancelled : { unexpected: true })
+  await f.init('publication')
+  assert.deepEqual(await f.child.request('publication', { command: { kind: 'logout' } }), { message: '已退出登录' })
+  assert.equal((await f.child.request('publication', { command: { kind: 'status', publicationId: id } }) as { state: string }).state, 'submitted')
+  assert.deepEqual(await f.child.request('publication', { command: { kind: 'cancel', publicationId: id } }), cancelled)
+  assert.deepEqual(f.calls, ['logout', 'hr.jobs.publish.status', 'hr.jobs.publish.cancel'])
+})
+
 test('publication scopes Chinese draft without opening a login window; submission returns a receipt once', async t => {
   const f = await fixture(t, (command, input) => {
     if (command === 'hr.whoami') return whoami
@@ -164,6 +176,21 @@ test('publication scopes Chinese draft without opening a login window; submissio
   assert.equal((await f.submit() as { bossReceiptJobId: string }).bossReceiptJobId, 'receipt-1')
   assert.equal((await f.submit() as { state: string }).state, 'needs_attention')
   assert.deepEqual(f.calls, ['hr.whoami', 'hr.jobs.publish.prepare', 'hr.whoami', 'hr.jobs.publish.confirm'])
+})
+
+test('inspection matches the exact submission receipt before using title candidates', async t => {
+  const f = await fixture(t, command => {
+    if (command === 'hr.whoami') return whoami
+    if (command === 'hr.jobs.list') return { jobList: [{ jobId: 'receipt-1', encryptJobId: 'job_enc', jobName: '后端工程师', jobStatusDesc: '招聘中' }] }
+    if (command === 'hr.jobs.detail') return { encryptJobId: 'job_enc', job: { jobStatusDesc: '招聘中' } }
+    return {}
+  })
+  await f.init('publication')
+  const result = await f.child.request('publication', { command: { kind: 'inspect', title: '后端工程师', publicationId: id, receiptJobId: 'receipt-1' } }) as { state: string; evidence: string[]; reason: string }
+  assert.equal(result.state, 'matched')
+  assert.ok(result.evidence.includes('提交回执 jobId=receipt-1'))
+  assert.match(result.reason, /招聘中/u)
+  assert.deepEqual(f.calls, ['hr.whoami', 'hr.jobs.list', 'hr.jobs.detail'])
 })
 
 test('an account change after preparation prevents any BOSS submission', async t => {

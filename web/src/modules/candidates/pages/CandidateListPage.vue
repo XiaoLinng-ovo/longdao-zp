@@ -825,7 +825,7 @@ async function submitCreateCandidate() {
 }
 function resumeMimeType(filename: string): string {
   const extension = filename.split('.').pop()?.toLowerCase()
-  return ({ pdf: 'application/pdf', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', txt: 'text/plain', md: 'text/markdown' } as Record<string, string>)[extension || ''] || 'application/octet-stream'
+  return ({ pdf: 'application/pdf', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', png: 'image/png', jpg: 'image/jpeg', txt: 'text/plain', md: 'text/markdown' } as Record<string, string>)[extension || ''] || 'application/octet-stream'
 }
 function selectResumeFile(event: Event) {
   if (creatingCandidate.value || cancellingUpload.value) return
@@ -835,7 +835,7 @@ function selectResumeFile(event: Event) {
   const existingKeys = new Set(candidateResumeFiles.value.map(item => `${item.originalFilename}\u0000${item.sizeBytes}\u0000${item.file?.lastModified ?? ''}`))
   for (const file of Array.from(input.files || [])) {
     if (/\.doc$/i.test(file.name)) { rejected.push(file.name + '：请转为 DOCX 或 PDF 后上传'); continue }
-    if (!/\.(pdf|docx|txt|md)$/i.test(file.name)) { rejected.push(file.name + '：不支持此文件格式'); continue }
+    if (!/\.(pdf|docx|png|jpg|txt|md)$/i.test(file.name)) { rejected.push(file.name + '：不支持此文件格式'); continue }
     if (!file.size) { rejected.push(file.name + '：文件为空'); continue }
     if (file.size > 10 * 1024 * 1024) { rejected.push(file.name + '：单份简历不能超过 10 MB'); continue }
     if (activeImportBatchId.value) {
@@ -1004,10 +1004,10 @@ onUnmounted(() => {
             </span>
             <span class="upload-box-copy">
               <strong>{{ candidateResumeFiles.length ? '已选择 ' + candidateResumeFiles.length + ' 份简历' : '点击选择一份或多份简历' }}</strong>
-              <small>支持 PDF、DOCX、TXT、Markdown，单份不超过 10 MB</small>
+              <small>支持 PDF、DOCX、PNG、JPG、TXT、Markdown（图片需 OCR），单份不超过 10 MB</small>
             </span>
             <span class="upload-box-action">{{ uploadStarted ? '重新选择' : candidateResumeFiles.length ? '继续添加' : '浏览文件' }}</span>
-            <input id="candidate-resume-file" class="resume-file-input" type="file" multiple :disabled="creatingCandidate || cancellingUpload" accept=".pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown" @change="selectResumeFile">
+            <input id="candidate-resume-file" class="resume-file-input" type="file" multiple :disabled="creatingCandidate || cancellingUpload" accept=".pdf,.docx,.png,.jpg,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/png,image/jpeg,text/plain,text/markdown" @change="selectResumeFile">
           </label>
           <ul v-if="candidateResumeFiles.length" class="resume-file-list" aria-label="已选择的简历">
             <li v-for="entry in candidateResumeFiles" :key="entry.id" class="resume-file-row" :data-status="entry.status">

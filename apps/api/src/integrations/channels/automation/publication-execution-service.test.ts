@@ -15,7 +15,7 @@ const snapshot: ChannelPublicationSnapshot = { identity: { 招聘者: '平台账
 const digest = 'b'.repeat(64)
 function fixture() {
   let current: ChannelPublicationExecution | undefined
-  let draftRevision = 3, published = 0, starts = 0, stopCount = 0, failPublication = false, failStart = false
+  let draftRevision = 3, published = 0, cancels = 0, starts = 0, stopCount = 0, failPublication = false, failStart = false, cli = false
   let prepareError: Error | undefined
   let result: unknown = { state: 'submitted' }
   let stopError: Error | undefined, released = false
@@ -47,9 +47,11 @@ function fixture() {
     async act() { return { ...view, state: 'saved' as const } },
     async stop() { stopCount++; if (stopError) throw stopError; return { ...view, state: 'closed' as const } },
     async close() {},
+    get cli() { return cli },
     async publication(_scope: unknown, _id: string, command: Record<string, unknown>) {
       if (command.kind === 'prepare' && prepareError) throw prepareError
       if (command.kind === 'prepare') return { state: 'awaiting_confirmation', digest, snapshot }
+      if (command.kind === 'cancel') { cancels++; return { state: 'cancelled', publicationId: command.publicationId } }
       published++
       assert.equal(current?.state, 'submitting', 'durable intent must precede the external click')
       if (failPublication) throw Error('response lost')
@@ -60,7 +62,7 @@ function fixture() {
     { async list() { return [{ id: randomUUID(), jobId: source.jobId, connectionId, revision: draftRevision, sourceHash: source.hash,
       content: { ...source.defaults, recruitmentType: 'social_full_time', experience, salaryMin: 8000, salaryMax: 12000 }, status: 'draft', updatedAt: '' }] } }, login)
   const start = () => service.start(source, { connectionId, expectedRevision: 3, expectedSourceHash: source.hash, connectionRevision: 1 })
-  return { service, start, store, get published() { return published }, get starts() { return starts }, get stopCount() { return stopCount },
+  return { service, start, store, get published() { return published }, get cancels() { return cancels }, get starts() { return starts }, get stopCount() { return stopCount }, setCli() { cli = true },
     failPublication() { failPublication = true }, failStart(desktopReleased: boolean) { failStart = true; released = desktopReleased }, failPrepare(error: Error) { prepareError = error }, changeDraft() { draftRevision++ },
     setResult(value: unknown) { result = value },
     setExperience(value: ChannelPublicationContent['experience']) { experience = value },
@@ -212,4 +214,12 @@ test('snapshot parser rejects invented entitlement states and unbounded platform
   assert.deepEqual(publicationSnapshot(snapshot), snapshot)
   for (const value of [null, { ...snapshot, assistant: 'VIP' }, { ...snapshot, identity: {} },
     { ...snapshot, fields: { JD: 'a'.repeat(5001) } }, { ...snapshot, warnings: [42] }]) assert.throws(() => publicationSnapshot(value))
+})
+test('CLI mode cancels only the local pending snapshot when closing before submission', async () => {
+  const f = fixture(); f.setCli()
+  const { execution } = await f.start()
+  const closed = await f.service.close(source.jobId, execution.id, execution.revision)
+  assert.equal(closed.state, 'cancelled')
+  assert.equal(f.cancels, 1)
+  assert.equal(f.published, 0)
 })

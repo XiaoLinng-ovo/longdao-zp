@@ -26,7 +26,7 @@ export interface ChannelConnectionCapabilities {
   loginEnabled: boolean
   bossCliLogin?: boolean
   publishingEnabled: boolean
-  messagingEnabled: false
+  messagingEnabled: boolean
   providers: BrowserChannelProvider[]
 }
 

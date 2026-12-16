@@ -103,7 +103,7 @@ export interface ChannelPublicationExecution {
 }
 
 export interface ChannelPublicationInspection {
-  state: 'not_found' | 'candidates_found' | 'login_required' | 'unavailable'
+  state: 'not_found' | 'candidates_found' | 'matched' | 'login_required' | 'unavailable'
   conclusion: 'failed' | 'pending_review' | 'published' | 'unknown'
   title: string
   reason: string

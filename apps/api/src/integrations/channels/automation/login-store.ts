@@ -20,6 +20,7 @@ export interface ChannelLoginStore {
   finish(scope: ChannelConnectionScope, sessionId: string, runtimeId: string, envelope: ChannelCredentialEnvelope | null, loginVerified?: boolean, bindingKey?: string): Promise<void>
   recovery(scope: ChannelConnectionScope, sessionId: string, runtimeId: string): Promise<void>
   recoverStale?(scope: ChannelConnectionScope, expectedRevision: number, runtimeId: string): Promise<void>
+  clearAccount?(scope: ChannelConnectionScope, sessionId: string, runtimeId: string): Promise<void>
 }
 const availableMember = `EXISTS(SELECT 1 FROM public.organization_members m
  JOIN public.users u ON u.id=m.user_id
@@ -160,6 +161,33 @@ export class PostgresChannelLoginStore implements ChannelLoginStore {
       throw error
     }
     finally { client.release() }
+  }
+
+  async clearAccount(input: ChannelConnectionScope, sessionId: string, runtimeId: string): Promise<void> {
+    const scope = normalizeChannelScope(input), schema = organizationSchemaName(scope.organizationId)
+    const client = await this.pool.connect()
+    try {
+      await client.query('BEGIN')
+      const claim = await client.query<{ connection_revision: number }>(`DELETE FROM public.channel_login_runtime_claims
+       WHERE organization_id=$1 AND owner_user_id=$2 AND connection_id=$3 AND session_id=$4 AND runtime_id=$5
+       AND state='active' AND expires_at>clock_timestamp() RETURNING connection_revision`,
+      [scope.organizationId, scope.ownerUserId, scope.connectionId, sessionId, runtimeId])
+      if (!claim.rows[0]) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_UNAVAILABLE', '登录会话已失效或需人工恢复')
+      await client.query(`DELETE FROM public.channel_boss_cli_bindings
+       WHERE organization_id=$1 AND owner_user_id=$2 AND connection_id=$3`,
+      [scope.organizationId, scope.ownerUserId, scope.connectionId])
+      const updated = await client.query(`UPDATE ${schema}.channel_browser_connections SET
+       status='login_required',credential_revision=0,credential_envelope=NULL,last_verified_at=NULL,
+       automation_enabled=false,revision=revision+1,updated_at=clock_timestamp()
+       WHERE organization_id=$1 AND owner_user_id=$2 AND id=$3 AND provider=$4 AND revision=$5 AND status='running'
+       RETURNING id`,
+      [scope.organizationId, scope.ownerUserId, scope.connectionId, scope.provider, claim.rows[0].connection_revision])
+      if (!updated.rows[0]) throw new ChannelConnectionConflictError()
+      await client.query('COMMIT')
+    } catch (error) {
+      await client.query('ROLLBACK')
+      throw error
+    } finally { client.release() }
   }
 
   async recoverStale(input: ChannelConnectionScope, expectedRevision: number, runtimeId: string): Promise<void> {

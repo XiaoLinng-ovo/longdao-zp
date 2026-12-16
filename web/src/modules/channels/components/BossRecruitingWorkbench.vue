@@ -8,6 +8,7 @@ interface Job { id: string; title: string; status: string; city: string; salary:
 interface JobDetail { id: string; title: string; status: string; city: string; salary: string; experience: string; education: string; description: string }
 interface Person { id: string; name: string; title: string; education: string; experience: string; hasOnlineResume: boolean; conversation: boolean }
 interface Message { id?: string; text: string; incoming: boolean; attachment: boolean; request: boolean; time: number | null }
+interface SummaryItem { id: string; unread: number | null; status: string; lastMessage: string; time: string }
 interface WorkbenchResult { jobIds?: string[]; page?: number; hasMore?: boolean | null; items?: unknown[]; resume?: string; done?: boolean;
   detail?: JobDetail; messages?: Message[]; nextMessageId?: string | null; batchId?: string }
 
@@ -17,9 +18,10 @@ const busy = ref(false), error = ref(''), notice = ref(''), accountRequired = re
 const mapped = ref<string[]>([]), jobs = ref<Job[]>([]), activeJob = ref(''), jobPage = ref(1), moreJobs = ref<boolean | null>(false)
 const jobDetail = ref<JobDetail | null>(null)
 const source = ref<'applications' | 'chat' | 'recommendations' | 'candidates'>('applications'), keyword = ref(''), search = ref('')
+const candidateFilter = ref({ city: '', experience: '', degree: '', age: '', schoolLevel: '', activeness: '', candidateSource: '', salary: '', select: false })
 const people = ref<Person[]>([]), person = ref<Person>(), page = ref(1), more = ref<boolean | null>(false), queried = ref(false)
 const view = ref<'messages' | 'resume'>(), messages = ref<Message[]>([]), before = ref<string | null>(null), resume = ref(''), reply = ref(''), greetText = ref('')
-const batches = ref<Record<string, string>>({})
+const batches = ref<Record<string, string>>({}), summaries = ref<SummaryItem[]>([])
 let disposed = false
 onBeforeUnmount(() => { disposed = true; emit('busy', false) })
 
@@ -54,7 +56,7 @@ async function showJobDetail(job: Job) {
   if (data?.detail) jobDetail.value = data.detail
 }
 function clearDetails() { person.value = undefined; view.value = undefined; messages.value = []; before.value = null; resume.value = ''; reply.value = ''; batches.value = {} }
-function resetPeople() { people.value = []; queried.value = false; page.value = 1; more.value = false; search.value = ''; clearDetails() }
+function resetPeople() { people.value = []; queried.value = false; page.value = 1; more.value = false; search.value = ''; summaries.value = []; clearDetails() }
 function selectJob(id: string) { activeJob.value = id; greetText.value = ''; resetPeople() }
 async function unbind() {
   const title = jobs.value.find(job => job.id === activeJob.value)?.title || activeJob.value
@@ -75,13 +77,21 @@ async function jobStatus(job: Job, action: 'online' | 'offline') {
   if ((await call(action, { externalJobId: job.id, page: jobPage.value, confirmed: true }))?.done)
     notice.value = `BOSS 已返回${label}回执。刷新职位列表可核对状态。`
 }
+function candidateFilterBody() {
+  return source.value !== 'candidates' ? {} : Object.fromEntries(Object.entries(candidateFilter.value).filter(([, value]) => value !== '' && value !== false))
+}
 async function loadPeople(next = 1) {
   const query = next === 1 ? keyword.value.trim() : search.value
-  const data = await call('list', { externalJobId: activeJob.value, source: source.value, page: next, keyword: query })
+  const data = await call('list', { externalJobId: activeJob.value, source: source.value, page: next, keyword: query, ...candidateFilterBody() })
   if (!data) return
   people.value = (data.items ?? []) as Person[]; queried.value = true; page.value = next; more.value = data.hasMore ?? null
   search.value = query; clearDetails()
 }
+async function loadSummaries() {
+  const data = await call('summaries', { externalJobId: activeJob.value, page: 1, labelId: 0, limit: 50 })
+  if (data?.items) summaries.value = data.items as SummaryItem[]
+}
+function summaryName(id: string) { return people.value.find(row => row.id === id)?.name || `候选人 #${id}` }
 function target() { return { externalJobId: activeJob.value, source: source.value, page: page.value, keyword: search.value, subject: person.value?.id } }
 async function openDetails(row: Person, kind: 'messages' | 'resume') {
   clearDetails(); person.value = row; view.value = kind
@@ -185,6 +195,30 @@ const timeLabel = (time: number | null) => time && time > 0 && time < 8.64e15 ? 
         <input v-if="source === 'recommendations' && externalWrites" v-model="greetText" maxlength="1000" aria-label="首次招呼内容" placeholder="首次招呼内容" :disabled="busy" />
         <button class="btn btn-ghost" type="submit" :disabled="busy || (source === 'candidates' && !keyword.trim())"><Search :size="16" />查询</button>
       </form>
+      <div v-if="source === 'candidates'" class="boss-filter-grid" aria-label="候选人高级筛选">
+        <label>城市代码<input v-model="candidateFilter.city" type="text" maxlength="64" aria-label="城市代码" placeholder="如 101020100" :disabled="busy" /></label>
+        <label>经验编码<input v-model="candidateFilter.experience" type="text" maxlength="64" aria-label="经验编码" placeholder="如 -3,-3" :disabled="busy" /></label>
+        <label>学历编码<input v-model="candidateFilter.degree" type="text" maxlength="64" aria-label="学历编码" placeholder="如 201,201" :disabled="busy" /></label>
+        <label>年龄范围<input v-model="candidateFilter.age" type="text" maxlength="64" aria-label="年龄范围" placeholder="如 20,25" :disabled="busy" /></label>
+        <label>学校层次<input v-model="candidateFilter.schoolLevel" type="text" maxlength="64" aria-label="学校层次" placeholder="如 1101" :disabled="busy" /></label>
+        <label>活跃度<input v-model="candidateFilter.activeness" type="text" maxlength="64" aria-label="活跃度" placeholder="如 2" :disabled="busy" /></label>
+        <label>来源编码<input v-model="candidateFilter.candidateSource" type="text" maxlength="64" aria-label="来源编码" placeholder="默认 4" :disabled="busy" /></label>
+        <label>薪资范围<input v-model="candidateFilter.salary" type="text" maxlength="64" aria-label="薪资范围" placeholder="如 -1,3" :disabled="busy" /></label>
+        <label class="boss-check"><input v-model="candidateFilter.select" type="checkbox" :disabled="busy" />仅显示可选候选人</label>
+      </div>
+      <div v-if="source === 'applications' || source === 'chat'" class="boss-actions">
+        <button class="btn btn-ghost" type="button" :disabled="busy" @click="loadSummaries()"><RefreshCw :size="15" />最近消息摘要</button>
+        <button v-if="summaries.length" class="btn btn-ghost" type="button" :disabled="busy" @click="summaries = []">收起摘要</button>
+      </div>
+      <section v-if="summaries.length" class="boss-summary" aria-label="最近消息摘要">
+        <h3>最近消息摘要</h3>
+        <ul class="boss-list">
+          <li v-for="item in summaries" :key="item.id">
+            <div><strong>{{ summaryName(item.id) }}</strong><small>{{ [item.status, item.time].filter(Boolean).join(' · ') }}</small></div>
+            <div>{{ item.unread ? `未读 ${item.unread}` : '' }} {{ item.lastMessage || '暂无文本消息' }}</div>
+          </li>
+        </ul>
+      </section>
       <p v-if="queried && !people.length && !busy">BOSS 本页未返回候选人。</p>
       <div v-if="queried" class="boss-search-results" :class="{ 'boss-has-detail': person }">
         <div>
@@ -249,6 +283,11 @@ const timeLabel = (time: number | null) => time && time > 0 && time < 8.64e15 ? 
 .boss-toolbar, .boss-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .boss-toolbar { margin-bottom: 10px; gap: 12px; }
 .boss-toolbar input, .boss-toolbar select { min-width: 0; max-width: 100%; }
+.boss-filter-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px 12px; margin: 0 0 12px; }
+.boss-filter-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.boss-filter-grid input[type="text"] { width: 100%; min-width: 0; box-sizing: border-box; }
+.boss-filter-grid .boss-check { flex-direction: row; align-items: center; gap: 6px; }
+.boss-summary { margin: 12px 0; }
 .boss-toolbar label { min-width: 0; }
 .boss-toolbar label select { max-width: 300px; }
 .boss-error { color: var(--danger, #9b2d2d); }

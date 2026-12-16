@@ -141,3 +141,14 @@ test('allows an expired active claim to be recovered', async () => {
   assert.ok(f.calls.some(call => call.sql.startsWith('DELETE')))
   assert.equal(f.calls.at(-1)?.sql, 'COMMIT')
 })
+test('clearing an account removes only the scoped BOSS binding and credentials transactionally', async () => {
+  const f = fixture()
+  await f.store.clearAccount(scope, 'session', 'runtime')
+  assert.ok(f.calls.some(call => call.sql.startsWith('DELETE FROM public.channel_boss_cli_bindings')))
+  const update = f.calls.find(call => call.sql.startsWith('UPDATE'))!
+  assert.match(update.sql, /status='login_required'/)
+  assert.match(update.sql, /credential_envelope=NULL/)
+  assert.match(update.sql, /last_verified_at=NULL/)
+  assert.equal(update.values?.[4], 2)
+  assert.equal(f.calls.at(-1)?.sql, 'COMMIT')
+})

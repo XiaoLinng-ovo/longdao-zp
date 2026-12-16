@@ -7,6 +7,7 @@ import { LocalChannelLoginService } from './login-service.js'
 import { ChannelLoginError, type ChannelLoginStore, type LoginReservation } from './login-store.js'
 import type { LoginChild } from './login-child.js'
 import { channelScopeKey } from './scope.js'
+import { bossCliAccountRef } from './boss-cli-child.js'
 
 const scope: ChannelConnectionScope = { organizationId: '11111111-1111-4111-8111-111111111111',
   ownerUserId: '22222222-2222-4222-8222-222222222222', provider: 'boss', connectionId: '33333333-3333-4333-8333-333333333333' }
@@ -379,4 +380,34 @@ test('shutdown while admission is pending releases only the unstarted reservatio
   resolve({ sessionId: '66666666-6666-4666-8666-666666666666', expiresAt: '2026-12-03T00:10:00Z', credentialRevision: 0, credentialEnvelope: null })
   await assert.rejects(pending, { code: 'CHANNEL_LOGIN_DISABLED' })
   assert.equal(f.calls.length, 0); assert.equal(f.finished.length, 1)
+})
+test('logout decrypts the scoped BOSS CLI account, runs logout, and clears only that account', async () => {
+  const accountRef = bossCliAccountRef(scope)
+  const bindingKey = 'c'.repeat(64)
+  const logoutCipher = new ChannelCredentialCipher(new Map([['test', randomBytes(32)]]), 'test')
+  const logoutEnvelope = logoutCipher.seal(scope, 1, Buffer.from(JSON.stringify({ format: 'boss-cli-account-v1', accountRef, bindingKey })))
+  const events: string[] = []
+  let released = false
+  const store: ChannelLoginStore = {
+    async acquire() { events.push('acquire'); return { sessionId: 'logout-session', expiresAt: new Date(Date.now() + 60_000).toISOString(), credentialRevision: 1, credentialEnvelope: logoutEnvelope } },
+    async assertActive() {}, async checkpoint() {}, async recovery() {},
+    async finish() { events.push('finish'); released = true },
+    async clearAccount(input) { assert.equal(bossCliAccountRef(input), accountRef); events.push('clear'); released = true },
+  }
+  const child: LoginChild = {
+    async request(method, data) {
+      if (method === 'init') {
+        assert.equal(data?.accountRef, accountRef); assert.equal(data?.bindingKey, bindingKey); assert.equal(data?.purpose, 'logout')
+        events.push('init'); return { publicationProtocol: 1 }
+      }
+      if (method === 'publication') { assert.deepEqual(data?.command, { kind: 'logout' }); events.push('logout'); return { message: '已退出登录' } }
+      if (method === 'stop') { events.push('stop'); return { closed: true } }
+      return null
+    },
+    abandon() {},
+  }
+  const service = new LocalChannelLoginService(store, logoutCipher, () => child, 1, 'chrome', () => Date.now(), true, false, true)
+  await service.logout(scope, 1)
+  assert.equal(released, true)
+  assert.deepEqual(events, ['acquire', 'init', 'logout', 'stop', 'clear'])
 })

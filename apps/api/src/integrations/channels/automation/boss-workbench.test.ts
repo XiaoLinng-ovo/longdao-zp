@@ -11,6 +11,7 @@ const artifact = { format: 'pdf', bytes: Buffer.from('%PDF-1.7 fixture'), friend
 function fixture(response: Record<string, Record<string, unknown>> = {}) {
   const calls: { args: readonly string[]; command: string }[] = []
   const imported: string[] = []
+  const files: Record<string, unknown>[] = []
   let existing: ResumeImportBatch | undefined
   const execute = (body: Record<string, unknown>, mappedJob = 'job-a') => runBossWorkbench({ scope, jobId: 'job-a', revision: 12, body,
     login: { withBossCli: async (_scope, _rev, operation) => operation(async (args, command) => {
@@ -24,15 +25,17 @@ function fixture(response: Record<string, Record<string, unknown>> = {}) {
       externalJobId: 'job_enc', filterPolicy: { version: 1, experience: { kind: 'any' }, minimumEducation: null }, createdAt: 'now' }),
       removeForJob: async () => { throw new Error('Unexpected removal') },
       record: async () => { throw new Error('Unexpected binding') } },
-    imports: () => ({ findBossBatch: async () => existing, importBossFile: async (_job, batchId, _file, bytes) => {
-      assert.deepEqual(bytes, artifact.bytes)
+    imports: () => ({ findBossBatch: async () => existing, importBossFile: async (_job, batchId, file, bytes) => {
+      const expected = response['hr.download-resume']?.bytes
+      assert.deepEqual(bytes, Buffer.isBuffer(expected) ? expected : artifact.bytes)
+      files.push(file as unknown as Record<string, unknown>)
       imported.push(batchId)
       const item = { status: 'queued' } as ResumeImportItem
       existing = { id: batchId, items: [item] } as ResumeImportBatch
       return item
     } }),
   })
-  return { execute, calls, imported }
+  return { execute, calls, imported, files }
 }
 
 test('recognizes inbound attachment request cards and preserves message IDs exactly', () => {
@@ -62,6 +65,34 @@ test('imports the exact attachment receipt once and rejects an unrelated receipt
   assert.equal(f.calls.filter(call => call.command === 'hr.download-resume').length, 1)
   const wrong = fixture({ 'hr.download-resume': { ...artifact, messageId: '1' } })
   await assert.rejects(wrong.execute(request), { code: 'BOSS_ATTACHMENT_RECEIPT_INVALID' })
+})
+
+test('passes advanced candidate filters to the CLI and returns recent-message summaries', async () => {
+  const f = fixture({
+    'hr.candidates': { geekList: [{ encryptGeekId: 'geek_enc', name: '筛选候选人' }] },
+    'hr.last-messages': { messages: [{ friendId, unread: 2, msg_status: '新消息', last_msg: '您好，方便沟通吗', last_time: '10-09 12:00' }] },
+  })
+  await f.execute({ action: 'list', externalJobId: 'job_enc', source: 'candidates', page: 1, keyword: 'agent',
+    city: '101020100', experience: '-3,-3', degree: '201,201', age: '20,25', schoolLevel: '1101',
+    activeness: '2', candidateSource: '4', salary: '-1,3', select: true })
+  const candidateCall = f.calls.find(call => call.command === 'hr.candidates')!
+  for (const arg of ['--city=101020100', '--experience=-3,-3', '--degree=201,201', '--age=20,25',
+    '--school-level=1101', '--activeness=2', '--source=4', '--salary=-1,3', '--select']) assert.ok(candidateCall.args.includes(arg), arg)
+  assert.ok(candidateCall.args.includes('agent'))
+  const summaries = await f.execute({ action: 'summaries', externalJobId: 'job_enc', page: 1, labelId: 1, limit: 20 }) as { items?: unknown[] }
+  assert.deepEqual(summaries.items, [{ id: friendId, unread: 2, status: '新消息', lastMessage: '您好，方便沟通吗', time: '10-09 12:00' }])
+  const summaryCall = f.calls.find(call => call.command === 'hr.last-messages')!
+  assert.ok(summaryCall.args.includes('--label-id'))
+  assert.ok(summaryCall.args.includes('--limit'))
+})
+
+test('imports a PNG attachment with the correct filename and MIME type', async () => {
+  const png = { ...artifact, format: 'png', bytes: Buffer.from('png-fixture') }
+  const f = fixture({ 'hr.download-resume': png })
+  const request = { action: 'import-attachment', confirmed: true, ...target, messageId }
+  await f.execute(request)
+  assert.equal(f.files[0]?.originalFilename, 'boss-resume.png')
+  assert.equal(f.files[0]?.mimeType, 'image/png')
 })
 
 test('requires request-resume and accept-resume receipts to match the exact conversation and message', async () => {

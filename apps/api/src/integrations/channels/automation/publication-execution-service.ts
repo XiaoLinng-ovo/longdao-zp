@@ -38,7 +38,7 @@ export class ChannelPublicationExecutionService {
   }
   openInspection(jobId: string, id: string) { return this.inspectSession(jobId, id, true) }
   private async inspectSession(jobId: string, id: string, interactive: boolean) {
-    const execution = await this.store.get(jobId, id)
+    let execution = await this.store.get(jobId, id)
     if (!['unknown', 'submitted', 'published', 'pending_review'].includes(execution.state))
       throw new ChannelLoginError(409, 'CHANNEL_PUBLICATION_INSPECTION_BLOCKED', '任务尚未完成提交阶段，不能打开另一核对会话。')
     const title = execution.snapshot?.fields['职位名称']
@@ -54,8 +54,21 @@ export class ChannelPublicationExecutionService {
     try {
       session = this.cli ? await this.login.start(binding, connection.revision, undefined, 'inspection')
         : await this.login.start(binding, connection.revision)
-      const result = await this.login.publication(binding, session.sessionId, { kind: 'inspect', title, publicationId: execution.id })
-      const allowed = ['not_found', 'candidates_found', 'login_required', 'unavailable']
+      if (this.cli) {
+        let localStatus: unknown
+        try { localStatus = await this.login.publication(binding, session.sessionId, { kind: 'status', publicationId: execution.id }) }
+        catch { /* A missing local snapshot must not block BOSS verification. */ }
+        const status = record(localStatus) ? localStatus : {}
+        const receipt = record(status.result) && typeof status.result.jobId === 'string'
+          && /^[A-Za-z0-9_-]{1,160}$/u.test(status.result.jobId) ? status.result.jobId : undefined
+        if (execution.state === 'unknown' && status.publicationId === execution.id && status.state === 'submitted' && receipt) {
+          execution = await this.store.transition(jobId, execution.id, execution.revision, ['unknown'], { state: 'submitted',
+            bossReceiptJobId: receipt, reason: 'CLI 本地发布记录已确认提交；仍需在 BOSS 职位管理核对审核状态' })
+        }
+      }
+      const result = await this.login.publication(binding, session.sessionId, { kind: 'inspect', title, publicationId: execution.id,
+        ...(execution.bossReceiptJobId ? { receiptJobId: execution.bossReceiptJobId } : {}) })
+      const allowed = ['not_found', 'candidates_found', 'matched', 'login_required', 'unavailable']
       if (!record(result) || !allowed.includes(String(result.state)) || !['failed', 'pending_review', 'published', 'unknown'].includes(String(result.conclusion)) || result.title !== title
         || typeof result.reason !== 'string' || result.reason.length > 1000 || !Array.isArray(result.evidence)
         || result.evidence.length > 20 || result.evidence.some(item => typeof item !== 'string' || item.length > 500)) throw unavailable()
@@ -217,6 +230,13 @@ export class ChannelPublicationExecutionService {
   async close(jobId: string, id: string, revision: number): Promise<ChannelPublicationExecution> {
     const execution = await this.store.get(jobId, id)
     if (execution.revision !== revision || execution.state === 'submitting') throw unavailable()
+    if (this.cli && execution.sessionId && this.login.publication && execution.state !== 'opening'
+      && preparable.includes(execution.state as typeof preparable[number])) {
+      // `publish cancel` only clears the CLI's local pending snapshot; it never revokes a
+      // submitted job. Best effort cleanup must not prevent closing a task that never published.
+      try { await this.login.publication(this.binding(execution), execution.sessionId, { kind: 'cancel', publicationId: execution.id }) }
+      catch { /* The platform write cannot have happened before explicit confirm. */ }
+    }
     if (execution.sessionId) {
       try {
         const stopped = await this.login.stop(this.binding(execution), execution.sessionId)

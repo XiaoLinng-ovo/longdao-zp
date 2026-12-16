@@ -13,6 +13,7 @@ const object = (value: unknown): value is Json => !!value && typeof value === 'o
 const digestPattern = /^[a-f0-9]{64}$/u
 const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u
 const key = (id: string, company: string) => createHash('sha256').update(JSON.stringify([id, company])).digest('hex')
+const compactText = (value: unknown, max = 200) => typeof value === 'string' ? value.trim().slice(0, max) : ''
 const unavailable = () => new ChannelLoginError(503, 'BOSS_CLI_UNAVAILABLE', 'BOSS CLI 不可用，请检查运行配置')
 const reauthorize = () => new ChannelLoginError(409, 'BOSS_CLI_LOGIN_REQUIRED', '请先在招聘渠道完成 BOSS 招聘者登录及核验')
 const interrupted = () => new ChannelLoginError(503, 'BOSS_CLI_RESULT_UNKNOWN', 'BOSS CLI 结果不明，请勿重复提交')
@@ -286,6 +287,20 @@ export function bossCliLoginChild(options: BossCliOptions, start: BossCliStart =
           else await cleanAttachment(folder)
         }
       }
+      if (data.command.kind === 'logout') {
+        if (!expectedKey) throw reauthorize()
+        return run(['logout'], 'logout')
+      }
+      if ((data.command.kind === 'status' || data.command.kind === 'cancel') && typeof data.command.publicationId === 'string') {
+        if (!expectedKey) throw reauthorize()
+        const publicationId = data.command.publicationId
+        if (!uuidPattern.test(publicationId)) throw unavailable()
+        const command = data.command.kind === 'status' ? 'hr.jobs.publish.status' : 'hr.jobs.publish.cancel'
+        const result = await run(['hr', 'jobs', 'publish', data.command.kind, publicationId], command)
+        if (result.publicationId !== publicationId) throw interrupted()
+        if (data.command.kind === 'cancel' && result.state !== 'cancelled') throw interrupted()
+        return result
+      }
       const { kind, publicationId: id, title, digest, content } = data.command
       if (!expectedKey) return kind === 'inspect'
         ? { state: 'login_required', conclusion: 'unknown', title, evidence: [], reason: reauthorize().message }
@@ -347,6 +362,30 @@ export function bossCliLoginChild(options: BossCliOptions, start: BossCliStart =
         const result = await run(['hr', 'jobs', 'list', '--page', '1'], 'hr.jobs.list')
         const rows = [result.jobList, result.items, result.list, result.data].find(Array.isArray)
         if (!rows) return { state: 'unavailable', conclusion: 'unknown', title, evidence: [], reason: '平台未返回可识别的职位列表' }
+        const receiptJobId = typeof data.command.receiptJobId === 'string' && /^[A-Za-z0-9_-]{1,160}$/u.test(data.command.receiptJobId)
+          ? data.command.receiptJobId : undefined
+        if (receiptJobId) {
+          const exact = rows.filter(row => object(row) && [row.jobId, row.encryptJobId, row.encryptId]
+            .some(value => typeof value === 'string' && value === receiptJobId))
+          if (exact.length === 1 && object(exact[0])) {
+            const match = exact[0]
+            const identity = [match.encryptJobId, match.encryptId, match.jobId]
+              .find((value): value is string => typeof value === 'string' && /^[A-Za-z0-9_.=~-]{1,160}$/u.test(value))
+            let detail: Json = match
+            if (identity) {
+              try {
+                const response = await run(['hr', 'jobs', 'detail', identity], 'hr.jobs.detail')
+                if (object(response.job)) detail = response.job
+                else if (Object.keys(response).length) detail = response
+              } catch { /* List evidence still proves an exact receipt match. */ }
+            }
+            const status = compactText(detail.jobStatusDesc) || compactText(detail.statusDesc) || compactText(detail.status)
+              || compactText(match.jobStatusDesc) || compactText(match.statusDesc) || compactText(match.status)
+            return { state: 'matched', conclusion: 'unknown', title,
+              reason: `已按提交回执匹配到 BOSS 职位${status ? `（${status}）` : ''}；审核或上线结论仍需在 BOSS 页面确认`,
+              evidence: [`提交回执 jobId=${receiptJobId}`, ...(identity ? [`BOSS 职位标识=${identity}`] : []), ...(status ? [`BOSS 职位状态=${status}`] : [])] }
+          }
+        }
         const count = rows.filter(row => object(row) && (row.positionName === title || row.jobName === title)).length
         return { state: count ? 'candidates_found' : 'unavailable', conclusion: 'unknown', title,
           evidence: count ? [`职位列表首屏有 ${count} 条同名记录`] : [], reason: '只检查了第一页，不能据此确认本次发布结果' }

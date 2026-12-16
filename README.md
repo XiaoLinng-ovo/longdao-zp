@@ -134,7 +134,7 @@ python -m venv .venv
 
 管理后台的「招聘渠道接入」支持分别配置 BOSS直聘、猎聘、前程无忧和公司官网。配置写入 PostgreSQL；密钥加密保存，读取接口只返回掩码，不再写入服务端 `.env`。
 
-当前一期已经提供渠道定义、配置校验、连接测试、公司官网 Webhook HMAC 验签，以及数据库中的渠道连接、岗位发布、简历回流和同步运行预留表。个人 BOSS 招聘账号可通过本仓库 `boss-agent-cli/` 接入（设置 `CHANNEL_DESKTOP_TRANSPORT=boss-cli`、`BOSS_CLI_EXECUTABLE`、`BOSS_CLI_DATA_ROOT`；只配置后两项时也会自动选择 `boss-cli`），提供招聘者登录核验、岗位映射与两阶段发布、职位详情与上下线、投递/推荐/候选人读取、首次招呼与收藏、会话回复、索要与接受简历、在线简历与附件简历导入以及工作地点和联系方式交换请求。该模式要求 API 运行在授权人所在的 Windows 交互式桌面，不启动旧 FastAPI、Docker 登录容器或 MCP。猎聘和前程无忧在取得企业开放平台接口文档前仍返回「适配器尚未接入」。接入细节见 [BOSS CLI 接入方案](docs/boss-agent-cli-integration-plan.md)。
+当前一期已经提供渠道定义、配置校验、连接测试、公司官网 Webhook HMAC 验签，以及数据库中的渠道连接、岗位发布、简历回流和同步运行预留表。个人 BOSS 招聘账号可通过本仓库 `boss-agent-cli/` 接入（设置 `CHANNEL_DESKTOP_TRANSPORT=boss-cli`、`BOSS_CLI_EXECUTABLE`、`BOSS_CLI_DATA_ROOT`；只配置后两项时也会自动选择 `boss-cli`），提供招聘者登录核验、单独退出 BOSS 登录、岗位映射与两阶段发布（含未提交任务取消同步）、职位详情与上下线、投递/推荐/候选人读取与高级筛选、最近消息摘要、首次招呼与收藏、会话回复、索要与接受简历、在线简历与 PDF/DOCX/PNG/JPG 附件导入以及工作地点和联系方式交换请求。该模式要求 API 运行在授权人所在的 Windows 交互式桌面，不启动旧 FastAPI、Docker 登录容器或 MCP。猎聘和前程无忧在取得企业开放平台接口文档前仍返回「适配器尚未接入」。接入细节见 [BOSS CLI 接入方案](docs/boss-agent-cli-integration-plan.md)。
 
 渠道配置保留 `CHANNEL_<PROVIDER>_<FIELD>` 键名，但仅作为数据库配置字段使用，不读取同名环境变量。配置来源、事务边界与验收方式见 [PostgreSQL 运行配置](docs/postgresql-runtime-settings.md)。
 

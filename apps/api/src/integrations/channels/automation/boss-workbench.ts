@@ -47,7 +47,21 @@ const jobDetailView = (data: Json) => {
       || text(data.postDescription, 8000) || text(data.description, 8000),
   }
 }
-const mime = { pdf: 'application/pdf', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }
+const mime = { pdf: 'application/pdf', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', png: 'image/png', jpg: 'image/jpeg' }
+const candidateFilters = (body: Json) => {
+  const specs = [['city', '--city'], ['experience', '--experience'], ['degree', '--degree'], ['age', '--age'],
+    ['schoolLevel', '--school-level'], ['activeness', '--activeness'], ['candidateSource', '--source'], ['salary', '--salary']] as const
+  const args: string[] = []
+  for (const [key, flag] of specs) {
+    const value = body[key]
+    if (value === undefined || value === '') continue
+    if (typeof value !== 'string' || value.length > 64 || !/^[A-Za-z0-9_,.-]+$/u.test(value)) throw invalid()
+    args.push(...cliOption(flag, value))
+  }
+  if (body.select !== undefined && typeof body.select !== 'boolean') throw invalid()
+  if (body.select === true) args.push('--select')
+  return args
+}
 const filterPolicy = { version: 1, experience: { kind: 'any' }, minimumEducation: null } as const
 
 export function bossArtifactKey(scope: ChannelConnectionScope, jobId: string, externalJobId: string, subject: string, artifact: string) {
@@ -91,7 +105,7 @@ export async function runBossWorkbench(input: { scope: ChannelConnectionScope; r
   imports: () => Pick<ResumeImportService, 'findBossBatch' | 'importBossFile'> }) {
   const { scope, jobId, revision, body, login, bindings } = input
   const action = body.action
-  if (typeof action !== 'string' || !['mapped', 'jobs', 'detail', 'bind', 'unbind', 'online', 'offline', 'list', 'resume', 'import-online',
+  if (typeof action !== 'string' || !['mapped', 'jobs', 'detail', 'bind', 'unbind', 'online', 'offline', 'list', 'summaries', 'resume', 'import-online',
     'greet', 'collect', 'location', 'exchange', 'messages', 'reply', 'request', 'accept', 'import-attachment'].includes(action)) throw invalid()
   if (['bind', 'unbind', 'online', 'offline', 'import-online', 'greet', 'collect', 'location', 'exchange', 'reply', 'request', 'accept', 'import-attachment'].includes(action)
     && body.confirmed !== true) throw invalid()
@@ -109,7 +123,8 @@ export async function runBossWorkbench(input: { scope: ChannelConnectionScope; r
   const source = sources.find(value => body.source === value)
   const list = async (run: Run, kind: typeof sources[number]) => {
     if (kind === 'candidates' && (!keyword || keyword.startsWith('-'))) throw invalid()
-    const data = await run(['hr', kind, ...(kind === 'candidates' ? [keyword] : []), '--job-id', job!, '--page', String(page),
+    const filters = kind === 'candidates' ? candidateFilters(body) : []
+    const data = await run(['hr', kind, ...filters, ...(kind === 'candidates' ? [keyword] : []), '--job-id', job!, '--page', String(page),
       ...(kind === 'chat' ? ['--summary-limit', '0'] : [])], `hr.${kind}`)
     return { data, records: rows(data, kind === 'applications' || kind === 'chat' ? ['friendList', 'result', 'list', 'items'] : ['geekList', 'result', 'list', 'items']) }
   }
@@ -124,6 +139,20 @@ export async function runBossWorkbench(input: { scope: ChannelConnectionScope; r
     if (action === 'detail') {
       const data = await run(['hr', 'jobs', 'detail', job!], 'hr.jobs.detail')
       return { detail: jobDetailView(data) }
+    }
+    if (action === 'summaries') {
+      const labelId = body.labelId === undefined ? 0 : body.labelId
+      const limit = body.limit === undefined ? 50 : body.limit
+      if (!Number.isInteger(labelId) || (labelId as number) < 0 || (labelId as number) > 2
+        || !Number.isInteger(limit) || (limit as number) < 1 || (limit as number) > 100) throw invalid()
+      const data = await run(['hr', 'last-messages', '--job-id', job!, '--page', String(page),
+        '--label-id', String(labelId), '--limit', String(limit)], 'hr.last-messages')
+      return { ...paging(data, page), items: rows(data, ['messages']).flatMap(row => {
+        const id = numericBossId(row.friendId)
+        if (!id) return []
+        const unread = typeof row.unread === 'number' && Number.isSafeInteger(row.unread) ? Math.max(0, Math.min(row.unread, 100000)) : null
+        return [{ id, unread, status: text(row.msg_status, 80), lastMessage: text(row.last_msg, 1000), time: text(row.last_time, 80) }]
+      }) }
     }
     if (action === 'jobs' || action === 'bind' || action === 'online' || action === 'offline') {
       const data = await run(['hr', 'jobs', 'list', '--page', String(page)], 'hr.jobs.list')
@@ -248,9 +277,9 @@ export async function runBossWorkbench(input: { scope: ChannelConnectionScope; r
     const file = await run(['hr', 'download-resume', subject, '--message-id', messageId], 'hr.download-resume')
     if (numericBossId(file.friendId) !== subject || numericBossId(file.messageId) !== messageId || !Buffer.isBuffer(file.bytes))
       throw new HttpError(503, 'BOSS_ATTACHMENT_RECEIPT_INVALID', '附件下载回执无法核验')
-    if (file.format !== 'pdf' && file.format !== 'docx')
-      throw new HttpError(422, 'BOSS_ATTACHMENT_FORMAT_UNSUPPORTED', '已收到附件，但优渥现有简历导入仅支持 PDF 或 DOCX 附件')
-    return { artifact: { ...key, filename: `boss-resume.${file.format}`, mimeType: mime[file.format], bytes: file.bytes } }
+    if (typeof file.format !== 'string' || !Object.hasOwn(mime, file.format))
+      throw new HttpError(422, 'BOSS_ATTACHMENT_FORMAT_UNSUPPORTED', '已收到附件，但当前支持导入 PDF、DOCX、PNG 或 JPG 附件')
+    return { artifact: { ...key, filename: `boss-resume.${file.format}`, mimeType: mime[file.format as keyof typeof mime], bytes: file.bytes } }
   })
   if (!result.artifact) return result
   const { batchId, fileId, filename, mimeType, bytes } = result.artifact

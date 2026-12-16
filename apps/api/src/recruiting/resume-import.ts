@@ -122,10 +122,12 @@ export class ResumeImportError extends Error {
 const MAX_FILES_PER_BATCH = 500
 const MAX_FILE_BYTES = 10 * 1024 * 1024
 const STALE_UPLOAD_MS = 2 * 60 * 1000
-const SUPPORTED_EXTENSIONS = new Set(['pdf', 'docx', 'txt', 'md'])
+const SUPPORTED_EXTENSIONS = new Set(['pdf', 'docx', 'png', 'jpg', 'txt', 'md'])
 const MIME_BY_EXTENSION: Record<string, Set<string>> = {
   pdf: new Set(['application/pdf']),
   docx: new Set(['application/vnd.openxmlformats-officedocument.wordprocessingml.document']),
+  png: new Set(['image/png']),
+  jpg: new Set(['image/jpeg']),
   txt: new Set(['text/plain']),
   md: new Set(['text/markdown', 'text/plain']),
 }

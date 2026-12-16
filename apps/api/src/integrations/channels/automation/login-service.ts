@@ -17,6 +17,7 @@ export interface ChannelLoginService {
   act(scope: ChannelConnectionScope, sessionId: string, sequence: number, action: ChannelLoginAction): Promise<ChannelLoginView>
   stop(scope: ChannelConnectionScope, sessionId: string): Promise<ChannelLoginView>
   recover?(scope: ChannelConnectionScope, expectedRevision: number): Promise<void>
+  logout?(scope: ChannelConnectionScope, expectedRevision: number): Promise<void>
   publication?(scope: ChannelConnectionScope, sessionId: string, command: Record<string, unknown>): Promise<unknown>
   close(): Promise<void>
 }
@@ -318,6 +319,37 @@ export class LocalChannelLoginService implements ChannelLoginService {
     entry.busy = true
     try { return await this.finish(entry) } finally { entry.busy = false }
   }
+  async logout(input: ChannelConnectionScope, expectedRevision: number): Promise<void> {
+    if (!this.cli || !this.store.clearAccount) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_LOGOUT_UNSUPPORTED', '当前执行模式不支持退出 BOSS 登录')
+    const scope = normalizeChannelScope(input)
+    const sessionId = randomUUID()
+    const reservation = await this.store.acquire(scope, expectedRevision, sessionId, this.runtimeId, this.capacity, true)
+    let child: LoginChild | undefined
+    try {
+      if (!reservation.credentialEnvelope) throw new ChannelLoginError(409, 'BOSS_CLI_LOGIN_REQUIRED', '当前连接尚未绑定 BOSS 账号')
+      const buffer = this.cipher.open(scope, reservation.credentialRevision, reservation.credentialEnvelope)
+      let profile: { format?: unknown; accountRef?: unknown; bindingKey?: unknown }
+      try { profile = JSON.parse(buffer.toString('utf8')) as typeof profile } finally { buffer.fill(0) }
+      if (profile.format !== 'boss-cli-account-v1' || profile.accountRef !== bossCliAccountRef(scope)
+        || typeof profile.bindingKey !== 'string' || !/^[a-f0-9]{64}$/u.test(profile.bindingKey))
+        throw new ChannelLoginError(409, 'CHANNEL_LOGIN_STATE_INVALID', '保存的登录状态不可用，无法退出 BOSS 登录')
+      child = this.createChild()
+      await child.request('init', { binding: { ...scope, sessionId, generation: expectedRevision + 1 },
+        accountRef: profile.accountRef, bindingKey: profile.bindingKey, purpose: 'logout' })
+      await child.request('publication', { command: { kind: 'logout' } })
+      const stopped = await child.request('stop', { capture: false }) as { closed?: boolean }
+      if (stopped?.closed !== true) throw new ChannelLoginError(503, 'CHANNEL_LOGIN_RECOVERY_REQUIRED', 'BOSS CLI 退出后未能确认关闭，请检查运行会话')
+      await this.store.clearAccount(scope, sessionId, this.runtimeId)
+    } catch (error) {
+      try {
+        child?.abandon()
+        if (child) await child.request('stop', { capture: false }).catch(() => undefined)
+        await this.store.finish(scope, sessionId, this.runtimeId, null).catch(() => undefined)
+      } catch { /* Recovery is best effort; the original failure remains authoritative. */ }
+      throw error
+    }
+  }
+
   async recover(input: ChannelConnectionScope, expectedRevision: number): Promise<void> {
     if (!this.cli) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_RECOVERY_UNSUPPORTED', '当前执行模式不支持自动恢复旧会话')
     const scope = normalizeChannelScope(input)

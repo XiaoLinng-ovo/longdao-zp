@@ -16,7 +16,7 @@ const emit = defineEmits<{ closed: [] }>()
 const dialog = ref<HTMLDialogElement>()
 const execution = ref(props.execution)
 const inspection = ref<ChannelPublicationInspection | null>(null)
-const inspectionLabels = { not_found: 'BOSS 当前未查到该岗位', candidates_found: 'BOSS 当前同名职位查询结果',
+const inspectionLabels = { not_found: 'BOSS 当前未查到该岗位', candidates_found: 'BOSS 当前同名职位查询结果', matched: '已按提交回执匹配 BOSS 职位',
   login_required: '需要重新登录 BOSS', unavailable: '本次平台核对未完成' }
 const frame = ref<ChannelLoginView['frame']>(null)
 const busy = ref(false), error = ref(''), frameMessage = ref(''), checkedAt = ref(''), capturedAt = ref('')
@@ -90,7 +90,7 @@ onBeforeUnmount(() => { alive = false })
     <p v-if="busy" role="status" class="status-loading"><LoaderCircle :size="18" />正在恢复账号，进入 BOSS 职位管理并搜索岗位...</p>
     <p v-if="error" role="alert" class="status-error">{{ error }}</p>
     <section v-if="inspection" aria-label="平台核对结果" class="status-record" role="status">
-      <h4>本次发布结果尚未确认<span v-if="inspection.state === 'not_found'">（名称查询未查到记录）</span></h4>
+      <h4>{{ inspection.state === 'matched' ? '已匹配 BOSS 职位，官方审核结论待确认' : '本次发布结果尚未确认' }}<span v-if="inspection.state === 'not_found'">（名称查询未查到记录）</span></h4>
       <p class="status-conclusion-detail">{{ inspectionLabels[inspection.state] }}</p>
       <p>核对岗位：{{ inspection.title }}</p>
       <p v-if="inspection.state === 'candidates_found'">同名结果只是候选，可能是历史职位，不能作为本次提交的发布回执。</p>

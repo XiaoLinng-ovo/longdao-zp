@@ -44,7 +44,8 @@ export async function handleChannelConnectionRequest(context: RequestContext,
   if (path === `${prefix}/capabilities` && method === 'GET') {
     const capabilities: ChannelConnectionCapabilities = { managementEnabled: enabled, loginEnabled: enabled && allowedProviders.includes('boss') && !!login,
       ...(enabled && allowedProviders.includes('boss') && login?.cli ? { bossCliLogin: true } : {}),
-      publishingEnabled: enabled && allowedProviders.includes('boss') && !!login?.publication && publicationEnabled, messagingEnabled: false, providers: enabled ? [...allowedProviders] : [] }
+      publishingEnabled: enabled && allowedProviders.includes('boss') && !!login?.publication && publicationEnabled,
+      messagingEnabled: enabled && allowedProviders.includes('boss') && !!login?.publication && publicationEnabled, providers: enabled ? [...allowedProviders] : [] }
     sendSuccess(context, capabilities)
     return
   }
@@ -106,12 +107,23 @@ export async function handleChannelConnectionRequest(context: RequestContext,
       }
       throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 GET 和 POST')
     }
-    const match = path.match(/^\/api\/v1\/channel-connections\/([^/]+)(?:\/(disable|enable|delete|recover))?$/)
+    const match = path.match(/^\/api\/v1\/channel-connections\/([^/]+)(?:\/(disable|enable|delete|recover|logout))?$/)
     if (!match) throw new HttpError(404, 'CHANNEL_ROUTE_NOT_FOUND', '渠道接口不存在')
     const id = normalizeChannelScope({ organizationId: auth.user.workspaceId, ownerUserId: auth.user.id,
       provider: 'boss', connectionId: match[1]! }).connectionId
     const action = match[2]
     if (!action && method === 'GET') {
+      sendSuccess(context, publicConnection(await store.getConnection(id)))
+      return
+    }
+    if (action === 'logout') {
+      if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 POST')
+      if (!login?.logout) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_LOGOUT_UNSUPPORTED', '当前执行模式不支持退出 BOSS 登录')
+      const body = await readJson(context)
+      exactKeys(body, ['expectedRevision', 'confirmed'])
+      if (body.confirmed !== true) throw invalid()
+      await store.getConnection(id)
+      await login.logout({ organizationId: auth.user.workspaceId, ownerUserId: auth.user.id, provider: 'boss', connectionId: id }, revision(body.expectedRevision))
       sendSuccess(context, publicConnection(await store.getConnection(id)))
       return
     }

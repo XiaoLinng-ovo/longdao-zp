@@ -6,7 +6,7 @@ import type { ChannelConnectionRecord } from '@smartrecruit-pro/contracts'
 import { authSession } from '../../auth/session'
 
 const api = vi.hoisted(() => ({ getConnectionCapabilities: vi.fn(), listPersonalConnections: vi.fn(),
-  createPersonalConnection: vi.fn(), renamePersonalConnection: vi.fn(), setPersonalConnectionEnabled: vi.fn(), deleteUnusedPersonalConnection: vi.fn(), recoverPersonalConnection: vi.fn() }))
+  createPersonalConnection: vi.fn(), renamePersonalConnection: vi.fn(), setPersonalConnectionEnabled: vi.fn(), deleteUnusedPersonalConnection: vi.fn(), recoverPersonalConnection: vi.fn(), logoutPersonalConnection: vi.fn() }))
 vi.mock('../api', () => api)
 vi.mock('../../auth/session', async () => {
   const { reactive } = await import('vue')
@@ -153,6 +153,22 @@ describe('personal recruitment channel management', () => {
     await submit()
     expect(api.deleteUnusedPersonalConnection).toHaveBeenCalledWith('unused', 7)
     expect(root.textContent).toContain('连接已删除')
+  })
+  it('logs out only the current platform user BOSS binding after explicit confirmation', async () => {
+    api.getConnectionCapabilities.mockResolvedValue({ ...capabilities, loginEnabled: true, bossCliLogin: true })
+    api.listPersonalConnections.mockResolvedValueOnce({ items: [connection({ bossCliBound: true, status: 'ready_idle' })], nextCursor: null })
+    mount(); await flush()
+    const logout = namedButton('退出 BOSS 登录 上海招聘账号')
+    expect(logout).toBeDefined()
+    expect(logout.disabled).toBe(false)
+    logout.click(); await flush()
+    expect(root.textContent).toContain('只清理当前平台用户专属目录中的 BOSS 登录态')
+    expect(api.logoutPersonalConnection).not.toHaveBeenCalled()
+    api.logoutPersonalConnection.mockResolvedValue(connection({ status: 'login_required', revision: 8 }))
+    api.listPersonalConnections.mockResolvedValueOnce({ items: [connection({ status: 'login_required', revision: 8 })], nextCursor: null })
+    await submit()
+    expect(api.logoutPersonalConnection).toHaveBeenCalledWith('connection-a', 7)
+    expect(root.textContent).toContain('已退出 BOSS 登录，账号绑定已解除')
   })
   it('recovers a stale occupied connection only through an explicit confirmed action', async () => {
     api.getConnectionCapabilities.mockResolvedValue({ ...capabilities, loginEnabled: true, bossCliLogin: true })

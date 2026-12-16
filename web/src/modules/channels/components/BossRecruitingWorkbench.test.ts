@@ -105,3 +105,42 @@ it('connects job detail, recommendation outreach and conversation actions', asyn
   button('换手机号')!.click()
   await vi.waitFor(() => expect(post).toHaveBeenCalledWith('/jobs/internal-job/boss-workbench', expect.objectContaining({ action: 'exchange', exchangeType: 'phone', confirmed: true })))
 })
+it('sends advanced candidate filters and renders recent-message summaries', async () => {
+  post.mockImplementation(async (_path, { action, source }) => ({ data: action === 'list' ? {
+    items: source === 'candidates'
+      ? [{ id: 'geek_filtered', name: '筛选候选人', hasOnlineResume: false, conversation: false }]
+      : [{ id: '42', name: '沟通候选人', hasOnlineResume: true, conversation: true }],
+    hasMore: false,
+  } : action === 'summaries' ? {
+    items: [{ id: '42', unread: 2, status: '新消息', lastMessage: '您好，方便沟通吗', time: '10-09 12:00' }],
+  } : { mapped: { jobIds: ['job_enc'] } }[action as string] }))
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }] })
+  await router.push('/')
+  root = document.createElement('div'); document.body.appendChild(root)
+  app = createApp({ render: () => h(BossRecruitingWorkbench, { jobId: 'internal-job', externalWrites: true }) })
+  app.use(router); app.mount(root)
+  const button = (label: string) => [...root!.querySelectorAll('button')].find(node => node.textContent?.includes(label))
+  const sourceSelect = () => [...root!.querySelectorAll('select')].find(node => [...node.options].some(option => option.value === 'candidates'))!
+  await vi.waitFor(() => expect(sourceSelect()).toBeDefined())
+  sourceSelect().value = 'candidates'; sourceSelect().dispatchEvent(new Event('change'))
+  await vi.waitFor(() => expect(root!.querySelector('input[aria-label="城市代码"]')).not.toBeNull())
+  const fill = (label: string, value: string) => { const input = root!.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!; input.value = value; input.dispatchEvent(new Event('input')) }
+  const keyword = root!.querySelector<HTMLInputElement>('input[aria-label="候选人关键词"]')!
+  keyword.value = 'agent'; keyword.dispatchEvent(new Event('input'))
+  for (const [label, value] of [['城市代码', '101020100'], ['经验编码', '-3,-3'], ['学历编码', '201,201'], ['年龄范围', '20,25'], ['学校层次', '1101'], ['活跃度', '2'], ['来源编码', '4'], ['薪资范围', '-1,3']] as const) fill(label, value)
+  const select = root!.querySelector<HTMLInputElement>('input[type="checkbox"]')!; select.checked = true; select.dispatchEvent(new Event('change'))
+  root!.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+  await vi.waitFor(() => expect(post).toHaveBeenCalledWith('/jobs/internal-job/boss-workbench', expect.objectContaining({
+    action: 'list', source: 'candidates', keyword: 'agent', city: '101020100', experience: '-3,-3', degree: '201,201', age: '20,25',
+    schoolLevel: '1101', activeness: '2', candidateSource: '4', salary: '-1,3', select: true,
+  })))
+  await vi.waitFor(() => expect(root!.querySelector('input[aria-label="城市代码"]')).not.toBeNull())
+  sourceSelect().value = 'applications'; sourceSelect().dispatchEvent(new Event('change'))
+  await vi.waitFor(() => expect(button('最近消息摘要')).toBeDefined())
+  root!.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+  await vi.waitFor(() => expect(button('最近消息摘要')).toBeDefined())
+  await vi.waitFor(() => expect(button('最近消息摘要')!.hasAttribute('disabled')).toBe(false))
+  button('最近消息摘要')!.click()
+  await vi.waitFor(() => expect(post).toHaveBeenCalledWith('/jobs/internal-job/boss-workbench', expect.objectContaining({ action: 'summaries', limit: 50, labelId: 0 })))
+  await vi.waitFor(() => expect(root!.textContent).toContain('您好，方便沟通吗'))
+})

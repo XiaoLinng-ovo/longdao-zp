@@ -10,6 +10,15 @@ test('accepts clean UTF-8 text upload and creates non-path object key', () => {
   assert.match(result.objectKey, /^resumes\/quarantine\/[0-9a-f-]+\.txt$/)
 })
 
+test('accepts PNG and JPG images for OCR-backed resume extraction', () => {
+  for (const [filename, mimeType, extension] of [['resume.png', 'image/png', 'png'], ['resume.jpg', 'image/jpeg', 'jpg']] as const) {
+    const result = validateResumeUpload({ filename, mimeType, content: Buffer.from([1, 2, 3]) })
+    assert.equal(result.extension, extension)
+    assert.match(result.objectKey, new RegExp(`\\.${extension}$`))
+  }
+  assert.throws(() => validateResumeUpload({ filename: 'resume.png', mimeType: 'image/jpeg', content: Buffer.from([1]) }), /MIME/u)
+})
+
 test('rejects legacy DOC before storage or analysis with a conversion instruction', () => {
   assert.throws(() => validateResumeUpload({ filename: 'resume.DOC', mimeType: 'application/msword', content: Buffer.from('legacy') }), /DOCX 或 PDF/u)
 })

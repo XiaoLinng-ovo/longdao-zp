@@ -12,7 +12,7 @@ export interface ResumeUploadInput {
 export interface QuarantineFile {
   originalFilename: string
   safeFilename: string
-  extension: 'pdf' | 'docx' | 'txt' | 'md'
+  extension: 'pdf' | 'docx' | 'png' | 'jpg' | 'txt' | 'md'
   mimeType: string
   sizeBytes: number
   contentHash: string
@@ -25,6 +25,8 @@ const DEFAULT_MAX_BYTES = 10 * 1024 * 1024
 const MIME_BY_EXTENSION: Record<QuarantineFile['extension'], Set<string>> = {
   pdf: new Set(['application/pdf']),
   docx: new Set(['application/vnd.openxmlformats-officedocument.wordprocessingml.document']),
+  png: new Set(['image/png']),
+  jpg: new Set(['image/jpeg']),
   txt: new Set(['text/plain']),
   md: new Set(['text/markdown', 'text/plain']),
 } as const
@@ -46,8 +48,8 @@ function extensionOf(filename: string): QuarantineFile['extension'] {
   if (parts.length !== 2) fail('Resume filename must contain exactly one extension')
   const extension = parts[1]
   if (extension === 'doc') fail('暂不支持旧版 DOC 简历解析，请转为 DOCX 或 PDF 后上传')
-  if (extension !== 'pdf' && extension !== 'docx' && extension !== 'txt' && extension !== 'md') fail('Unsupported resume extension')
-  return extension
+  if (!extension || !Object.hasOwn(MIME_BY_EXTENSION, extension)) fail('Unsupported resume extension')
+  return extension as QuarantineFile['extension']
 }
 
 export function sha256Hex(content: Uint8Array): string {

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
-import type { ChannelConnectionRecord, ChannelLoginView, ChannelPublicationExecution } from '@smartrecruit-pro/contracts'
+import type { ChannelConnectionRecord, ChannelLoginView, ChannelPublicationExecution, ChannelPublicationExecutionState } from '@smartrecruit-pro/contracts'
 import { ChannelPublicationExecutionService } from './publication-execution-service.js'
+import type { ExecutionPatch } from './publication-execution-store.js'
 
-function fixture() {
+function fixture(cli = false) {
   const scope = { organizationId: randomUUID(), ownerUserId: randomUUID(), provider: 'boss' as const }
   const connection: ChannelConnectionRecord = { ...scope, id: randomUUID(), label: 'test', status: 'session_saved', automationEnabled: true, revision: 7 }
   const execution: ChannelPublicationExecution = { id: randomUUID(), jobId: randomUUID(), connectionId: connection.id,
@@ -12,25 +13,36 @@ function fixture() {
     snapshot: { identity: {}, fields: { '职位名称': 'Original title' }, assistant: 'disabled', warnings: [] },
     confirmationDigest: null, confirmationExpiresAt: null, reason: 'unknown', updatedAt: 'original' }
   const view: ChannelLoginView = { sessionId: randomUUID(), state: 'waiting_login', sequence: 1, expiresAt: '', frame: null }
-  let released = true, stops = 0, starts = 0, failRead = false, failCleanup = false
+  let released = true, stops = 0, starts = 0, failRead = false, failCleanup = false, transitions = 0
+  let statusResult: unknown = { state: 'not_found' }
   let result: unknown = { state: 'not_found', conclusion: 'failed', title: 'Original title', reason: 'No data', evidence: ['All', 'No data'] }
   const service = new ChannelPublicationExecutionService(scope, {
     async get(jobId, id) { assert.equal(jobId, execution.jobId); assert.equal(id, execution.id); return structuredClone(execution) },
     async list() { return [] }, async create() { throw Error('must not create') },
-    async transition() { throw Error('must not mutate the original ledger') },
+    async transition(_job: string, _id: string, _revision: number, from: ChannelPublicationExecutionState[], patch: ExecutionPatch) {
+      if (!cli || !from.includes(execution.state)) throw Error('unexpected ledger mutation')
+      Object.assign(execution, patch, { revision: execution.revision + 1 }); transitions++; return structuredClone(execution)
+    },
     async restoreSuperseded() { throw Error('must not mutate the original ledger') },
     async isDesktopReleased(id) { assert.equal(id, connection.id); return released },
   }, { async list() { throw Error('must not use a mutable draft') } }, {
+    get cli() { return cli },
     async start(binding, revision) { assert.deepEqual(binding, { ...scope, connectionId: connection.id }); assert.equal(revision, 7); starts++; return view },
-    async publication(_binding, id, command) { assert.equal(id, view.sessionId); assert.notEqual(id, execution.sessionId); assert.deepEqual(command, { kind: 'inspect', title: 'Original title', publicationId: execution.id }); return result },
+    async publication(_binding, id, command) {
+      assert.equal(id, view.sessionId); assert.notEqual(id, execution.sessionId)
+      if (command.kind === 'status') return statusResult
+      assert.deepEqual(command, { kind: 'inspect', title: 'Original title', publicationId: execution.id,
+        ...(execution.bossReceiptJobId ? { receiptJobId: execution.bossReceiptJobId } : {}) })
+      return result
+    },
     async read() { if (failRead) throw Error('capture failed'); return view },
     async stop() { stops++; return { ...view, state: failCleanup ? 'recovery_required' : 'closed' } },
     async act() { throw Error('must not act') }, async close() {},
   }, async id => { assert.equal(id, connection.id); return connection })
   return { service, execution, connection, run: () => service.inspect(execution.jobId, execution.id),
     open: () => service.openInspection(execution.jobId, execution.id),
-    get stops() { return stops }, get starts() { return starts }, setReleased(value: boolean) { released = value },
-    setResult(value: unknown) { result = value }, failRead() { failRead = true }, failCleanup() { failCleanup = true } }
+    get stops() { return stops }, get starts() { return starts }, get transitions() { return transitions }, setReleased(value: boolean) { released = value },
+    setResult(value: unknown) { result = value }, setStatus(value: unknown) { statusResult = value }, failRead() { failRead = true }, failCleanup() { failCleanup = true } }
 }
 
 test('inspection uses a fresh scoped session without altering the submission ledger', async () => {
@@ -90,4 +102,13 @@ test('malformed evidence closes the isolated session; failed capture retains an 
 test('unconfirmed cleanup is not returned as a successful inspection', async () => {
   const f = fixture(); f.failCleanup()
   await assert.rejects(f.run(), { code: 'CHANNEL_PUBLICATION_INSPECTION_CLEANUP' }); assert.equal(f.stops, 1)
+})
+test('CLI local submitted status can recover an unknown receipt without claiming official publication', async () => {
+  const f = fixture(true)
+  f.setStatus({ publicationId: f.execution.id, state: 'submitted', result: { jobId: 'receipt-1' } })
+  const result = await f.run()
+  assert.equal(f.transitions, 1)
+  assert.equal(f.execution.state, 'submitted')
+  assert.equal(f.execution.bossReceiptJobId, 'receipt-1')
+  assert.equal(result.conclusion, 'unknown')
 })
