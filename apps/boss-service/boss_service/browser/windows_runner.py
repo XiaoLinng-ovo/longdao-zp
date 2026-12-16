@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import threading
+from time import monotonic
 from urllib.parse import urlsplit
 
 from ..ports import LOGIN_URL, RECRUITER_URL
@@ -37,6 +38,20 @@ LOGIN_PATH = r'''([region,blocked]) => {
     .filter(visible).map(el => (el.innerText || '').replace(/^[\s\uE000-\uF8FF]+/, '').trim());
   return !labels.includes('职位管理') && [...document.querySelectorAll(region)].some(visible);
 }'''
+LOGIN_CONTROLS = r'''region => {
+  const visible = el => !!el?.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+  const regions = [...document.querySelectorAll(region)].filter(visible);
+  return regions.some(el => {
+    const text = el.innerText || '';
+    const input = label => [...el.querySelectorAll('input')].some(field => visible(field) &&
+      [field.placeholder, field.getAttribute('aria-label')].includes(label));
+    const qr = /扫码登录/.test(text) && [...el.querySelectorAll('img')].some(image =>
+      visible(image) && image.complete && image.naturalWidth > 0 && image.width >= 80 && image.height >= 80);
+    return (qr && !/重新刷新二维码|二维码已失效|二维码已过期/.test(text)) ||
+      (input('手机号') && input('短信验证码') && /登录\s*[/／]\s*注册/.test(text));
+  });
+}'''
+JOB_LIST_PATH = '/web/chat/job/list'
 TARGET_ALLOWED = r'''(element, [region,blocked,editable]) => {
   if (!element?.isConnected || !element.closest(region) || element.closest(blocked) ||
       !element.getClientRects().length || getComputedStyle(element).visibility !== 'visible') return false;
@@ -64,6 +79,8 @@ class WindowsPlaywrightRunner:
         self.context.on('close', self._interrupted)
         self.context.on('page', self._popup)
         self.surface = PlaywrightSurface(self.trusted_page, self._surface_target)
+        self.navigation_count = 0
+        self.page.on('framenavigated', self._navigated)
         self.context.set_default_timeout(5000)
         self._remember_processes()
         if not self.processes:
@@ -78,7 +95,10 @@ class WindowsPlaywrightRunner:
         """Caller holds the account lease for the full execution and shutdown."""
         if not lease.active:
             raise AgentError('BOSS_ACCOUNT_RECOVERY_REQUIRED')
-        return cls._start(Purpose.LOGIN, None, False, 'chromium', fixture=None, account_path=lease.profile)
+        from .native_login import installed_chrome
+
+        return cls._start(Purpose.LOGIN, None, False, 'chrome', fixture=None, account_path=lease.profile,
+                          executable_path=installed_chrome())
 
     @classmethod
     def start_fixture(cls, fixture_path, *, purpose=Purpose.LOGIN, profile_archive=None, headless=True,
@@ -96,7 +116,8 @@ class WindowsPlaywrightRunner:
                           account_path=account_path)
 
     @classmethod
-    def _start(cls, purpose, profile_archive, headless, channel, *, fixture, account_path=None):
+    def _start(cls, purpose, profile_archive, headless, channel, *, fixture, account_path=None,
+               executable_path=None):
         if os.name != 'nt':
             raise AgentError('BOSS_WINDOWS_REQUIRED')
         purpose = Purpose(purpose)
@@ -135,7 +156,9 @@ class WindowsPlaywrightRunner:
             if fixture is not None:
                 # Test requests are fulfilled locally; any missed request cannot reach the site.
                 options['args'] = ['--host-resolver-rules=MAP * ~NOTFOUND']
-            if channel != 'chromium':
+            if executable_path is not None:
+                options['executable_path'] = str(executable_path)
+            elif channel != 'chromium':
                 options['channel'] = channel
             launch_attempted = True
             context = playwright.chromium.launch_persistent_context(str(profile), **options)
@@ -194,6 +217,10 @@ class WindowsPlaywrightRunner:
     def _interrupted(self, *_):
         if not self.shutdown_started:
             self.interrupted = True
+
+    def _navigated(self, frame):
+        if frame == self.page.main_frame:
+            self.navigation_count += 1
 
     def _popup(self, page):
         self.popup_seen = True
@@ -262,6 +289,166 @@ class WindowsPlaywrightRunner:
 
     def open_recruiter(self):
         self._open_boss_entry(RECRUITER_URL)
+
+    def open_job_management(self, *, timeout=15):
+        """Use the visible recruiter sidebar to open the job list page."""
+        from playwright.sync_api import Error
+
+        page = self.trusted_page()
+        if urlsplit(page.url).path.rstrip('/') == JOB_LIST_PATH:
+            return page.url
+
+        links = page.locator('.menu-list a:visible')
+        by_href = page.locator(f'.menu-list a[href*="{JOB_LIST_PATH}"]:visible')
+        by_label = links.filter(has_text='职位管理')
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            self.trusted_page()
+            candidates = by_href if by_href.count() else by_label
+            count = candidates.count()
+            if count > 1:
+                raise AgentError('BOSS_JOB_MANAGEMENT_MENU_NOT_UNIQUE')
+            if count == 1:
+                try:
+                    candidates.click(timeout=min(5000, max(1, (deadline - monotonic()) * 1000)))
+                except Error:
+                    self.trusted_page()
+                    raise AgentError('BOSS_JOB_MANAGEMENT_MENU_CLICK_FAILED') from None
+                break
+            page.wait_for_timeout(100)
+        else:
+            self.trusted_page()
+            raise AgentError('BOSS_JOB_MANAGEMENT_MENU_NOT_FOUND')
+
+        while True:
+            self.trusted_page()
+            if urlsplit(page.url).path.rstrip('/') == JOB_LIST_PATH:
+                return page.url
+            if monotonic() >= deadline:
+                raise AgentError('BOSS_JOB_MANAGEMENT_NAVIGATION_TIMEOUT')
+            page.wait_for_timeout(150)
+
+    def read_job_rows(self, *, timeout=16):
+        """Read only the visible job rows from the recruiter job-list document."""
+        from playwright.sync_api import Error
+
+        page = self.trusted_page()
+        deadline = monotonic() + timeout
+        while True:
+            self.trusted_page()
+            if urlsplit(page.url).path.rstrip('/') != JOB_LIST_PATH:
+                raise AgentError('BOSS_JOB_MANAGEMENT_PAGE_REQUIRED')
+            generation = self.navigation_count
+            for frame in page.frames:
+                if not trusted_document(frame.url):
+                    continue
+                try:
+                    result = frame.evaluate(r'''() => {
+                      const norm = value => (value || '').replace(/\s+/g, ' ').trim();
+                      const visible = el => !!el?.getClientRects().length &&
+                        getComputedStyle(el).visibility === 'visible';
+                      const rows = [...document.querySelectorAll('.job-jobInfo-warp')].filter(visible);
+                      const total = [...document.querySelectorAll('.total-num')].find(visible);
+                      const jobs = rows.map(row => {
+                        const nums = [...row.querySelectorAll('.job-about-num-wrapper .inner-box .num')]
+                          .map(node => norm(node.textContent));
+                        return {
+                          id: norm(row.getAttribute('data-id')),
+                          title: norm(row.querySelector('.job-title a')?.textContent),
+                          label: norm(row.querySelector('.job-title .label-common')?.textContent),
+                          status: norm(row.querySelector('.job-status-wrapper .status-box')?.textContent),
+                          meta: [...row.querySelectorAll('.job-main-info-wrapper .info-labels span')]
+                            .map(node => norm(node.textContent)).filter(Boolean),
+                          viewed: nums[0] || '0', chatted: nums[1] || '0', interested: nums[2] || '0'
+                        };
+                      });
+                      return {
+                        rows: rows.length,
+                        total: norm(total?.textContent),
+                        jobs,
+                        frameUrl: location.href
+                      };
+                    }''')
+                except Error:
+                    continue
+                self.trusted_page()
+                if generation != self.navigation_count:
+                    break
+                ready = all(job['title'] for job in result['jobs']) if result['rows'] else (
+                    result['total'] in ('0', '共0个职位', '共 0 个职位'))
+                if ready:
+                    return {'url': page.url, **result}
+            if monotonic() >= deadline:
+                raise AgentError('BOSS_JOB_LIST_NOT_READY')
+            page.wait_for_timeout(250)
+
+    def read_job_rows_stable(self, *, timeout=16, stable_for=20):
+        def signature(result):
+            return (result['url'], result['frameUrl'], result['total'], result['rows'],
+                    tuple((job['id'], job['title'], job['status']) for job in result['jobs']))
+
+        result = self.read_job_rows(timeout=timeout)
+        expected = signature(result)
+        generation = self.navigation_count
+        deadline = monotonic() + stable_for
+        while True:
+            self.trusted_page()
+            if self.navigation_count != generation:
+                raise AgentError('BOSS_JOB_LIST_NOT_STABLE')
+            try:
+                current = self.read_job_rows(timeout=0)
+            except AgentError as error:
+                if error.code in ('BOSS_JOB_LIST_NOT_READY', 'BOSS_JOB_MANAGEMENT_PAGE_REQUIRED'):
+                    raise AgentError('BOSS_JOB_LIST_NOT_STABLE') from None
+                raise
+            if self.navigation_count != generation or signature(current) != expected:
+                raise AgentError('BOSS_JOB_LIST_NOT_STABLE')
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return result
+            self.page.wait_for_timeout(min(500, remaining * 1000))
+
+    def wait_for_login_entry(self, *, timeout=15, stable_for=6):
+        """An HTTP response or a momentary login view is not a usable entry."""
+        from playwright.sync_api import Error
+
+        deadline = monotonic() + timeout
+        stable_since = candidate = None
+        while True:
+            state = self.page_state()
+            if state in ('page_untrusted', 'browser_closed'):
+                self.trusted_page()
+            observed = None
+            if state == 'trusted':
+                generation = self.navigation_count
+                try:
+                    if self.verify_login().get('loginVerified') is True:
+                        observed = 'authenticated'
+                except AgentError as error:
+                    if error.code != 'DESKTOP_LOGIN_NOT_VERIFIED':
+                        raise
+                    try:
+                        page = self._login_page()
+                        if page.evaluate(LOGIN_CONTROLS, LOGIN_REGION):
+                            observed = 'login_controls_ready'
+                    except AgentError as error:
+                        if error.code not in ('DESKTOP_LOGIN_INPUT_FORBIDDEN', 'BOSS_PAGE_BLANK'):
+                            raise
+                    except Error:
+                        pass  # The document can be replaced during evaluation.
+                if generation != self.navigation_count:
+                    observed = None
+            now = monotonic()
+            key = (observed, self.navigation_count)
+            if observed is None or key != candidate:
+                stable_since = now
+                candidate = key
+            if observed is not None and now - stable_since >= stable_for:
+                return observed
+            if now >= deadline:
+                raise AgentError('BOSS_LOGIN_ENTRY_NOT_READY')
+            if not self.wait_for_input():
+                raise AgentError('BOSS_BROWSER_CLOSED')
 
     def _open_boss_entry(self, url):
         if self.page_state() not in ('page_blank', 'trusted'):

@@ -17,6 +17,10 @@ export class ChannelConnectionConflictError extends Error {
   constructor() { super('Connection changed or is running; refresh before retrying') }
 }
 
+export class ChannelConnectionHasHistoryError extends Error {
+  readonly code = 'CHANNEL_CONNECTION_HAS_HISTORY'
+}
+
 // Legacy persisted needs_verification means a saved profile, not a platform challenge.
 const fields = `id,organization_id AS "organizationId",owner_user_id AS "ownerUserId",provider,label,
  CASE WHEN status='needs_verification' THEN CASE WHEN credential_envelope IS NOT NULL
@@ -39,9 +43,14 @@ export class ChannelFoundationStore {
     this.schema = organizationSchemaName(scope.organizationId)
   }
 
-  async createConnection(provider: BrowserChannelProvider, label: string): Promise<ChannelConnectionRecord> {
+  async createConnection(provider: BrowserChannelProvider, label: string, reuseBossCliBinding = false): Promise<ChannelConnectionRecord> {
     if (!['boss', 'liepin', '51job'].includes(provider) || typeof label !== 'string' || !label.trim() || label.trim().length > 80) {
       throw new Error('CHANNEL_CONNECTION_INPUT_INVALID')
+    }
+    if (provider === 'boss' && reuseBossCliBinding) {
+      const bound = await this.pool.query<{ connection_id: string }>(`SELECT connection_id FROM public.channel_boss_cli_bindings
+       WHERE organization_id=$1 AND owner_user_id=$2 AND ${activeMembership}`, [this.organizationId, this.ownerUserId])
+      if (bound.rows[0]) return { ...await this.getConnection(bound.rows[0].connection_id), bossCliBound: true }
     }
     const result = await this.pool.query<ChannelConnectionRecord>(`INSERT INTO ${this.schema}.channel_browser_connections
      (organization_id,owner_user_id,provider,label)
@@ -69,16 +78,68 @@ export class ChannelFoundationStore {
     return result.rows[0]
   }
 
-  async listConnectionPage(limit = 20, after?: string): Promise<ChannelConnectionPage> {
+  async getBossCliConnection(): Promise<ChannelConnectionRecord> {
+    const result = await this.pool.query<{ connection_id: string }>(`SELECT connection_id FROM public.channel_boss_cli_bindings
+      WHERE organization_id=$1 AND owner_user_id=$2 AND ${activeMembership}`, [this.organizationId, this.ownerUserId])
+    if (!result.rows[0]) throw new ChannelConnectionNotFoundError()
+    return this.getConnection(result.rows[0].connection_id)
+  }
+
+  async listConnectionPage(limit = 20, after?: string, includeBossCliBinding = false): Promise<ChannelConnectionPage> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('CHANNEL_CONNECTION_LIMIT_INVALID')
     const cursor = after ? normalizeChannelScope({ organizationId: this.organizationId, ownerUserId: this.ownerUserId,
       provider: 'boss', connectionId: after }).connectionId : null
-    const result = await this.pool.query<ChannelConnectionRecord>(`SELECT ${fields} FROM ${this.schema}.channel_browser_connections
+    const marker = includeBossCliBinding ? `,EXISTS(SELECT 1 FROM public.channel_boss_cli_bindings b
+     WHERE b.organization_id=$1 AND b.owner_user_id=$2 AND b.connection_id=c.id) AS "bossCliBound"` : ''
+    const result = await this.pool.query<ChannelConnectionRecord>(`SELECT ${fields}${marker},
+     (${this.removable()}) AS "canDelete",
+     (c.status='running' AND NOT EXISTS(SELECT 1 FROM public.channel_login_runtime_claims r
+      WHERE r.organization_id=$1 AND r.owner_user_id=$2 AND r.connection_id=c.id
+      AND r.state='active' AND r.expires_at>clock_timestamp())) AS "loginRecoveryRequired"
+     FROM ${this.schema}.channel_browser_connections c
      WHERE organization_id=$1 AND owner_user_id=$2 AND ${activeMembership}
       AND ($3::uuid IS NULL OR id>$3::uuid) ORDER BY id LIMIT $4`,
     [this.organizationId, this.ownerUserId, cursor, limit + 1])
     const items = result.rows.slice(0, limit)
     return { items, nextCursor: result.rows.length > limit ? items.at(-1)!.id : null }
+  }
+
+  private removable(): string {
+    const noReference = (table: string) => `NOT EXISTS(SELECT 1 FROM ${table} ref
+      WHERE ref.organization_id=$1 AND ref.owner_user_id=$2 AND ref.connection_id=c.id)`
+    return `c.status IN ('login_required','disabled') AND NOT c.automation_enabled
+      AND c.credential_revision=0 AND c.credential_envelope IS NULL AND c.last_verified_at IS NULL
+      AND ${['public.channel_login_runtime_claims', 'public.channel_boss_cli_bindings',
+        ...['channel_batch_accounts','channel_job_bindings','channel_publication_drafts','channel_publication_executions']
+          .map(name => `${this.schema}.${name}`)].map(noReference).join(' AND ')}`
+  }
+
+  async deleteUnusedConnection(id: string, expectedRevision: number): Promise<void> {
+    const current = await this.getConnection(id)
+    if (current.revision !== expectedRevision || current.status === 'running') throw new ChannelConnectionConflictError()
+    // The admission mutex prevents a login reservation racing removal. Foreign keys guard concurrent business writes.
+    const client = await this.pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query('SELECT pg_advisory_xact_lock(782336,1)')
+      const result = await client.query(`DELETE FROM ${this.schema}.channel_browser_connections c
+        WHERE c.organization_id=$1 AND c.owner_user_id=$2 AND c.id=$3 AND c.revision=$4
+        AND ${activeMembership} AND ${this.removable()} RETURNING c.id`,
+      [this.organizationId, this.ownerUserId, current.id, expectedRevision])
+      if (!result.rows[0]) {
+        const live = await client.query<{ revision: number; status: string }>(`SELECT revision,status FROM ${this.schema}.channel_browser_connections
+          WHERE organization_id=$1 AND owner_user_id=$2 AND id=$3 AND ${activeMembership}`,
+        [this.organizationId, this.ownerUserId, current.id])
+        if (!live.rows[0]) throw new ChannelConnectionNotFoundError()
+        if (live.rows[0].revision !== expectedRevision || live.rows[0].status === 'running') throw new ChannelConnectionConflictError()
+        throw new ChannelConnectionHasHistoryError()
+      }
+      await client.query('COMMIT')
+    } catch (error) {
+      await client.query('ROLLBACK')
+      if ((error as { code?: string }).code === '23503') throw new ChannelConnectionHasHistoryError()
+      throw error
+    } finally { client.release() }
   }
 
   async updateConnection(id: string, expectedRevision: number,

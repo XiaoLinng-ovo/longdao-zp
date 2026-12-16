@@ -21,7 +21,7 @@ const inspectionLabels = { not_found: 'BOSS 当前未查到该岗位', candidate
 const frame = ref<ChannelLoginView['frame']>(null)
 const busy = ref(false), error = ref(''), frameMessage = ref(''), checkedAt = ref(''), capturedAt = ref('')
 const labels = { opening: '平台启动中', waiting_login: '等待登录或填表', needs_attention: '需处理平台提示',
-  awaiting_confirmation: '待确认发布，尚未提交', submitting: '提交处理中，结果待核对', submitted: '平台提示发布成功',
+  awaiting_confirmation: '待确认发布，尚未提交', submitting: '提交处理中，结果待核对', submitted: 'BOSS 已接收提交',
   pending_review: '平台审核中', published: '平台已发布', unknown: '无法确认是否发布成功', failed: '未提交', cancelled: '已取消' }
 const scope = () => JSON.stringify([authSession.sessionId, authSession.user?.id, authSession.user?.workspaceId, getWorkspaceContext().revision])
 const originalScope = scope()

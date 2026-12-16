@@ -53,18 +53,16 @@ except AgentError as error:
             self.assertEqual(self.worker('alice').stdout.strip(), 'BOSS_ACCOUNT_IN_USE')
         self.assertEqual(Path(self.worker('alice').stdout.strip()), lease.profile)
 
-    def test_abrupt_exit_requires_recovery_and_no_running_browser(self):
+    def test_abrupt_exit_reopens_same_profile_only_after_browser_stops(self):
         self.assertEqual(self.worker('alice', crash=True).returncode, 23)
         account = self.root / 'accounts' / 'alice'
         self.assertTrue((account / 'worker.dirty').exists())
         self.assertEqual(worker_state('alice'), 'recovery_required')
-        with self.assertRaisesRegex(AgentError, 'BOSS_ACCOUNT_RECOVERY_REQUIRED'), account_profile('alice'):
-            self.fail('abandoned account opened without recovery')
         with patch('boss_service.browser.windows_runner.WindowsPlaywrightRunner.profile_processes',
                    return_value={object()}):
             with self.assertRaisesRegex(AgentError, 'BOSS_ACCOUNT_RECOVERY_REQUIRED'), account_profile('alice', recover=True):
                 self.fail('running browser was taken over')
-        with account_profile('alice', recover=True) as lease:
+        with account_profile('alice') as lease:
             self.assertEqual(lease.profile, account / 'browser-profile')
             lease.confirm_stopped()
         self.assertFalse((account / 'worker.dirty').exists())

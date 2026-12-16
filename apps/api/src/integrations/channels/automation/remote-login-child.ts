@@ -29,14 +29,25 @@ export async function desktopRpc(endpoint: URL, token: string, body: unknown, ti
 }
 
 // No action is retried: a lost response does not prove that a platform click did not happen.
-export function remoteLoginChild(endpoint: URL, token: string): LoginChild {
+export function remoteLoginChild(endpoint: URL, token: string, native = false): LoginChild {
   let binding: unknown, abandoned = false
   return {
     async request(method, data = {}) {
       if (!binding && !abandoned && method === 'stop') return { closed: true }
       if (abandoned || (method !== 'init' && !binding) || (method === 'init' && binding)) throw unavailable()
-      if (method === 'init') binding = data.binding
-      try { return await desktopRpc(endpoint, token, { method, binding, data }, method === 'publication' ? 95_000 : 65_000) }
+      if (method === 'init') {
+        if (native) {
+          try {
+            const probe = await fetch(new URL('/v1/health', endpoint), { redirect: 'error', signal: AbortSignal.timeout(4000),
+              headers: { authorization: 'Bearer ' + token } })
+            const health = probe.ok ? await probe.json() : undefined
+            if (health?.service !== 'smartrecruit-boss-native' || health.state !== 'ready' || health.protocol !== 1) throw unavailable()
+          } catch { throw unavailable() }
+        }
+        binding = data.binding
+      }
+      const payload = native && method === 'init' ? { accountRef: data.accountRef ?? null, expiresAt: data.expiresAt } : data
+      try { return await desktopRpc(endpoint, token, { method, binding, data: payload }, method === 'publication' ? 95_000 : 65_000) }
       catch (error) { if (error instanceof ChannelLoginError) throw error; throw unavailable() }
     },
     abandon() {

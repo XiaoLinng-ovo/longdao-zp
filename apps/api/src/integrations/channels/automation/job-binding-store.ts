@@ -70,6 +70,21 @@ export class ChannelJobBindingStore {
     if (!result.rows[0]) throw new ChannelJobBindingError('CHANNEL_JOB_BINDING_NOT_FOUND')
     return { ...this.scope, ...result.rows[0], filterPolicy: parseChannelFilterPolicy(result.rows[0].filterPolicy) }
   }
+  async listForJob(jobId: string): Promise<string[]> {
+    const result = await this.pool.query<{ externalJobId: string }>(`SELECT b.external_job_id AS "externalJobId" FROM ${this.source}
+     JOIN ${this.schema}.channel_job_bindings b ON c.organization_id=b.organization_id AND c.id=b.connection_id AND c.owner_user_id=b.owner_user_id
+     WHERE ${this.allowed} AND b.job_id=$5 ORDER BY b.created_at,b.id`, [...this.values(), jobId])
+    return result.rows.map(row => row.externalJobId)
+  }
+  async removeForJob(jobId: string, externalJobId: string): Promise<void> {
+    const result = await this.pool.query(`WITH available AS (
+      SELECT c.id,c.organization_id,c.owner_user_id FROM ${this.source}
+      WHERE ${this.allowed} AND c.status<>'running' FOR UPDATE OF c
+      ) DELETE FROM ${this.schema}.channel_job_bindings b USING available c
+      WHERE b.organization_id=c.organization_id AND b.connection_id=c.id AND b.owner_user_id=c.owner_user_id
+      AND b.job_id=$5 AND b.external_job_id=$6 RETURNING b.id`, [...this.values(), jobId, externalId(externalJobId)])
+    if (!result.rows.length) throw new ChannelJobBindingError('CHANNEL_JOB_BINDING_NOT_FOUND')
+  }
   async assess(externalJobId: string, evidence: ChannelCandidateEvidence) {
     const binding = await this.resolve(externalJobId)
     const screening = screenChannelCandidate(binding.filterPolicy, evidence)

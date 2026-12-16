@@ -63,6 +63,12 @@ try {
   await pool.query("INSERT INTO public.organization_members(organization_id,user_id,role) VALUES($1,$2,'member')", [a.organizationId, otherUser])
   const other = new ChannelFoundationStore(pool, a.organizationId, otherUser)
   assert.deepEqual(await other.listConnections(), [])
+  const unused = await storeA.createConnection('boss', 'Unused test connection')
+  assert.equal((await storeA.listConnectionPage()).items.find(row => row.id === unused.id).canDelete, true)
+  await assert.rejects(other.deleteUnusedConnection(unused.id, unused.revision), { code: 'CHANNEL_CONNECTION_NOT_FOUND' })
+  await assert.rejects(storeA.deleteUnusedConnection(unused.id, unused.revision + 1), { code: 'CHANNEL_CONNECTION_CONFLICT' })
+  await storeA.deleteUnusedConnection(unused.id, unused.revision)
+  await assert.rejects(storeA.getConnection(unused.id), { code: 'CHANNEL_CONNECTION_NOT_FOUND' })
   await assert.rejects(other.getConnection(connectionA.id), { code: 'CHANNEL_CONNECTION_NOT_FOUND' })
   await assert.rejects(other.updateConnection(connectionA.id, 1, { kind: 'disable' }), { code: 'CHANNEL_CONNECTION_NOT_FOUND' })
   await assert.rejects(storeB.updateConnection(connectionA.id, 1, { kind: 'rename', label: 'cross-tenant' }), { code: 'CHANNEL_CONNECTION_NOT_FOUND' })
@@ -76,6 +82,8 @@ try {
   const restored = await storeA.updateConnection(connectionA.id, 3, { kind: 'enable' })
   assert.equal(restored.status, 'login_required'); assert.equal(restored.automationEnabled, false)
   await pool.query(`UPDATE ${a.schema}.channel_browser_connections SET status='running' WHERE id=$1`, [connectionA.id])
+  assert.equal((await storeA.listConnectionPage()).items.find(row => row.id === connectionA.id).loginRecoveryRequired, true)
+  await assert.rejects(storeA.deleteUnusedConnection(connectionA.id, 4), { code: 'CHANNEL_CONNECTION_CONFLICT' })
   await assert.rejects(storeA.updateConnection(connectionA.id, 4, { kind: 'disable' }), { code: 'CHANNEL_CONNECTION_CONFLICT' })
   await pool.query(`UPDATE ${a.schema}.channel_browser_connections SET status='login_required' WHERE id=$1`, [connectionA.id])
   console.log('PASS eight concurrent edits accept only one revision; account lifecycle cannot fake ready state or stop a running browser')
@@ -202,6 +210,11 @@ try {
   assert.equal((await bindingsA.assess(input.externalJobId, { ...evidence, experience: { state: 'known', value: { minimumMonths: 12, maximumMonths: 12 }, source: 'fixture' } })).screening.decision, 'ineligible')
   await assert.rejects(pool.query(`DELETE FROM ${a.schema}.jobs WHERE id=$1`, [jobA]), { code: '23503' })
   await bindingsB.record({ ...input, jobId: jobB })
+  assert.deepEqual(await bindingsB.listForJob(jobB), [input.externalJobId])
+  await assert.rejects(bindingsB.removeForJob(jobA, input.externalJobId), { code: 'CHANNEL_JOB_BINDING_NOT_FOUND' })
+  await bindingsB.removeForJob(jobB, input.externalJobId)
+  assert.deepEqual(await bindingsB.listForJob(jobB), [])
+  await bindingsB.record({ ...input, jobId: jobB })
   await pool.query(`UPDATE ${b.schema}.channel_browser_connections SET status='disabled' WHERE id=$1`, [connectionB.id])
   await assert.rejects(bindingsB.resolve(input.externalJobId), { code: 'CHANNEL_JOB_BINDING_NOT_FOUND' })
   await pool.query(`UPDATE ${b.schema}.channel_browser_connections SET status='login_required' WHERE id=$1`, [connectionB.id])
@@ -209,6 +222,8 @@ try {
   await assert.rejects(bindingsB.resolve(input.externalJobId), { code: 'CHANNEL_JOB_BINDING_NOT_FOUND' })
   await pool.query('UPDATE public.organization_members SET is_active=true WHERE organization_id=$1 AND user_id=$2', [b.organizationId, b.ownerUserId])
   console.log('PASS exact account/job mapping, concurrent idempotency, immutable policies, revoked access and hard screening')
+  const used = await storeB.getConnection(connectionB.id)
+  await assert.rejects(storeB.deleteUnusedConnection(connectionB.id, used.revision), { code: 'CHANNEL_CONNECTION_HAS_HISTORY' })
 
   const { ChannelPublicationStore } = await load('integrations/channels/automation/publication-store')
   const publications = new ChannelPublicationStore(pool, a.organizationId, a.ownerUserId)
@@ -317,9 +332,30 @@ try {
   }
   console.log('PASS explicit republish preserves outcomes, rolls back failed starts, rejects stale/active tasks and fences eight concurrent replacements; no platform requests')
 
+  const cliScope = { ...scopeA, connectionId: (await storeA.createConnection('boss', 'CLI bound account')).id }
+  const otherCliScope = { ...scopeA, connectionId: (await other.createConnection('boss', 'Second recruiter')).id, ownerUserId: otherUser }
+  const accountKey = '1'.repeat(64)
+  const bindClaim = await loginStore.acquire(cliScope, 1, randomUUID(), runtimeId, 1, true)
+  const bindingEnvelope = cipher.seal(cliScope, 1, Buffer.from('synthetic-cli-profile'))
+  await loginStore.finish(cliScope, bindClaim.sessionId, runtimeId, bindingEnvelope, true, accountKey)
+  await loginStore.finish(cliScope, bindClaim.sessionId, runtimeId, bindingEnvelope, true, accountKey)
+  assert.equal((await storeA.createConnection('boss', 'Reuse bound account', true)).id, cliScope.connectionId)
+  assert.deepEqual((await storeA.listConnectionPage(100, undefined, true)).items.filter(item => item.bossCliBound).map(item => item.id), [cliScope.connectionId])
+  await assert.rejects(loginStore.acquire(scopeA, nextRevision, randomUUID(), runtimeId, 1, true), { code: 'BOSS_CLI_BINDING_CONFLICT' })
+  const otherBind = await loginStore.acquire(otherCliScope, 1, randomUUID(), runtimeId, 1, true)
+  await assert.rejects(loginStore.finish(otherCliScope, otherBind.sessionId, runtimeId,
+    cipher.seal(otherCliScope, 1, Buffer.from('synthetic-other-profile')), true, accountKey), { code: 'BOSS_CLI_BINDING_CONFLICT' })
+  await loginStore.assertActive(otherCliScope, otherBind.sessionId, runtimeId)
+  await loginStore.finish(otherCliScope, otherBind.sessionId, runtimeId, null)
+  assert.equal((await other.getConnection(otherCliScope.connectionId)).status, 'login_required')
+  await publications.save(jobA, { ...publicationInput, connectionId: cliScope.connectionId, expectedRevision: 0 })
+  await assert.rejects(executions.create(jobA, cliScope.connectionId, 1, 'a'.repeat(64), 3, undefined, true),
+    { code: 'CHANNEL_PUBLICATION_EXECUTION_CONFLICT' })
+  console.log('PASS CLI identity cannot be double-bound; duplicate binding rolls back and legacy unknown blocks a new connection')
+
   await pool.query(`INSERT INTO ${a.schema}.channel_browser_connections(organization_id,owner_user_id,provider,label)
     SELECT $1,$2,'boss','synthetic-'||n FROM generate_series(1,1000) n`, [a.organizationId, a.ownerUserId])
-  assert.equal((await pool.query(`SELECT count(*)::int AS count FROM ${a.schema}.channel_browser_connections`)).rows[0].count, 1002)
+  assert.equal((await pool.query(`SELECT count(*)::int AS count FROM ${a.schema}.channel_browser_connections`)).rows[0].count, 1004)
   assert.equal((await storeA.registerBatch(slot)).accountCount, 0)
   const seen = new Set()
   let after
@@ -333,7 +369,7 @@ try {
     }
     after = page.nextCursor
   } while (after)
-  assert.equal(seen.size, 1001)
+  assert.equal(seen.size, 1002)
   console.log('PASS cursor pagination returns every dormant connection once without crossing ownership')
   await pool.query('UPDATE public.organization_members SET is_active=false WHERE organization_id=$1 AND user_id=$2', [a.organizationId, a.ownerUserId])
   await assert.rejects(storeA.createConnection('boss', 'disabled member'), { code: 'CHANNEL_CONNECTION_NOT_FOUND' })

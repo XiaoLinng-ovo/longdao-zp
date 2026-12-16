@@ -10,6 +10,7 @@ import { readRuntimeConfig } from './runtime-config.mjs'
 import { requireFreePorts, probeRuntime } from './runtime-probes.mjs'
 import { verifyRelease } from './runtime-release.mjs'
 import { createRuntimeLog } from './runtime-log.mjs'
+import { ensureNativeBoss } from './source-services.mjs'
 
 export function processStatus(item) {
   const manager = item.pm2_env
@@ -147,9 +148,11 @@ export async function control(action, { root = resolve(import.meta.dirname, '..'
     if (owned.some(isProcessActive)) {
       if (!active || active.directory !== release || active.configurationHash !== configurationHash) throw new Error('ACTIVE_INSTANCE: Stop the current instance before changing release or effective configuration.')
       if (owned.length !== 3 || owned.some(item => item.pm2_env.status !== 'online')) throw new Error('PARTIAL_INSTANCE: Check runtime:status and runtime:logs; stop the managed instance before a fresh start.')
+      if (configuration.env.CHANNEL_DESKTOP_TRANSPORT === 'native') await ensureNativeBoss(root, release, configuration.env)
       return { ...await probeRuntime(configuration.ports, manifest.id), managed: true, release: manifest.id, reused: true }
     }
     await requireFreePorts(configuration.ports)
+    if (configuration.env.CHANNEL_DESKTOP_TRANSPORT === 'native') await ensureNativeBoss(root, release, configuration.env)
     // No failed candidate can overwrite the pointer or silently replace an existing deployment.
     const started = []
     try {

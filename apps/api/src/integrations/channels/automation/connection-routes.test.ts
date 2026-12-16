@@ -8,7 +8,7 @@ import { compose, type Middleware } from '../../../http.js'
 import { requestIdMiddleware } from '../../../middleware.js'
 import { createWorkspaceContextMiddleware } from '../../../auth/workspace-context.js'
 import { handleChannelConnectionRequest, type PersonalConnectionStore } from './connection-routes.js'
-import { ChannelConnectionConflictError, ChannelConnectionNotFoundError } from './foundation-store.js'
+import { ChannelConnectionConflictError, ChannelConnectionHasHistoryError, ChannelConnectionNotFoundError } from './foundation-store.js'
 import type { ChannelLoginService } from './login-service.js'
 
 const organizationId = '11111111-1111-4111-8111-111111111111'
@@ -36,6 +36,11 @@ const factory = (organization: string, owner: string): PersonalConnectionStore =
     async getConnection(id) {
       if (id !== connectionId) throw new ChannelConnectionNotFoundError()
       return current
+    },
+    async deleteUnusedConnection(id, revision) {
+      if (id !== connectionId) throw new ChannelConnectionNotFoundError()
+      if (revision !== current.revision || current.status === 'running') throw new ChannelConnectionConflictError()
+      if (!current.canDelete) throw new ChannelConnectionHasHistoryError()
     },
     async updateConnection(id, revision, change) {
       if (id !== connectionId) throw new ChannelConnectionNotFoundError()
@@ -71,6 +76,18 @@ async function request(path = '', method = 'GET', body?: unknown, headers: Recor
   return fetch(base + path, { method, headers: { 'x-workspace-id': organizationId, 'content-type': 'application/json', ...headers },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
 }
+
+test('only the owner can delete an unused connection with the current revision', async () => {
+  current = { ...record(), canDelete: true }
+  const path = `/${connectionId}/delete`
+  assert.equal((await request(`/${otherId}/delete`, 'POST', { expectedRevision: 1 })).status, 404)
+  assert.equal((await request(path, 'POST', { expectedRevision: 2 })).status, 409)
+  assert.deepEqual((await (await request(path, 'POST', { expectedRevision: 1 })).json()).data, { deleted: true })
+  current = record()
+  const refused = await request(path, 'POST', { expectedRevision: 1 })
+  assert.equal(refused.status, 409)
+  assert.equal((await refused.json()).error.code, 'CHANNEL_CONNECTION_HAS_HISTORY')
+})
 
 test('capabilities fail closed; management never enables login, publishing or messages', async () => {
   current = record(); enabled = false

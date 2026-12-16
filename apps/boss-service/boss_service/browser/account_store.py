@@ -55,6 +55,7 @@ class AccountStore:
 
     def _init(self):
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS boss_accounts (
                     key TEXT PRIMARY KEY,
@@ -68,6 +69,63 @@ class AccountStore:
                     fail_count INTEGER NOT NULL DEFAULT 0
                 )
             """)
+
+            columns = [row[1] for row in db.execute("PRAGMA table_info(boss_publications)").fetchall()]
+            if columns and 'fingerprint' not in columns:
+                db.execute("ALTER TABLE boss_publications RENAME TO boss_publications_legacy")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS boss_publications (
+                    account TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN
+                        ('submitting', 'unknown', 'needs_attention', 'submitted', 'pending_review', 'published')),
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (account, id),
+                    UNIQUE (account, fingerprint)
+                )
+            """)
+            legacy = db.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
+                                "AND name = 'boss_publications_legacy'").fetchone()
+            if legacy is not None:
+                db.execute("""
+                    INSERT OR IGNORE INTO boss_publications
+                        (account, id, fingerprint, state, updated_at)
+                    SELECT account, id, 'legacy:' || id, state, updated_at
+                    FROM boss_publications_legacy
+                """)
+                db.execute("DROP TABLE boss_publications_legacy")
+
+    def publication(self, key, publication_id, *, fingerprint=None):
+        with self._connect() as db:
+            row = db.execute("SELECT id AS publicationId, fingerprint, state, updated_at AS updatedAt FROM boss_publications "
+                             "WHERE account = ? AND (id = ? OR fingerprint = ?) ORDER BY (id = ?) DESC LIMIT 1",
+                             (key, publication_id, fingerprint, publication_id)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        recorded_fingerprint = result.pop('fingerprint')
+        if (fingerprint is not None and result['publicationId'] == publication_id
+                and not recorded_fingerprint.startswith('legacy:') and fingerprint != recorded_fingerprint):
+            raise AgentError('BOSS_PUBLICATION_ID_CONFLICT')
+        # An interrupted process may exit between reservation and the platform receipt.
+        if result['state'] == 'submitting':
+            result['state'] = 'unknown'
+        return result
+
+    def reserve_publication(self, key, publication_id, fingerprint):
+        with self._connect() as db:
+            if db.execute("INSERT INTO boss_publications (account, id, fingerprint, state, updated_at) "
+                          "VALUES (?, ?, ?, 'submitting', ?) ON CONFLICT DO NOTHING",
+                          (key, publication_id, fingerprint, _now())).rowcount != 1:
+                raise AgentError('BOSS_PUBLICATION_ALREADY_ATTEMPTED')
+
+    def finish_publication(self, key, publication_id, state):
+        with self._connect() as db:
+            if db.execute("UPDATE boss_publications SET state = ?, updated_at = ? "
+                          "WHERE account = ? AND id = ? AND state = 'submitting'",
+                          (state, _now(), key, publication_id)).rowcount != 1:
+                raise AgentError('BOSS_PUBLICATION_STATE_INVALID')
 
     @staticmethod
     def _record(row):

@@ -20,6 +20,19 @@ test('local and public deployments use the same explicit login switch; legacy pi
   assert.equal(readChannelLoginConfig(true, production)?.mode, 'remote')
   assert.equal(readChannelLoginConfig(true, { ...production, CHANNEL_LOGIN_ENABLED: undefined, CHANNEL_BROWSER_LOGIN_PILOT: 'on' })?.mode, 'remote')
 })
+test('native transport requires a bearer-authenticated loopback BOSS service in every environment', () => {
+  const config = readChannelLoginConfig(true, { ...local, CHANNEL_DESKTOP_TRANSPORT: 'native',
+    BOSS_LOCAL_API_ENDPOINT: 'http://127.0.0.1:8410', BOSS_LOCAL_API_TOKEN: 'n'.repeat(48) })!
+  assert.equal(config.mode, 'native')
+  assert.equal(config.endpoint?.origin, 'http://127.0.0.1:8410')
+  assert.equal(config.token, 'n'.repeat(48))
+  for (const endpoint of ['http://localhost:8410', 'http://127.0.0.1:8410/path', 'http://127.0.0.1:8410?token=x', 'http://10.0.0.1:8410']) {
+    assert.throws(() => readChannelLoginConfig(true, { ...local, CHANNEL_DESKTOP_TRANSPORT: 'native',
+      BOSS_LOCAL_API_ENDPOINT: endpoint, BOSS_LOCAL_API_TOKEN: 'n'.repeat(48) }), /CONFIGURATION_INVALID/)
+  }
+  assert.throws(() => readChannelLoginConfig(true, { ...production, CHANNEL_DESKTOP_TRANSPORT: 'native',
+    BOSS_LOCAL_API_ENDPOINT: 'https://executor.example.test', BOSS_LOCAL_API_TOKEN: 'n'.repeat(48) }), /CONFIGURATION_INVALID/)
+})
 test('production refuses missing stable keys, weak tokens, direct Docker, invalid capacity and insecure origins', () => {
   assert.equal(readChannelLoginConfig(true, { ...production, CHANNEL_CREDENTIAL_KEY_BASE64: '' }), undefined)
   for (const extra of [{ CHANNEL_DESKTOP_TOKEN: 'weak' }, { CHANNEL_DESKTOP_TRANSPORT: 'docker' },

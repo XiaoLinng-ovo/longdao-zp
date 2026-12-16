@@ -55,6 +55,17 @@ beforeEach(() => {
 afterEach(() => { app?.unmount(); root?.remove(); vi.restoreAllMocks() })
 
 describe('channel publication preparation', () => {
+  it('does not show work location in the form or preview and preserves it when saving', async () => {
+    const draft = saved()
+    api.getPublicationWorkspace.mockResolvedValue(workspace([draft]))
+    api.savePublicationDraft.mockResolvedValue(draft)
+    await mount()
+    expect(root.querySelector('#publication-location')).toBeNull()
+    expect(root.querySelector('form')?.textContent).not.toContain('工作地点')
+    expect(root.querySelector('.publication-preview')?.textContent).not.toContain(defaults.location)
+    await submit()
+    expect(api.savePublicationDraft.mock.calls[0]?.[1].content.location).toBe(defaults.location)
+  })
   it.each(['submitted', 'pending_review', 'published', 'unknown'] as const)('allows explicit republishing after %s and keeps the old task accessible', async (state) => {
     const draft = saved({ content: { ...defaults, recruitmentType: 'social_full_time', salaryMin: 8000, salaryMax: 12000 } })
     api.getPublicationWorkspace.mockResolvedValue({ ...workspace([draft]), submission: { enabled: true, reason: '' },

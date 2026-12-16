@@ -90,6 +90,28 @@ try {
   const get = value => context(() => service.getBatch(value.id))
   const counts = async candidateId => (await db('SELECT (SELECT count(*)::int FROM resumes WHERE candidate_id=$1) AS resumes,(SELECT count(*)::int FROM analysis_tasks t JOIN resumes r ON r.id=t.resume_id WHERE r.candidate_id=$1) AS tasks', [candidateId])).rows[0]
 
+  await check('同一 BOSS 附件并发导入只生成一个候选人、一条申请和一个分析任务', async () => {
+    const { bossArtifactKey } = await load('integrations/channels/automation/boss-workbench')
+    const key = bossArtifactKey({ organizationId, ownerUserId: userId, connectionId: randomUUID(), provider: 'boss' },
+      jobId, 'job_fixture', '12345', 'attachment:1844674407370955161')
+    const file = { clientFileId: key.fileId, originalFilename: 'boss-resume.pdf', mimeType: 'application/pdf', sizeBytes: 0 }
+    const pdf = Buffer.from('%PDF-1.7\n% isolated BOSS attachment fixture\n%%EOF\n')
+    file.sizeBytes = pdf.length
+    const run = () => context(() => new ResumeImportService(new PostgresResumeImportStore(shared, organizationId), facade)
+      .importBossFile(jobId, key.batchId, file, pdf, userId))
+    const writes = await Promise.allSettled([run(), run(), run()])
+    assert.ok(writes.some(result => result.status === 'fulfilled'))
+    for (const result of writes) if (result.status === 'rejected') assert.equal(result.reason.code, 'UPLOAD_IN_PROGRESS')
+    const saved = await run()
+    assert.equal(saved.status, 'queued')
+    assert.equal((await run()).resumeId, saved.resumeId)
+    assert.equal((await get({ id: key.batchId })).items.length, 1)
+    assert.deepEqual(await counts(saved.candidateId), { resumes: 1, tasks: 1 })
+    const applications = await db('SELECT source FROM applications WHERE candidate_id=$1 AND job_id=$2', [saved.candidateId, jobId])
+    assert.deepEqual(applications.rows, [{ source: 'boss' }])
+    return { records: await counts(saved.candidateId) }
+  })
+
   await check('重复上传被拒绝，过期尝试迟到不能覆盖新尝试', async () => {
     const value = await batch(); blockWrites = true
     const first = upload(value), firstKey = await blocked()

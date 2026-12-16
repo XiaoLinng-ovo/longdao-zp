@@ -40,6 +40,29 @@ MAX_AUDIO_BYTES = int(os.getenv("FUNASR_MAX_AUDIO_BYTES", str(50 * 1024 * 1024))
 # normal 5+ minute interview is not mistaken for one oversized file.
 MAX_STREAM_SECONDS = int(os.getenv("FUNASR_MAX_STREAM_SECONDS", "14400"))
 FFMPEG = os.getenv("FFMPEG_PATH", "ffmpeg")
+LOCAL_MODEL_ROOT = Path(__file__).resolve().parent.parent / "model" / "funasr"
+LOCAL_MODEL_DIRS = {
+    "paraformer-zh": "paraformer-zh",
+    "paraformer-zh-streaming": "paraformer-zh-streaming",
+    "fsmn-vad": "fsmn-vad",
+    "ct-punc": "ct-punc",
+    "cam++": "campplus",
+    "fun-asr-nano": "Fun-ASR-Nano-2512",
+    "FunAudioLLM/Fun-ASR-Nano-2512": "Fun-ASR-Nano-2512",
+}
+
+
+def _model_source(name: str) -> str:
+    directory = LOCAL_MODEL_DIRS.get(name)
+    if directory is not None:
+        local = LOCAL_MODEL_ROOT / directory
+        if local.exists():
+            weights = "campplus_cn_common.bin" if name == "cam++" else "model.pt"
+            if not all((local / file).is_file() for file in ("configuration.json", "config.yaml", weights)):
+                raise RuntimeError(f"Incomplete local FunASR model: {local}")
+            return str(local)
+    return name
+
 
 def _preload_models_sync() -> None:
     for name, load in (("streaming", get_streaming_model), ("offline", get_model)):
@@ -93,15 +116,18 @@ def _build_model() -> Any:
         device = "cpu"
 
     kwargs: dict[str, Any] = {
-        "model": MODEL_NAME,
-        "vad_model": VAD_MODEL,
-        "punc_model": PUNC_MODEL,
+        "model": _model_source(MODEL_NAME),
+        "vad_model": _model_source(VAD_MODEL),
+        "punc_model": _model_source(PUNC_MODEL),
         "device": device,
         "disable_update": True,
         "ncpu": CPU_THREADS,
     }
     if SPK_MODEL and os.getenv("FUNASR_ENABLE_SPEAKER", "1").lower() not in {"0", "false", "no"}:
-        kwargs["spk_model"] = SPK_MODEL
+        try:
+            kwargs["spk_model"] = _model_source(SPK_MODEL)
+        except RuntimeError:
+            logger.exception("Local speaker model is incomplete; proceeding without speaker diarization")
 
     logger.info("Loading FunASR models: %s", ", ".join(f"{k}={v}" for k, v in kwargs.items()))
     try:
@@ -138,8 +164,9 @@ def _build_streaming_model() -> Any:
     # Online Paraformer consumes successive 16 kHz PCM chunks and keeps encoder
     # state in a per-WebSocket cache. Do not attach offline VAD/punctuation/speaker
     # models here: they would turn this back into whole-file decoding.
-    logger.info("Loading FunASR streaming model: %s on %s", STREAMING_MODEL_NAME, device)
-    return AutoModel(model=STREAMING_MODEL_NAME, device=device, disable_update=True, ncpu=CPU_THREADS)
+    source = _model_source(STREAMING_MODEL_NAME)
+    logger.info("Loading FunASR streaming model: %s on %s", source, device)
+    return AutoModel(model=source, device=device, disable_update=True, ncpu=CPU_THREADS)
 
 
 def get_streaming_model() -> Any:

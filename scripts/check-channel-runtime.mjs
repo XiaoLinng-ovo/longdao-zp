@@ -1,6 +1,7 @@
 import { createDatabasePool } from '../apps/api/dist/src/db/connection.js'
 import { PlatformRuntimeSettingsStore, readSystemSetting } from '../apps/api/dist/src/admin/platform-runtime-settings.js'
 import { readChannelLoginConfig } from '../apps/api/dist/src/integrations/channels/automation/login-config.js'
+import { preflightBossCli } from '../apps/api/dist/src/integrations/channels/automation/boss-cli-child.js'
 import { desktopLoginOptions } from '../apps/api/dist/src/integrations/channels/automation/desktop-login-child.js'
 import { preflightDesktop } from '../apps/api/dist/src/integrations/channels/automation/desktop-broker.js'
 import { checkChannelRuntime } from './lib/channel-runtime-check.mjs'
@@ -14,6 +15,7 @@ try {
     readLoginConfig: readChannelLoginConfig,
     desktopOptions: desktopLoginOptions,
     preflight: preflightDesktop,
+    preflightCli: preflightBossCli,
   })
   console.log(JSON.stringify(result))
   if (!result.ready) process.exitCode = 1

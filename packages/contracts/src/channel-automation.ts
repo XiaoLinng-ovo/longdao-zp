@@ -11,6 +11,9 @@ export interface ChannelConnectionRecord {
   status: 'login_required' | 'session_saved' | 'ready_idle' | 'running' | 'needs_verification' | 'disabled'
   automationEnabled: boolean
   revision: number
+  bossCliBound?: boolean
+  canDelete?: boolean
+  loginRecoveryRequired?: boolean
 }
 
 export interface ChannelConnectionPage {
@@ -21,6 +24,7 @@ export interface ChannelConnectionPage {
 export interface ChannelConnectionCapabilities {
   managementEnabled: boolean
   loginEnabled: boolean
+  bossCliLogin?: boolean
   publishingEnabled: boolean
   messagingEnabled: false
   providers: BrowserChannelProvider[]
@@ -54,6 +58,7 @@ export interface ChannelLoginView {
   expiresAt: string
   frame: { image: string; width: number; height: number } | null
   pageIssue?: 'returned_to_blank'
+  cliLogin?: true
   smsLoginProtocol?: 1
   guidedLoginProtocol?: 1
   loginVerified?: true

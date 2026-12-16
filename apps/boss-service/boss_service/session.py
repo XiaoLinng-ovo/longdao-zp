@@ -16,7 +16,8 @@ class DesktopSession:
     """Single-owner execution session; the caller serializes requests and owns auth."""
 
     def __init__(self, assigned, backend: DesktopBackend, clock=time.monotonic, *,
-                 purpose: Purpose, diagnostics_factory=None, owns_backend=True, expected_identity=None):
+                 purpose: Purpose, diagnostics_factory=None, owns_backend=True, expected_identity=None,
+                 before_publication_click=None):
         self.binding = binding(assigned)
         self._purpose = Purpose(purpose)
         if getattr(backend, 'purpose', self._purpose) != self._purpose:
@@ -26,6 +27,7 @@ class DesktopSession:
         self.diagnostics_factory = diagnostics_factory
         self.owns_backend = owns_backend
         self.expected_identity = None if expected_identity is None else expected_identity.copy()
+        self.before_publication_click = before_publication_click
         self.expires = clock() + 600
         self.sequence = 0
         self.frame = None
@@ -201,7 +203,9 @@ class DesktopSession:
             if command["kind"] == "submit":
                 if self.publication is None:
                     raise AgentError("PUBLICATION_CONFIRMATION_STALE")
-                return self.publication.submit(command["digest"])
+                if self.before_publication_click is None:
+                    return self.publication.submit(command["digest"])
+                return self.publication.submit(command["digest"], before_click=self.before_publication_click)
             try:
                 if self.publication is None:
                     from .publication import BossPublication

@@ -27,6 +27,7 @@ export interface ChannelPublicationContent {
   title: string
   description: string
   location: string
+  positionCategory?: string
   salaryMin: number | null
   salaryMax: number | null
   // Only BOSS monthly-salary forms (social/campus) expose salary months.
@@ -65,7 +66,7 @@ export interface ChannelPublicationDraft {
 export interface ChannelPublicationWorkspace {
   source: ChannelPublicationSource
   drafts: ChannelPublicationDraft[]
-  submission: { enabled: boolean; reason: string }
+  submission: { enabled: boolean; reason: string; transport?: 'boss-cli' }
   executions?: ChannelPublicationExecution[]
 }
 
@@ -98,6 +99,7 @@ export interface ChannelPublicationExecution {
   reason: string
   updatedAt: string
   supersededAt?: string | null
+  bossReceiptJobId?: string | null
 }
 
 export interface ChannelPublicationInspection {
@@ -129,7 +131,7 @@ export function parseChannelPublicationContent(value: unknown): ChannelPublicati
   if (!value || typeof value !== 'object' || Array.isArray(value)) return fail()
   const body = value as Record<string, unknown>
   const keys = ['title', 'description', 'location', 'salaryMin', 'salaryMax', 'salaryMonths', 'education', 'experience', 'employmentType', 'recruitmentType', 'phoneExchangeAssistant']
-  if (Object.keys(body).some(key => !keys.includes(key) && key !== 'details') || keys.some(key => !Object.hasOwn(body, key))) return fail()
+  if (Object.keys(body).some(key => !keys.includes(key) && !['details', 'positionCategory'].includes(key)) || keys.some(key => !Object.hasOwn(body, key))) return fail()
   const text = (key: string, maximum: number, multiline = false): string => {
     const result = body[key]
     if (typeof result !== 'string' || result.length > maximum || (multiline ? /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/ : /[\x00-\x1f\x7f]/).test(result)) return fail()
@@ -159,6 +161,7 @@ export function parseChannelPublicationContent(value: unknown): ChannelPublicati
     recruitmentType: body.recruitmentType as ChannelPublicationContent['recruitmentType'],
     phoneExchangeAssistant: body.phoneExchangeAssistant as ChannelPublicationContent['phoneExchangeAssistant'] }
   if (result.recruitmentType && result.experience !== null && !channelPublicationExperienceAllowed(result)) return fail()
+  if (Object.hasOwn(body, 'positionCategory')) result.positionCategory = text('positionCategory', 200)
   if (Object.hasOwn(body, 'details')) result.details = parseChannelPublicationDetails(body.details, result.recruitmentType)
   return result
 }

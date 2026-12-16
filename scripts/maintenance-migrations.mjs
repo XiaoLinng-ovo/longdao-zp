@@ -32,7 +32,7 @@ export async function maintenanceMigrations(options, root = resolve(import.meta.
   const { target, ...connection } = loadDatabaseConfig(configuration.env)
   const require = createRequire(join(source, 'apps/api/package.json'))
   const { Pool } = require('pg')
-  const effective = Object.fromEntries(Object.entries(configuration.env).filter(([key]) => /^(?:AUTH_|PG|DATABASE_|TENANT_|WORKER_|INTERVIEW_|RECRUITING_|S3_|SMTP_|OPENAI_|RUNTIME_|WEB_|HOST$|PORT$|NODE_ENV$|SMARTRECRUIT_)/u.test(key)))
+  const effective = Object.fromEntries(Object.entries(configuration.env).filter(([key]) => /^(?:AUTH_|PG|DATABASE_|TENANT_|WORKER_|INTERVIEW_|RECRUITING_|S3_|SMTP_|OPENAI_|RUNTIME_|WEB_|HOST$|PORT$|NODE_ENV$|SMARTRECRUIT_|BOSS_|CHANNEL_|OCR_|FUNASR_|FASTER_WHISPER_)/u.test(key)))
   const context = { profileSha256: createHash('sha256').update(await readFile(options.profile)).digest('hex'),
     effectiveSha256: snapshotDigest(effective), release: release ? { id: release.id, sha256: release.sha256 } : null }
   let approval

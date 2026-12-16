@@ -2,6 +2,7 @@ import threading
 import os
 import sys
 import time
+import tempfile
 import unittest
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -108,6 +109,20 @@ class NormalizationTests(unittest.TestCase):
 
 
 class ModelStartupTests(unittest.TestCase):
+    def test_local_model_selection_and_custom_names(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(server, 'LOCAL_MODEL_ROOT', Path(temporary)):
+            local = Path(temporary) / 'paraformer-zh'
+            self.assertEqual(server._model_source('paraformer-zh'), 'paraformer-zh')
+            local.mkdir()
+            with self.assertRaises(RuntimeError):
+                server._model_source('paraformer-zh')
+            for filename in ('configuration.json', 'config.yaml', 'model.pt'):
+                (local / filename).touch()
+            self.assertEqual(server._model_source('paraformer-zh'), str(local))
+            self.assertEqual(server._model_source('custom-model'), 'custom-model')
+            self.assertEqual(server._model_source('C:/custom/model'), 'C:/custom/model')
+
     def test_offline_and_streaming_devices_are_independent(self):
         factory = Mock(return_value=object())
         with patch.dict(sys.modules, {'funasr': SimpleNamespace(AutoModel=factory)}), \
@@ -119,7 +134,7 @@ class ModelStartupTests(unittest.TestCase):
         offline, streaming = [call.kwargs for call in factory.call_args_list]
         self.assertEqual(offline['device'], 'cpu')
         self.assertEqual(streaming['device'], 'cuda')
-        self.assertEqual(offline['spk_model'], server.SPK_MODEL)
+        self.assertEqual(offline['spk_model'], server._model_source(server.SPK_MODEL))
         self.assertEqual(offline['ncpu'], server.CPU_THREADS)
         self.assertEqual(streaming['ncpu'], server.CPU_THREADS)
 

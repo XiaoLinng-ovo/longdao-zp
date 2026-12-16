@@ -1,5 +1,5 @@
 export async function checkChannelRuntime({ pool, env = process.env, readSetting, readIntegrations,
-  readLoginConfig, desktopOptions, preflight, fetchImpl = fetch }) {
+  readLoginConfig, desktopOptions, preflight, preflightCli, fetchImpl = fetch }) {
   const issues = []
   let managementEnabled = false, publicationEnabled = false, bossEnabled = false
   try { managementEnabled = await readSetting(pool, 'runtime.channel_connection_management', false) === true }
@@ -23,12 +23,17 @@ export async function checkChannelRuntime({ pool, env = process.env, readSetting
   try {
     if (config) {
       try {
-        if (config.endpoint) {
-          const response = await fetchImpl(new URL('/health', config.endpoint), {
+        if (config.mode === 'boss-cli') {
+          if (!config.cli || !preflightCli) throw new Error('Missing CLI configuration')
+          await preflightCli(config.cli)
+        } else if (config.endpoint) {
+          const native = config.mode === 'native'
+          const response = await fetchImpl(new URL(native ? '/v1/health' : '/health', config.endpoint), {
             headers: { authorization: 'Bearer ' + config.token }, redirect: 'error', signal: AbortSignal.timeout(5000),
           })
           const status = await response.json()
-          if (!response.ok || status.service !== 'smartrecruit-channel-desktop' || status.protocol !== 1) {
+          if (!response.ok || status.service !== (native ? 'smartrecruit-boss-native' : 'smartrecruit-channel-desktop')
+            || status.protocol !== 1 || (native && status.state !== 'ready')) {
             issues.push('CHANNEL_EXECUTOR_AUTH_OR_PROTOCOL_FAILED')
           } else if (publicationEnabled && status.publicationProtocol !== 1) {
             issues.push('CHANNEL_PUBLICATION_EXECUTOR_PROTOCOL_UNAVAILABLE')

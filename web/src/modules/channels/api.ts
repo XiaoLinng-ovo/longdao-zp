@@ -5,6 +5,9 @@ const path = '/channel-connections'
 export async function getConnectionCapabilities(): Promise<ChannelConnectionCapabilities> {
   return (await apiClient.getJson<ChannelConnectionCapabilities>(`${path}/capabilities`)).data
 }
+export async function getPersonalConnection(id: string): Promise<ChannelConnectionRecord> {
+  return (await apiClient.getJson<ChannelConnectionRecord>(`${path}/${encodeURIComponent(id)}`)).data
+}
 export async function listPersonalConnections(after?: string): Promise<ChannelConnectionPage> {
   const query = new URLSearchParams({ limit: '20' })
   if (after) query.set('after', after)
@@ -18,6 +21,9 @@ export async function renamePersonalConnection(id: string, expectedRevision: num
 }
 export async function setPersonalConnectionEnabled(id: string, expectedRevision: number, enabled: boolean): Promise<ChannelConnectionRecord> {
   return (await apiClient.postJson<ChannelConnectionRecord>(`${path}/${encodeURIComponent(id)}/${enabled ? 'enable' : 'disable'}`, { expectedRevision })).data
+}
+export async function deleteUnusedPersonalConnection(id: string, expectedRevision: number): Promise<void> {
+  await apiClient.postJson<{ deleted: true }>(`${path}/${encodeURIComponent(id)}/delete`, { expectedRevision })
 }
 
 const loginPath = (id: string, sessionId?: string) => `${path}/${encodeURIComponent(id)}/login${sessionId ? '/' + encodeURIComponent(sessionId) : ''}`

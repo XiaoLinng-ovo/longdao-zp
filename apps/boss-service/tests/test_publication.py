@@ -1,3 +1,4 @@
+import datetime
 import unittest
 
 from boss_service.publication import BossPublication, EDUCATION, EXPERIENCE, RECRUITMENT, PublicationPause
@@ -110,8 +111,10 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.ui.clicks, 0)
 
     def test_each_recruitment_type_is_selected_explicitly(self):
+        today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date()
+        deadline = (today + datetime.timedelta(days=7)).isoformat()
         for key, label in RECRUITMENT.items():
-            details = {"kind": key, "graduationYear": "any", "deadline": None} if key == "campus_graduate" else ({"kind": key, "minimumMonths": 3, "daysPerWeek": 3} if key == "internship" else ({"kind": key, "settlement": "日结", "salaryUnit": "元/时", "deadline": "2026-12-15", "duration": "长期兼职", "startDate": None, "endDate": None, "period": "不限时间", "daysPerWeek": "无要求", "timeMode": "不限时间", "shifts": [], "startTime": None, "endTime": None} if key == "part_time" else None))
+            details = {"kind": key, "graduationYear": "any", "deadline": None} if key == "campus_graduate" else ({"kind": key, "minimumMonths": 3, "daysPerWeek": 3} if key == "internship" else ({"kind": key, "settlement": "日结", "salaryUnit": "元/时", "deadline": deadline, "duration": "长期兼职", "startDate": None, "endDate": None, "period": "不限时间", "daysPerWeek": "无要求", "timeMode": "不限时间", "shifts": [], "startTime": None, "endTime": None} if key == "part_time" else None))
             result = self.prepare(recruitmentType=key, experience="graduate" if key in ("campus_graduate", "internship") else "1_3", details=details, employmentType="internship" if key == "internship" else "part_time" if key == "part_time" else "full_time", salaryMonths=None if key in ("internship", "part_time") else 13, salaryMin=8000 if key != "internship" else 200, salaryMax=12000 if key != "internship" else 250)
             self.assertEqual(result["state"], "awaiting_confirmation")
             self.assertEqual(self.ui.clicks, 0)

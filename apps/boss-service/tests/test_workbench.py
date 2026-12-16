@@ -60,11 +60,10 @@ class WorkbenchLifecycleTests(unittest.TestCase):
         self.store.mark_used.assert_called_once_with('alice')
         self.store.mark_result.assert_called_with('alice', ok=True)
 
-    def test_unclean_exit_does_not_confirm_stop_or_write_backup(self):
+    def test_interrupted_but_stopped_browser_releases_lease_without_backup(self):
         events, error = self.run_workbench('bind Recruiter|Company\nbackup-and-exit\n', normal_exit=False)
-        self.assertEqual(error, 'BOSS_ACCOUNT_RECOVERY_REQUIRED')
-        self.assertEqual(events, ['locked', 'close', 'unlocked'])
-        self.store.mark_result.assert_called_with('alice', ok=False, error=error)
+        self.assertEqual(error, 'DESKTOP_PROFILE_SHUTDOWN_UNCLEAN')
+        self.assertEqual(events, ['locked', 'close', 'stopped', 'unlocked'])
 
     def test_login_entry_is_explicit_and_regular_exit_does_not_write_backup(self):
         events, error = self.run_workbench('backup-and-exit\nexit\n', open_login=True)
@@ -84,11 +83,21 @@ class WorkbenchLifecycleTests(unittest.TestCase):
 
     def test_recruiter_entry_does_not_claim_a_verified_login(self):
         runner, record = Mock(), Mock()
+        runner.wait_for_login_entry.return_value = 'login_controls_ready'
         wb = workbench.Workbench(runner, record_result=record)
-        wb.command('recruiter')
+        self.assertIn('登录控件已稳定显示', wb.command('recruiter'))
         runner.open_recruiter.assert_called_once_with()
+        runner.wait_for_login_entry.assert_called_once_with()
         runner.open_login.assert_not_called()
         record.assert_not_called()
         wb.command('general-login')
         runner.open_login.assert_called_once_with()
         record.assert_not_called()
+
+    def test_unready_entry_never_prompts_for_login(self):
+        runner, record = Mock(), Mock()
+        runner.wait_for_login_entry.side_effect = AgentError('BOSS_LOGIN_ENTRY_NOT_READY')
+        wb = workbench.Workbench(runner, record_result=record)
+        with self.assertRaisesRegex(AgentError, 'BOSS_LOGIN_ENTRY_NOT_READY'):
+            wb.command('login')
+        record.assert_called_once_with(ok=False, error='BOSS_LOGIN_ENTRY_NOT_READY')

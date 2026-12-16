@@ -29,7 +29,8 @@ export function channelPublicationSource(job: PublicationJob): ChannelPublicatio
 // Called from the existing jobs route after authentication, CSRF, role and department checks.
 export async function handleChannelPublicationRequest(context: RequestContext, job: PublicationJob,
   createStore: (organizationId: string, ownerUserId: string) => Pick<ChannelPublicationStore, 'list' | 'save'>,
-  enabled: boolean, executions?: ChannelPublicationExecutionService): Promise<void> {
+  enabled: boolean, executions?: ChannelPublicationExecutionService, history: Pick<ChannelPublicationExecutionService, 'list' | 'get'> | undefined = executions,
+  cli = executions?.cli === true): Promise<void> {
   const auth = context.auth
   if (!auth) throw new HttpError(401, 'AUTHENTICATION_REQUIRED', '请先登录')
   if (!auth.user.workspaceId) throw new HttpError(409, 'WORKSPACE_REQUIRED', '请先选择企业')
@@ -37,16 +38,18 @@ export async function handleChannelPublicationRequest(context: RequestContext, j
   if (!enabled) throw new HttpError(503, 'CHANNEL_PUBLICATION_DISABLED', '渠道发布准备服务尚未启用')
   if (context.url.search) throw new HttpError(400, 'CHANNEL_PUBLICATION_INPUT_INVALID', '发布参数无效')
   const source = channelPublicationSource(job)
-  const submission = { enabled: !!executions, reason: executions ? '平台填表完成后，核对实际内容并确认才会发布。'
-    : 'BOSS 发布执行未启用，当前仅可保存发布草稿，未向平台提交。' }
+  const submission: ChannelPublicationWorkspace['submission'] = { enabled: !!executions,
+    reason: executions?.cli ? '核对 BOSS 待提交内容并确认后才会发布。' : executions ? '平台填表完成后，核对实际内容并确认才会发布。'
+      : 'BOSS 发布执行未启用，当前仅可保存发布草稿，未向平台提交。',
+    ...(cli ? { transport: 'boss-cli' } : {}) }
   if (context.url.pathname.endsWith('/submit')) throw new HttpError(503, 'CHANNEL_PUBLICATION_ADAPTER_UNAVAILABLE', submission.reason)
   try {
     const executionPath = context.url.pathname.match(/\/channel-publications\/executions(?:\/([a-f0-9-]{36})(?:\/(prepare|confirm|close|inspect|inspect-platform))?)?$/)
     if (executionPath) {
-      if (!executions) throw new HttpError(503, 'CHANNEL_PUBLICATION_ADAPTER_UNAVAILABLE', submission.reason)
       const [, id, action] = executionPath
       if (id) normalizeChannelScope({ organizationId: auth.user.workspaceId, ownerUserId: auth.user.id, provider: 'boss', connectionId: id })
-      if (context.req.method === 'GET' && id && !action) { sendSuccess(context, await executions.get(job.id, id)); return }
+      if (context.req.method === 'GET' && id && !action && history) { sendSuccess(context, await history.get(job.id, id)); return }
+      if (!executions) throw new HttpError(503, 'CHANNEL_PUBLICATION_ADAPTER_UNAVAILABLE', submission.reason)
       if (context.req.method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 GET 和 POST')
       const body = await readJson(context)
       if (!id) { sendSuccess(context, await executions.start(source, body)); return }
@@ -69,7 +72,7 @@ export async function handleChannelPublicationRequest(context: RequestContext, j
           // Legacy automatic policies are not explicit user opt-in.
           phoneExchangeAssistant: draft.content.phoneExchangeAssistant === 'requested' ? 'requested' as const : 'disabled' as const } }))
       const result: ChannelPublicationWorkspace = { source, drafts, submission,
-        ...(executions ? { executions: await executions.list(job.id) } : {}) }
+        ...(history ? { executions: await history.list(job.id) } : {}) }
       sendSuccess(context, result); return
     }
     if (context.req.method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 GET 和 POST')

@@ -22,7 +22,7 @@ function fixture() {
     async isDesktopReleased(id) { assert.equal(id, connection.id); return released },
   }, { async list() { throw Error('must not use a mutable draft') } }, {
     async start(binding, revision) { assert.deepEqual(binding, { ...scope, connectionId: connection.id }); assert.equal(revision, 7); starts++; return view },
-    async publication(_binding, id, command) { assert.equal(id, view.sessionId); assert.notEqual(id, execution.sessionId); assert.deepEqual(command, { kind: 'inspect', title: 'Original title' }); return result },
+    async publication(_binding, id, command) { assert.equal(id, view.sessionId); assert.notEqual(id, execution.sessionId); assert.deepEqual(command, { kind: 'inspect', title: 'Original title', publicationId: execution.id }); return result },
     async read() { if (failRead) throw Error('capture failed'); return view },
     async stop() { stops++; return { ...view, state: failCleanup ? 'recovery_required' : 'closed' } },
     async act() { throw Error('must not act') }, async close() {},

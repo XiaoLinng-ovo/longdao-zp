@@ -78,7 +78,7 @@ export interface ResumeImportItemPatch {
 
 export interface ResumeImportStore {
   withUploadLock<T>(batchId: string, itemId: string, operation: (store: ResumeImportStore, client?: PoolClient) => Promise<T>): Promise<T>
-  createBatch(input: { jobId: string; createdBy: string; files: ResumeImportFileInput[] }): Promise<ResumeImportBatch>
+  createBatch(input: { jobId: string; createdBy: string; files: ResumeImportFileInput[]; sourceBatchId?: string }): Promise<ResumeImportBatch>
   getBatch(batchId: string): Promise<ResumeImportBatch | undefined>
   listBatches(limit: number): Promise<ResumeImportBatch[]>
   updateItem(batchId: string, itemId: string, patch: ResumeImportItemPatch): Promise<ResumeImportItem>
@@ -446,21 +446,22 @@ export class PostgresResumeImportStore implements ResumeImportStore {
     })
   }
 
-  async createBatch(input: { jobId: string; createdBy: string; files: ResumeImportFileInput[] }): Promise<ResumeImportBatch> {
+  async createBatch(input: { jobId: string; createdBy: string; files: ResumeImportFileInput[]; sourceBatchId?: string }): Promise<ResumeImportBatch> {
     const files = input.files.map(validateFile)
-    const batchId = randomUUID()
+    const batchId = input.sourceBatchId ?? randomUUID()
     const client = await this.pool.connect()
     try {
       await client.query('BEGIN')
       const batch = await client.query<BatchRow>(
         `INSERT INTO resume_import_batches (id, organization_id, job_id, created_by, status)
          VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'uploading')
+         ${input.sourceBatchId ? 'ON CONFLICT (id) DO NOTHING' : ''}
          RETURNING id, job_id, status, created_at, updated_at, cancelled_at`,
         [batchId, this.organizationId, input.jobId, input.createdBy],
       )
       const row = batch.rows[0]
-      if (!row) throw new ResumeImportError('BATCH_CREATE_FAILED', '无法创建导入批次', 500)
-      for (const [index, file] of files.entries()) {
+      if (!row && !input.sourceBatchId) throw new ResumeImportError('BATCH_CREATE_FAILED', '无法创建导入批次', 500)
+      for (const [index, file] of (row ? files : []).entries()) {
         await client.query(
           `INSERT INTO resume_import_items
              (id, batch_id, organization_id, ordinal, client_file_id, original_filename, mime_type, size_bytes, status)
@@ -646,8 +647,27 @@ export class ResumeImportService {
       })
     })
     const unique = new Set(files.map((file) => file.clientFileId))
+    if (files.some(file => file.clientFileId.startsWith('boss-cli:'))) throw new ResumeImportError('VALIDATION_ERROR', '导入文件标识无效')
     if (unique.size !== files.length) throw new ResumeImportError('DUPLICATE_CLIENT_FILE_ID', '同一批次包含重复文件标识')
     return this.store.createBatch({ jobId, createdBy: actorId, files })
+  }
+
+  async findBossBatch(jobId: string, batchId: string, fileId: string): Promise<ResumeImportBatch | undefined> {
+    const batch = await this.store.getBatch(batchId)
+    if (batch && ((batch.jobId || batch.detachedJobId) !== jobId || batch.items.length !== 1 || batch.items[0]?.clientFileId !== fileId))
+      throw new ResumeImportError('BOSS_IMPORT_CONFLICT', 'BOSS 简历来源与现有导入批次不一致', 409)
+    return batch
+  }
+
+  async importBossFile(jobId: string, batchId: string, file: ResumeImportFileInput, bytes: Buffer, actorId: string): Promise<ResumeImportItem> {
+    if (!(this.store instanceof PostgresResumeImportStore)) throw new ResumeImportError('BOSS_IMPORT_UNAVAILABLE', 'BOSS 简历导入未启用', 503)
+    const batch = await this.findBossBatch(jobId, batchId, file.clientFileId) ??
+      await this.store.createBatch({ jobId, createdBy: actorId, files: [file], sourceBatchId: batchId })
+    const item = batch.items[0]
+    if (!item || batch.jobId !== jobId || item.clientFileId !== file.clientFileId || item.sizeBytes !== bytes.length
+      || item.originalFilename !== file.originalFilename || item.mimeType !== file.mimeType)
+      throw new ResumeImportError('BOSS_IMPORT_CONFLICT', '简历文件已变化或导入批次已解除岗位关联', 409)
+    return this.uploadItem(batch.id, item.id, { content: bytes.toString('base64'), encoding: 'base64' }, actorId)
   }
 
   async getBatch(batchId: string): Promise<ResumeImportBatch> {
@@ -704,9 +724,10 @@ export class ResumeImportService {
       if (typeof input.content !== 'string' || !input.content) throw new ResumeImportError('VALIDATION_ERROR', '简历内容不能为空')
       const claimed = await locked.updateItem(batchId, itemId, { status: 'uploading', incrementAttempts: true, error: null })
       try {
-        const candidateId = item.candidateId ?? (await recruiting.createCandidate({ fullName: '待解析候选人', source: 'resume-import:' + item.ordinal }, actorId)).id
+        const channelSource = item.clientFileId.startsWith('boss-cli:') ? 'boss' : undefined
+        const candidateId = item.candidateId ?? (await recruiting.createCandidate({ fullName: '待解析候选人', source: channelSource ?? 'resume-import:' + item.ordinal }, actorId)).id
         if (!item.candidateId) await locked.updateItem(batchId, itemId, { candidateId })
-        const applicationId = item.applicationId ?? (await recruiting.createApplication({ candidateId, jobId: batch.jobId, source: '简历导入' }, actorId)).id
+        const applicationId = item.applicationId ?? (await recruiting.createApplication({ candidateId, jobId: batch.jobId, source: channelSource ?? '简历导入' }, actorId)).id
         if (!item.applicationId) await locked.updateItem(batchId, itemId, { applicationId })
         const plan = await recruiting.prepareResumeUpload!({ candidateId, applicationId, originalFilename: item.originalFilename, mimeType: item.mimeType, content: input.content, encoding: input.encoding === 'utf8' ? 'utf8' : 'base64' })
         return { plan, attempts: claimed.attempts, jobId: batch.jobId }

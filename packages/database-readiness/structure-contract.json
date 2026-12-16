@@ -657,6 +657,11 @@
       "version": "0131",
       "name": "0131_channel_publication_republish.sql",
       "sha256": "bc60fd8ca978010485bbc8b375e987cbef7f3caacd1eb56df9f1f57996beb914"
+    },
+    {
+      "version": "0132",
+      "name": "0132_channel_boss_cli.sql",
+      "sha256": "0979e726525e0aefaade82d2df03664423e3ff6b85ee499c4800aa73d505b41b"
     }
   ],
   "public": [
@@ -6089,6 +6094,132 @@
     },
     {
       "kind": "relation",
+      "name": "channel_boss_cli_bindings",
+      "detail": {
+        "kind": "r",
+        "view": null,
+        "rules": [],
+        "columns": [
+          {
+            "name": "account_key",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
+            "name": "connection_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "organization_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          },
+          {
+            "name": "owner_user_id",
+            "type": "uuid",
+            "default": null,
+            "identity": "",
+            "not_null": true,
+            "collation": null,
+            "generated": ""
+          }
+        ],
+        "indexes": [
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (account_key)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": false,
+            "exclusion": false,
+            "definition": " USING btree (connection_id)",
+            "nulls_not_distinct": false
+          },
+          {
+            "live": true,
+            "ready": true,
+            "valid": true,
+            "unique": true,
+            "primary": true,
+            "exclusion": false,
+            "definition": " USING btree (organization_id, owner_user_id)",
+            "nulls_not_distinct": false
+          }
+        ],
+        "policies": [],
+        "triggers": [],
+        "constraints": [
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((account_key ~ '^[a-f0-9]{64}$'::text))",
+            "no_inherit": false
+          },
+          {
+            "type": "f",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "FOREIGN KEY (organization_id, owner_user_id) REFERENCES organization_members(organization_id, user_id) ON DELETE CASCADE",
+            "no_inherit": true
+          },
+          {
+            "type": "p",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "PRIMARY KEY (organization_id, owner_user_id)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (account_key)",
+            "no_inherit": true
+          },
+          {
+            "type": "u",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "UNIQUE (connection_id)",
+            "no_inherit": true
+          }
+        ],
+        "persistence": "p",
+        "row_security": false,
+        "force_row_security": false
+      }
+    },
+    {
+      "kind": "relation",
       "name": "channel_browser_connections",
       "detail": {
         "kind": "r",
@@ -7166,6 +7297,15 @@
         "rules": [],
         "columns": [
           {
+            "name": "boss_receipt_job_id",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
             "name": "confirmation_digest",
             "type": "text",
             "default": null,
@@ -7378,6 +7518,14 @@
             "validated": true,
             "deferrable": false,
             "definition": "CHECK (((snapshot IS NULL) OR (jsonb_typeof(snapshot) = 'object'::text)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((boss_receipt_job_id ~ '^[A-Za-z0-9_-]{1,160}$'::text))",
             "no_inherit": false
           },
           {
@@ -29439,6 +29587,15 @@
         "rules": [],
         "columns": [
           {
+            "name": "boss_receipt_job_id",
+            "type": "text",
+            "default": null,
+            "identity": "",
+            "not_null": false,
+            "collation": "\"default\"",
+            "generated": ""
+          },
+          {
             "name": "confirmation_digest",
             "type": "text",
             "default": null,
@@ -29651,6 +29808,14 @@
             "validated": true,
             "deferrable": false,
             "definition": "CHECK (((snapshot IS NULL) OR (jsonb_typeof(snapshot) = 'object'::text)))",
+            "no_inherit": false
+          },
+          {
+            "type": "c",
+            "deferred": false,
+            "validated": true,
+            "deferrable": false,
+            "definition": "CHECK ((boss_receipt_job_id ~ '^[A-Za-z0-9_-]{1,160}$'::text))",
             "no_inherit": false
           },
           {

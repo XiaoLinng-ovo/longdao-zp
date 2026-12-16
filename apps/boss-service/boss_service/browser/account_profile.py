@@ -104,8 +104,8 @@ def account_profile(key, *, recover=False, authorize=None):
         dirty = account / 'worker.dirty'
         if _is_reparse_point(dirty) or (dirty.exists() and not dirty.is_file()):
             raise AgentError('BOSS_PROFILE_PATH_INVALID')
-        if dirty.exists() and not recover:
-            raise AgentError('BOSS_ACCOUNT_RECOVERY_REQUIRED')
+        # The OS lease is exclusive and profile processes have exited. Reuse the
+        # existing profile even after an interrupted worker, without importing data.
         with dirty.open('ab'):
             pass
         owner = AccountLease(profile, dirty)

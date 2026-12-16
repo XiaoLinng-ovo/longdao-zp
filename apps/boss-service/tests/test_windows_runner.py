@@ -11,7 +11,9 @@ from uuid import uuid4
 from boss_service.browser.windows_runner import WindowsPlaywrightRunner
 from boss_service.browser import local_profile
 from boss_service.browser.account_profile import account_profile
+from boss_service.browser.account_store import AccountStore
 from boss_service.browser.workbench import Workbench
+from boss_service.ports import RECRUITER_URL
 from boss_service.profile import export_profile
 from boss_service.protocol import AgentError
 from boss_service.session import DesktopSession, Purpose
@@ -40,6 +42,24 @@ class WindowsRunnerTests(unittest.TestCase):
         if runner.profile.exists():
             self.assertTrue(runner.close())
             runner.cleanup()
+
+    def test_recruiter_entry_waits_for_login_controls(self):
+        runner = self.start()
+        runner.open_recruiter()
+        self.assertEqual(runner.page.url, RECRUITER_URL)
+        self.assertEqual(runner.wait_for_login_entry(timeout=3, stable_for=.5), 'login_controls_ready')
+
+    def test_transient_login_before_blank_does_not_report_ready(self):
+        runner = self.start()
+        runner.page.evaluate("() => { setTimeout(() => location.href = 'about:blank', 200); }")
+        with self.assertRaisesRegex(AgentError, 'BOSS_LOGIN_ENTRY_NOT_READY'):
+            runner.wait_for_login_entry(timeout=1.5, stable_for=.8)
+        self.assertEqual(runner.page_state(), 'page_blank')
+        self.assertTrue(runner.is_alive())
+
+    def test_already_authenticated_entry_does_not_ask_for_login(self):
+        runner = self.start(LOGGED_IN)
+        self.assertEqual(runner.wait_for_login_entry(timeout=3, stable_for=.5), 'authenticated')
 
     def test_login_identification_scoped_jpeg_and_rejects_logged_in_screenshot(self):
         runner = self.start()
@@ -97,7 +117,8 @@ class WindowsRunnerTests(unittest.TestCase):
         with patch('boss_service.browser.windows_runner.local_data_root', return_value=local), account_profile('alice') as lease:
             runner = WindowsPlaywrightRunner.start_fixture(LOGGED_IN, account_path=lease.profile)
             try:
-                workbench = Workbench(runner)
+                store = AccountStore(local)
+                workbench = Workbench(runner, account='alice', store=store)
                 self.assertEqual(workbench.command('status'), 'page_blank')
                 for command in ('verify', 'screenshot', 'prepare missing.json', 'inspect demo'):
                     with self.subTest(command=command), self.assertRaisesRegex(AgentError, 'BOSS_PAGE_BLANK'):
@@ -117,10 +138,17 @@ class WindowsRunnerTests(unittest.TestCase):
                 self.assertEqual(runner.page.get_by_placeholder('请填写职位名称，如销售专员').input_value(), '')
                 workbench.command('bind 离线测试账号|离线测试公司')
                 result = workbench.command(f'prepare {draft}')
-                self.assertEqual(set(result), {'state', 'snapshot'}, result)
-                self.assertEqual(result['state'], 'prepared_only')
+                self.assertEqual(set(result), {'state', 'snapshot', 'digest', 'publicationId'}, result)
+                self.assertEqual(result['state'], 'awaiting_confirmation')
                 self.assertEqual(runner.page.locator('#result').inner_text(), '')
                 self.assertTrue(runner.is_alive())
+                confirmed = workbench.submit(result['publicationId'], result['digest'])
+                self.assertEqual(confirmed['state'], 'submitted', confirmed)
+                self.assertEqual(runner.page.get_by_text('OFFLINE_HANDLER_RECEIVED', exact=True).count(), 1)
+                reopened = Workbench(runner, account='alice', store=AccountStore(local))
+                self.assertEqual(reopened.submit(result['publicationId'], result['digest'])['state'], 'submitted')
+                self.assertEqual(reopened.prepare(content(), str(uuid4()))['publicationId'], result['publicationId'])
+                self.assertEqual(runner.page.get_by_text('OFFLINE_HANDLER_RECEIVED', exact=True).count(), 1)
                 runner.page.set_content((FIXTURES / 'inspection.html').read_text(encoding='utf-8'))
                 result = workbench.command('inspect 离线测试岗位')
                 self.assertEqual((result['state'], result['conclusion']), ('candidates_found', 'unknown'), result)

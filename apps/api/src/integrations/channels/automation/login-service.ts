@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { parseChannelLoginAction, type ChannelConnectionScope, type ChannelCredentialEnvelope, type ChannelLoginAction, type ChannelLoginView } from '@smartrecruit-pro/contracts'
 import { ChannelCredentialCipher } from './credential-cipher.js'
 import { channelScopeKey, normalizeChannelScope } from './scope.js'
@@ -7,10 +7,12 @@ import { spawnLoginChild, type LoginChild } from './login-child.js'
 import { spawnDesktopLoginChild } from './desktop-login-child.js'
 import { readChannelLoginConfig } from './login-config.js'
 import { remoteLoginChild } from './remote-login-child.js'
+import { bossCliAccountRef, bossCliLoginChild } from './boss-cli-child.js'
 import type { RepositoryPool } from '../../../recruiting/repositories/types.js'
 
 export interface ChannelLoginService {
-  start(scope: ChannelConnectionScope, expectedRevision: number, sessionId?: string): Promise<ChannelLoginView>
+  readonly cli?: boolean
+  start(scope: ChannelConnectionScope, expectedRevision: number, sessionId?: string, purpose?: 'login' | 'publication' | 'inspection'): Promise<ChannelLoginView>
   read(scope: ChannelConnectionScope, sessionId: string): Promise<ChannelLoginView>
   act(scope: ChannelConnectionScope, sessionId: string, sequence: number, action: ChannelLoginAction): Promise<ChannelLoginView>
   stop(scope: ChannelConnectionScope, sessionId: string): Promise<ChannelLoginView>
@@ -28,6 +30,7 @@ interface Entry {
   stopped?: boolean
   pendingSnapshot?: string | undefined
   pendingEnvelope?: ChannelCredentialEnvelope | undefined
+  bindingKey?: string | undefined
   saveRequested?: boolean
   publicationReady?: boolean
   smsReady?: boolean
@@ -39,6 +42,7 @@ interface Entry {
 }
 const unavailable = () => new ChannelLoginError(404, 'CHANNEL_LOGIN_NOT_FOUND', '登录会话不存在或不属于当前账号')
 const stale = () => new ChannelLoginError(409, 'CHANNEL_LOGIN_STALE', '登录画面已变化，请刷新后重试')
+const nativeAccount = (scope: ChannelConnectionScope) => 'platform-' + createHash('sha256').update(channelScopeKey(scope)).digest('hex').slice(0, 48)
 
 export class LocalChannelLoginService implements ChannelLoginService {
   private readonly runtimeId = randomUUID()
@@ -47,7 +51,8 @@ export class LocalChannelLoginService implements ChannelLoginService {
   private readonly timer: NodeJS.Timeout
   constructor(private readonly store: ChannelLoginStore, private readonly cipher: ChannelCredentialCipher,
     private readonly createChild: () => LoginChild = spawnLoginChild, private readonly capacity = 2,
-    private readonly channel = 'chrome', private readonly now = Date.now, private readonly desktop = false) {
+    private readonly channel = 'chrome', private readonly now = Date.now, private readonly desktop = false, private readonly native = false,
+    readonly cli = false) {
     this.timer = setInterval(() => { void this.sweep() }, 15_000)
     this.timer.unref()
   }
@@ -59,6 +64,7 @@ export class LocalChannelLoginService implements ChannelLoginService {
   private terminal(entry: Entry, state: ChannelLoginView['state']): ChannelLoginView {
     return { sessionId: entry.reservation.sessionId, state, sequence: entry.sequence,
       expiresAt: entry.reservation.expiresAt, frame: null,
+      ...(this.cli ? { cliLogin: true as const } : {}),
       ...(entry.guidedReady ? { guidedLoginProtocol: 1 as const } : {}),
       ...(entry.smsReady ? { smsLoginProtocol: 1 as const } : {}),
       ...(state === 'saved' && entry.loginVerified ? { loginVerified: true as const } : {}) }
@@ -88,13 +94,23 @@ export class LocalChannelLoginService implements ChannelLoginService {
     if (!entry.saveRequested || !this.desktop) throw stale()
     if (!entry.stopped) {
       try {
-        const stopped = await entry.child.request('stop', { capture: true }) as { closed?: boolean; profileArchive?: unknown }
+        const stopped = await entry.child.request('stop', { capture: true }) as { closed?: boolean; profileArchive?: unknown; accountRef?: unknown; bindingKey?: unknown }
         if (stopped.closed !== true) throw new Error('CHANNEL_BROWSER_CLOSE_UNCONFIRMED')
         entry.stopped = true
-        if (typeof stopped.profileArchive !== 'string' || !stopped.profileArchive.length
-          || stopped.profileArchive.length > 5_592_408 || !/^[A-Za-z0-9+/]+={0,2}$/.test(stopped.profileArchive)
-          || Buffer.from(stopped.profileArchive, 'base64').toString('base64') !== stopped.profileArchive) throw new Error('CHANNEL_PROFILE_INVALID')
-        entry.pendingSnapshot = stopped.profileArchive
+        if (this.native || this.cli) {
+          if (stopped.accountRef !== (this.cli ? bossCliAccountRef(entry.scope) : nativeAccount(entry.scope))
+            || (this.cli && (typeof stopped.bindingKey !== 'string' || !/^[a-f0-9]{64}$/u.test(stopped.bindingKey)))) {
+            entry.saveRequested = false
+            return this.finish(entry)
+          }
+          entry.pendingSnapshot = stopped.accountRef as string
+          if (this.cli) entry.bindingKey = stopped.bindingKey as string
+        } else {
+          if (typeof stopped.profileArchive !== 'string' || !stopped.profileArchive.length
+            || stopped.profileArchive.length > 5_592_408 || !/^[A-Za-z0-9+/]+={0,2}$/.test(stopped.profileArchive)
+            || Buffer.from(stopped.profileArchive, 'base64').toString('base64') !== stopped.profileArchive) throw new Error('CHANNEL_PROFILE_INVALID')
+          entry.pendingSnapshot = stopped.profileArchive
+        }
       } catch {
         await this.store.recovery(entry.scope, entry.reservation.sessionId, this.runtimeId).catch(() => undefined)
         entry.terminal = this.terminal(entry, 'recovery_required')
@@ -104,22 +120,34 @@ export class LocalChannelLoginService implements ChannelLoginService {
     try {
       if (!entry.pendingEnvelope) {
         if (!entry.pendingSnapshot) throw new Error('CHANNEL_PROFILE_MISSING')
-        const plaintext = Buffer.from(JSON.stringify({ format: 'desktop-profile-v1', archive: entry.pendingSnapshot, identity: entry.identity }))
+        const plaintext = Buffer.from(JSON.stringify(this.cli
+          ? { format: 'boss-cli-account-v1', accountRef: entry.pendingSnapshot, bindingKey: entry.bindingKey }
+          : this.native
+          ? { format: 'boss-native-account-v1', accountRef: entry.pendingSnapshot, identity: entry.identity }
+          : { format: 'desktop-profile-v1', archive: entry.pendingSnapshot, identity: entry.identity }))
         try { entry.pendingEnvelope = this.cipher.seal(entry.scope, entry.reservation.credentialRevision + 1, plaintext) }
         finally { plaintext.fill(0) }
         entry.pendingSnapshot = undefined
       }
       // finish is fenced, transactional and idempotent for the exact encrypted snapshot.
-      await this.store.finish(entry.scope, entry.reservation.sessionId, this.runtimeId, entry.pendingEnvelope, entry.loginVerified === true)
+      if (this.cli) await this.store.finish(entry.scope, entry.reservation.sessionId, this.runtimeId, entry.pendingEnvelope, true, entry.bindingKey)
+      else await this.store.finish(entry.scope, entry.reservation.sessionId, this.runtimeId, entry.pendingEnvelope, entry.loginVerified === true)
       entry.pendingEnvelope = undefined
       entry.terminal = this.terminal(entry, 'saved')
       entry.lastAction = this.now()
       entry.child.abandon()
       return entry.terminal
-    } catch { return this.terminal(entry, 'save_failed') }
+    } catch (error) {
+      if (error instanceof ChannelLoginError && error.code === 'BOSS_CLI_BINDING_CONFLICT') {
+        await this.finish(entry)
+        throw error
+      }
+      return this.terminal(entry, 'save_failed')
+    }
   }
   private async render(entry: Entry): Promise<ChannelLoginView> {
-    let view: { state?: string; frame?: ChannelLoginView['frame']; pageIssue?: unknown }
+    let view: { state?: string; frame?: ChannelLoginView['frame']; pageIssue?: unknown; cliLogin?: boolean;
+      loginVerified?: boolean; loginFeedback?: ChannelLoginView['loginFeedback'] }
     for (let attempt = 0; ; attempt++) {
       try { view = await entry.child.request('view') as typeof view; break }
       catch (error) {
@@ -129,8 +157,17 @@ export class LocalChannelLoginService implements ChannelLoginService {
     }
     if (view?.state === 'page_unavailable') return { ...this.terminal(entry, 'page_unavailable'),
       ...(view.pageIssue === 'returned_to_blank' ? { pageIssue: 'returned_to_blank' as const } : {}) }
+    if (this.cli && view?.cliLogin === true) {
+      if (view.loginVerified === true) {
+        entry.loginVerified = true
+        entry.saveRequested = true
+        return this.save(entry)
+      }
+      return { ...this.terminal(entry, 'verification_pending'), ...(view.loginFeedback ? { loginFeedback: view.loginFeedback } : {}) }
+    }
     // A protected-looking URL is not proof of an authenticated recruiter account.
-    if (view?.state === 'verification_pending') return this.terminal(entry, 'verification_pending')
+    if (view?.state === 'verification_pending') return { ...this.terminal(entry, 'verification_pending'),
+      ...(entry.loginFeedback ? { loginFeedback: entry.loginFeedback } : {}) }
     if (view?.state === 'closed') return this.finish(entry)
     if (view?.state !== 'waiting_login') throw new ChannelLoginError(503, 'CHANNEL_LOGIN_STATE_INVALID', '登录运行器返回了未知状态')
     const frame = view.frame
@@ -144,12 +181,14 @@ export class LocalChannelLoginService implements ChannelLoginService {
       ...(entry.loginFeedback ? { loginFeedback: entry.loginFeedback } : {}),
       ...(entry.smsFeedback ? { smsFeedback: entry.smsFeedback } : {}) }
   }
-  async start(input: ChannelConnectionScope, expectedRevision: number, requestedSessionId: string = randomUUID()): Promise<ChannelLoginView> {
+  async start(input: ChannelConnectionScope, expectedRevision: number, requestedSessionId: string = randomUUID(),
+    purpose: 'login' | 'publication' | 'inspection' = 'login'): Promise<ChannelLoginView> {
     const scope = normalizeChannelScope(input)
     if (this.closing || scope.provider !== 'boss') throw new ChannelLoginError(503, 'CHANNEL_LOGIN_DISABLED', '渠道登录服务未启用')
     if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(requestedSessionId))
       throw new ChannelLoginError(400, 'CHANNEL_LOGIN_INPUT_INVALID', '登录参数无效')
-    const reservation = await this.store.acquire(scope, expectedRevision, requestedSessionId, this.runtimeId, this.capacity)
+    const reservation = this.cli ? await this.store.acquire(scope, expectedRevision, requestedSessionId, this.runtimeId, this.capacity, true)
+      : await this.store.acquire(scope, expectedRevision, requestedSessionId, this.runtimeId, this.capacity)
     if (this.closing) {
       await this.store.finish(scope, reservation.sessionId, this.runtimeId, null)
       throw new ChannelLoginError(503, 'CHANNEL_LOGIN_DISABLED', '登录服务正在关闭')
@@ -169,7 +208,16 @@ export class LocalChannelLoginService implements ChannelLoginService {
         const buffer = this.cipher.open(scope, reservation.credentialRevision, reservation.credentialEnvelope)
         try {
           storageState = JSON.parse(buffer.toString('utf8'))
-          if (this.desktop) {
+          if (this.cli) {
+            const profile = storageState as { format?: string; accountRef?: unknown; bindingKey?: unknown }
+            if (profile?.format === 'desktop-profile-v1' || profile?.format === 'boss-native-account-v1') storageState = undefined
+            else if (profile?.format !== 'boss-cli-account-v1' || profile.accountRef !== bossCliAccountRef(scope)
+              || typeof profile.bindingKey !== 'string' || !/^[a-f0-9]{64}$/u.test(profile.bindingKey)) throw new Error('Invalid CLI account')
+          } else if (this.native) {
+            const profile = storageState as { format?: string; accountRef?: unknown }
+            if (profile?.format === 'desktop-profile-v1') storageState = undefined
+            else if (profile?.format !== 'boss-native-account-v1' || profile.accountRef !== nativeAccount(scope)) throw new Error('Invalid native account')
+          } else if (this.desktop) {
             const profile = storageState as { format?: string; archive?: unknown }
             if (profile?.format !== 'desktop-profile-v1' || typeof profile.archive !== 'string' || !profile.archive.length
               || profile.archive.length > 5_592_408) throw new Error('Invalid desktop profile')
@@ -180,12 +228,17 @@ export class LocalChannelLoginService implements ChannelLoginService {
       }
       const initialized = await child.request('init', this.desktop ? {
         binding: { ...scope, sessionId: reservation.sessionId, generation: expectedRevision + 1 },
-        profileArchive: (storageState as { archive?: string } | undefined)?.archive ?? null,
+        ...(this.cli ? { accountRef: (storageState as { accountRef?: string } | undefined)?.accountRef ?? null,
+          bindingKey: (storageState as { bindingKey?: string } | undefined)?.bindingKey, purpose }
+          : this.native ? { accountRef: (storageState as { accountRef?: string } | undefined)?.accountRef ?? null,
+          expiresAt: Date.parse(reservation.expiresAt) }
+          : { profileArchive: (storageState as { archive?: string } | undefined)?.archive ?? null }),
       } : { channel: this.channel, storageState }) as { publicationProtocol?: number; smsLoginProtocol?: number; guidedLoginProtocol?: number }
       entry.publicationReady = initialized?.publicationProtocol === 1
       entry.smsReady = this.desktop && initialized?.smsLoginProtocol === 1
       entry.guidedReady = this.desktop && initialized?.guidedLoginProtocol === 1
       await this.store.assertActive(scope, reservation.sessionId, this.runtimeId)
+      if (this.cli) return await this.render(entry)
       try { return await this.render(entry) }
       catch { return this.terminal(entry, 'page_unavailable') }
     } catch (error) {
@@ -240,6 +293,7 @@ export class LocalChannelLoginService implements ChannelLoginService {
         return this.render(entry)
       }
       if (action.kind === 'save_session' || action.kind === 'confirm_identity') {
+        if (this.native) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_CONFIRM_UNAVAILABLE', '请先使用核验登录')
         if (!this.desktop) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_CONFIRM_UNAVAILABLE', '请使用独立桌面登录')
         entry.saveRequested = true
         if (action.kind === 'confirm_identity') entry.identity = { recruiterName: action.recruiterName, companyName: action.companyName,
@@ -271,14 +325,35 @@ export class LocalChannelLoginService implements ChannelLoginService {
     try {
       await this.store.assertActive(entry.scope, id, this.runtimeId)
       entry.sequence += 1
-      return await entry.child.request('publication', { command })
+      if (this.native || this.cli) return await entry.child.request('publication', { command })
+      const { publicationId: _publicationId, ...legacyCommand } = command
+      return await entry.child.request('publication', { command: legacyCommand })
     } finally { entry.busy = false }
+  }
+  async withBossCli<T>(scope: ChannelConnectionScope, revision: number,
+    operation: (run: (args: readonly string[], command: string) => Promise<Record<string, unknown>>) => Promise<T>): Promise<T> {
+    if (!this.cli) throw unavailable()
+    const session = await this.start(scope, revision, randomUUID(), 'inspection')
+    let completed = false
+    try {
+      const result = await operation(async (args, command) => await this.publication(scope, session.sessionId,
+        { kind: 'workbench', args, operation: command }) as Record<string, unknown>)
+      completed = true
+      return result
+    } finally {
+      const view = await this.stop(scope, session.sessionId)
+      if (completed && view.state === 'recovery_required')
+        throw new ChannelLoginError(503, 'CHANNEL_LOGIN_RECOVERY_REQUIRED', 'BOSS 运行会话未确认关闭，请核对后再操作')
+    }
   }
   async sweep(): Promise<void> {
     for (const [id, entry] of this.entries) {
       if (entry.busy) continue
       if (entry.terminal) {
-        if (entry.terminal.state === 'recovery_required') continue
+        if (entry.terminal.state === 'recovery_required') {
+          if (this.cli) await this.stop(entry.scope, id).catch(() => undefined)
+          continue
+        }
         if (this.now() - entry.lastAction > 60_000) this.entries.delete(id)
         continue
       }
@@ -299,12 +374,14 @@ export class LocalChannelLoginService implements ChannelLoginService {
   }
 }
 
-export function createConfiguredChannelLogin(pool: RepositoryPool, enabled: boolean): ChannelLoginService | undefined {
+export function createConfiguredChannelLogin(pool: RepositoryPool, enabled: boolean): LocalChannelLoginService | undefined {
   const config = readChannelLoginConfig(enabled)
   if (!config) return undefined
   try {
-    const child = config.endpoint ? () => remoteLoginChild(config.endpoint!, config.token) : () => spawnDesktopLoginChild()
+    const native = config.mode === 'native'
+    const child = config.cli ? () => bossCliLoginChild(config.cli!)
+      : config.endpoint ? () => remoteLoginChild(config.endpoint!, config.token, native) : () => spawnDesktopLoginChild()
     return new LocalChannelLoginService(new PostgresChannelLoginStore(pool),
-      new ChannelCredentialCipher(config.keys, config.activeKeyId), child, config.capacity, 'chromium', Date.now, true)
+      new ChannelCredentialCipher(config.keys, config.activeKeyId), child, config.capacity, 'chromium', Date.now, true, native, !!config.cli)
   } finally { for (const key of config.keys.values()) key.fill(0) }
 }

@@ -34,7 +34,9 @@ def validate_content(value):
         text = value[key]
         if not isinstance(text, str) or len(text) > maximum or any(ord(c) < 32 and c not in "\n\t" for c in text):
             raise AgentError("PUBLICATION_CONTENT_INVALID")
-    if (not value["title"].strip() or not value["description"].strip()
+    if (any(not isinstance(value[key], str) for key in
+            ("recruitmentType", "education", "experience", "phoneExchangeAssistant", "employmentType"))
+            or not value["title"].strip() or not value["description"].strip()
             or value["recruitmentType"] not in RECRUITMENT or value["education"] not in EDUCATION
             or value["experience"] not in EXPERIENCE or value["phoneExchangeAssistant"] not in ("disabled", "requested")
             or value["employmentType"] not in ("full_time", "part_time", "internship")):
@@ -155,7 +157,7 @@ class BossPublication:
             self.trace("prepare_paused")
             return {"state": "needs_attention", "reason": error.reason}
 
-    def submit(self, proof):
+    def submit(self, proof, *, before_click=None):
         self.trace("submit_received")
         pending = self.pending
         self.pending = None
@@ -173,6 +175,8 @@ class BossPublication:
         except PublicationPause as error:
             self.trace("readiness_blocked", errorType=type(error).__name__)
             return {"state": "needs_attention", "reason": error.reason}
+        if before_click is not None:
+            before_click()
         self.consumed = True
         stage = 'click'
         try:

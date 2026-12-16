@@ -36,6 +36,18 @@ test('reads channel and publication switches from PostgreSQL and checks authenti
   for (const key of deps.config.keys.values()) assert.ok(key.every(byte => byte === 0))
 })
 
+test('CLI transport runs only the local CLI capability probe', async () => {
+  const deps = setup()
+  deps.config.mode = 'boss-cli'
+  deps.config.endpoint = undefined
+  deps.config.cli = { root: 'private', executable: 'boss.exe' }
+  let checks = 0
+  deps.preflightCli = async options => { assert.equal(options, deps.config.cli); checks++ }
+  deps.preflight = deps.fetchImpl = () => assert.fail('unexpected legacy probe')
+  assert.equal((await checkChannelRuntime(deps)).ready, true)
+  assert.equal(checks, 1)
+})
+
 test('reports database-disabled management and provider switches without trusting legacy env switches', async () => {
   const deps = setup({ env: { CHANNEL_CONNECTION_MANAGEMENT: 'on', CHANNEL_PUBLICATION_ENABLED: 'on' } })
   deps.values['runtime.channel_connection_management'] = false
@@ -73,4 +85,17 @@ test('checks publication protocol only when PostgreSQL publication policy is on'
   deps.values['runtime.channel_publication_enabled'] = true
   const result = await checkChannelRuntime(deps)
   assert.ok(result.issues.includes('CHANNEL_PUBLICATION_EXECUTOR_PROTOCOL_UNAVAILABLE'))
+})
+
+test('native transport checks the authenticated versioned loopback endpoint and service identity', async () => {
+  const deps = setup()
+  deps.config.mode = 'native'
+  deps.config.endpoint = new URL('http://127.0.0.1:8410')
+  deps.fetchImpl = async url => {
+    assert.equal(url.pathname, '/v1/health')
+    return { ok: true, json: async () => ({ state: 'ready', service: 'smartrecruit-boss-native', protocol: 1, publicationProtocol: 1 }) }
+  }
+  assert.equal((await checkChannelRuntime(deps)).ready, true)
+  deps.fetchImpl = async () => ({ ok: true, json: async () => ({ state: 'ready', service: 'smartrecruit-channel-desktop', protocol: 1 }) })
+  assert.ok((await checkChannelRuntime(deps)).issues.includes('CHANNEL_EXECUTOR_AUTH_OR_PROTOCOL_FAILED'))
 })

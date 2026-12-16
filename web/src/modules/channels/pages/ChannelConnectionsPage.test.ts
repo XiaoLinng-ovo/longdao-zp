@@ -6,7 +6,7 @@ import type { ChannelConnectionRecord } from '@smartrecruit-pro/contracts'
 import { authSession } from '../../auth/session'
 
 const api = vi.hoisted(() => ({ getConnectionCapabilities: vi.fn(), listPersonalConnections: vi.fn(),
-  createPersonalConnection: vi.fn(), renamePersonalConnection: vi.fn(), setPersonalConnectionEnabled: vi.fn() }))
+  createPersonalConnection: vi.fn(), renamePersonalConnection: vi.fn(), setPersonalConnectionEnabled: vi.fn(), deleteUnusedPersonalConnection: vi.fn() }))
 vi.mock('../api', () => api)
 vi.mock('../../auth/session', async () => {
   const { reactive } = await import('vue')
@@ -139,6 +139,20 @@ describe('personal recruitment channel management', () => {
     expect(root.textContent).toContain('自动化仍保持关闭')
     await submit()
     expect(api.setPersonalConnectionEnabled).toHaveBeenLastCalledWith('connection-a', 8, true)
+  })
+  it('distinguishes a historical BOSS login from a CLI binding and confirms removal of unused connections', async () => {
+    api.getConnectionCapabilities.mockResolvedValue({ ...capabilities, loginEnabled: true, bossCliLogin: true })
+    api.listPersonalConnections.mockResolvedValueOnce({ items: [connection({ status: 'ready_idle' }), connection({ id: 'unused', label: '测试', canDelete: true }),
+      connection({ id: 'stale', label: '旧会话', status: 'running', loginRecoveryRequired: true })], nextCursor: null })
+    mount(); await flush()
+    expect(root.querySelector('.channel-status')?.textContent).toBe('待绑定 BOSS')
+    expect(root.textContent).toContain('旧会话待恢复')
+    expect(namedButton('删除 上海招聘账号')).toBeNull()
+    namedButton('删除 测试').click(); await flush()
+    expect(api.deleteUnusedPersonalConnection).not.toHaveBeenCalled()
+    await submit()
+    expect(api.deleteUnusedPersonalConnection).toHaveBeenCalledWith('unused', 7)
+    expect(root.textContent).toContain('连接已删除')
   })
   it('disables actions on running connections and loads more without repeating rows', async () => {
     api.listPersonalConnections.mockResolvedValueOnce({ items: [connection({ status: 'running' })], nextCursor: 'cursor-1' })

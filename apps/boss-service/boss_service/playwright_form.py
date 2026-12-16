@@ -118,9 +118,31 @@ class BossPlaywrightForm:
         if self.document().locator('.publish-edit-form-row:visible').count():
             return
         for labels in (('职位管理',), ('发布岗位', '发布职位')):
-            selector = self.document().get_by_text(re.compile('^(?:' + '|'.join(labels) + ')$')).locator('visible=true')
-            self.click(self.unique(selector, '/'.join(labels)))
-        self.document().locator('.publish-edit-form-row').first.wait_for(state='visible', timeout=12000)
+            pattern = re.compile('^(?:' + '|'.join(map(re.escape, labels)) + ')$')
+            target = self.wait_for_publication_stage(
+                '/'.join(labels), lambda doc: doc.get_by_text(pattern).locator('visible=true'), unique=True)
+            self.click(target)
+        self.wait_for_publication_stage('发布表单', lambda doc: doc.locator('.publish-edit-form-row:visible'))
+
+    def wait_for_publication_stage(self, label, find, *, unique=False):
+        from playwright.sync_api import Error
+
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            try:
+                document = self.document()
+                if self.has_verification():
+                    raise PublicationPause('平台要求登录或安全验证，已停止打开发布表单')
+                target = find(document)
+                count = target.count()
+                if unique and count > 1:
+                    raise PublicationPause('平台控件不唯一：' + label)
+                if count:
+                    return target
+                document.page.wait_for_timeout(150)
+            except Error:
+                raise PublicationPause('等待平台控件时页面中断：' + label) from None
+        raise PublicationPause('等待平台控件超时：' + label)
 
     def choose(self, locator, value, label):
         if self.value(locator) == value:

@@ -7,10 +7,11 @@ import PageHeader from '../../../shared/components/PageHeader.vue'
 import { describeApiFailure } from '../../../shared/utils/errorMessage'
 import { getWorkspaceContext } from '../../../shared/api/workspace-context'
 import { authSession } from '../../auth/session'
-import { listPersonalConnections, readPersonalLogin } from '../api'
+import { getPersonalConnection, listPersonalConnections, readPersonalLogin } from '../api'
 import { getPublicationExecution, getPublicationWorkspace, savePublicationDraft, startPublicationExecution } from '../publication-api'
 import ChannelLoginDialog from '../components/ChannelLoginDialog.vue'
 import ChannelPublicationStatusDialog from '../components/ChannelPublicationStatusDialog.vue'
+import BossRecruitingWorkbench from '../components/BossRecruitingWorkbench.vue'
 import { CHANNEL_PUBLICATION_REPUBLISHABLE_STATES } from '@smartrecruit-pro/contracts'
 
 const route = useRoute(), router = useRouter()
@@ -23,6 +24,7 @@ const loading = ref(false), saving = ref(false), error = ref(''), notice = ref('
 const baseline = ref('')
 const launching = ref(false)
 const statusOpen = ref(false)
+const workbenchOpen = ref(false), workbenchUsed = ref(false), workbenchBusy = ref(false)
 const publication = ref<{ jobId: string; execution: ChannelPublicationExecution; login: ChannelLoginView | null; autoPrepare?: boolean } | null>(null)
 const publicationConnection = ref<ChannelConnectionRecord | null>(null)
 let generation = 0
@@ -36,7 +38,8 @@ const missing = computed(() => content.value ? channelPublicationMissingFields(c
 const unavailable = computed(() => !selected.value || ['disabled', 'running'].includes(selected.value.status))
 const canSave = computed(() => !!content.value && !!workspace.value && !workspace.value.source.closed && !stale.value && !unavailable.value && !loading.value && !saving.value && !launching.value && !publication.value)
 const existingExecution = computed(() => workspace.value?.executions?.find(item => item.connectionId === selectedId.value && !item.supersededAt && !['failed', 'cancelled'].includes(item.state)))
-const canRepublish = computed(() => !!existingExecution.value && CHANNEL_PUBLICATION_REPUBLISHABLE_STATES.includes(existingExecution.value.state))
+const cliBlocked = computed(() => workspace.value?.submission.transport === 'boss-cli' && workspace.value.executions?.some(item => ['submitting', 'unknown'].includes(item.state)))
+const canRepublish = computed(() => !cliBlocked.value && !!existingExecution.value && CHANNEL_PUBLICATION_REPUBLISHABLE_STATES.includes(existingExecution.value.state))
 const dismissedNotices = ref<string[]>([])
 const pageNotices = computed(() => {
   const task = existingExecution.value
@@ -48,9 +51,10 @@ const pageNotices = computed(() => {
     .filter(item => !dismissedNotices.value.includes(item.key))
 })
 const executionLabels = { opening: '平台启动中', waiting_login: '待登录或填表', needs_attention: '需处理平台提示', awaiting_confirmation: '待确认发布',
-  submitting: '提交结果待核对，请勿重复发布', submitted: '平台提示发布成功', pending_review: '平台审核中', published: '已发布', unknown: '提交结果待核对，请勿重复发布', failed: '未提交', cancelled: '已取消' }
-const canStart = computed(() => canSave.value && !!workspace.value?.submission.enabled && !dirty.value && !!draft.value && !missing.value.length
-  && workspace.value.source.jdConfirmed && workspace.value.source.specConfirmed && (!existingExecution.value || canRepublish.value))
+  submitting: '提交结果待核对，请勿重复发布', submitted: 'BOSS 已接收提交', pending_review: '平台审核中', published: '已发布', unknown: '提交结果待核对，请勿重复发布', failed: '未提交', cancelled: '已取消' }
+const canStart = computed(() => canSave.value && !workbenchBusy.value && !!workspace.value?.submission.enabled && !dirty.value && !!draft.value && !missing.value.length
+  && (workspace.value.submission.transport !== 'boss-cli' || selected.value?.bossCliBound === true)
+  && workspace.value.source.jdConfirmed && workspace.value.source.specConfirmed && !cliBlocked.value && (!existingExecution.value || canRepublish.value))
 const assistantRequested = computed({
   get: () => content.value?.phoneExchangeAssistant === 'requested',
   set: (value: boolean) => { if (content.value) content.value.phoneExchangeAssistant = value ? 'requested' : 'disabled' },
@@ -123,7 +127,8 @@ async function reload(ask = true) {
       if (after) cursors.add(after)
     } while (after)
     workspace.value = nextWorkspace; connections.value = accounts
-    restore(accounts.some(item => item.id === previousSelection) ? previousSelection : accounts.find(item => item.status !== 'disabled')?.id ?? accounts[0]?.id ?? '')
+    restore(accounts.find(item => item.bossCliBound)?.id ?? (accounts.some(item => item.id === previousSelection) ? previousSelection
+      : accounts.find(item => item.status !== 'disabled')?.id ?? accounts[0]?.id ?? ''))
   } catch (cause) {
     if (version === generation && currentScope === scope()) error.value = describeApiFailure(cause, '读取发布草稿失败').message
   } finally { if (version === generation) loading.value = false }
@@ -154,7 +159,7 @@ function acknowledgeSource() {
   baseline.value = ''
 }
 async function openExecution(resume = false) {
-  if (!selected.value || launching.value || publication.value || (!resume && !canStart.value)) return
+  if (!selected.value || launching.value || publication.value || workbenchBusy.value || (!resume && !canStart.value)) return
   const previous = !resume && canRepublish.value ? existingExecution.value : undefined
   if (previous && !window.confirm('请先在 BOSS 核对上次发布结果。重新发布可能产生重复岗位，旧任务记录将保留。确认已核对并重新发布？')) return
   const currentScope = scope(), version = generation, account = selected.value
@@ -169,7 +174,9 @@ async function openExecution(resume = false) {
       }
       result = { execution, login }
     } else {
-      result = { ...await startPublicationExecution(jobId.value, { connectionId: account.id, connectionRevision: account.revision,
+      const revision = workbenchUsed.value ? (await getPersonalConnection(account.id)).revision : account.revision
+      if (currentScope !== scope() || version !== generation) return
+      result = { ...await startPublicationExecution(jobId.value, { connectionId: account.id, connectionRevision: revision,
         expectedRevision: draft.value!.revision, expectedSourceHash: sourceHash.value,
         ...(previous ? { previous: { id: previous.id, revision: previous.revision, platformChecked: true as const } } : {}) }), autoPrepare: true }
     }
@@ -186,7 +193,7 @@ async function openExecution(resume = false) {
   finally { launching.value = false }
 }
 function closeExecution() { publication.value = null; publicationConnection.value = null; void reload(false) }
-watch(selectedId, () => { statusOpen.value = false })
+watch(selectedId, () => { statusOpen.value = false; workbenchOpen.value = false; workbenchUsed.value = false })
 watch(scope, () => { saving.value = false; statusOpen.value = false; publication.value = null; publicationConnection.value = null; void reload(false) }, { immediate: true, flush: 'sync' })
 onBeforeRouteLeave(() => !saving.value && !launching.value && !publication.value && mayDiscard())
 onBeforeUnmount(() => { generation++ })
@@ -234,7 +241,10 @@ onBeforeUnmount(() => { generation++ })
             <option v-for="(label, value) in CHANNEL_PUBLICATION_RECRUITMENT_TYPES" :key="value" :value="value">{{ label }}</option>
           </select>
           <label for="publication-title">职位名称</label><input id="publication-title" :value="content.title" readonly />
-          <label for="publication-location">工作地点</label><input id="publication-location" v-model="content.location" maxlength="500" />
+          <template v-if="workspace.submission.transport === 'boss-cli'">
+            <label for="publication-position-category">BOSS 职位类别</label>
+            <input id="publication-position-category" v-model="content.positionCategory" maxlength="200" placeholder="自动匹配" />
+          </template>
           <div class="publication-fields">
             <div><label for="publication-salary-min">{{ content.recruitmentType === 'internship' ? '最低日薪（元）' : content.recruitmentType === 'part_time' ? '最低薪资' : '最低月薪（元）' }}</label><input id="publication-salary-min" :value="content.salaryMin" type="number" min="1" max="10000000" step="1" @input="updateSalary($event, 'salaryMin')" /></div>
             <div><label for="publication-salary-max">{{ content.recruitmentType === 'internship' ? '最高日薪（元）' : content.recruitmentType === 'part_time' ? '最高薪资' : '最高月薪（元）' }}</label><input id="publication-salary-max" :value="content.salaryMax" type="number" min="1" max="10000000" step="1" @input="updateSalary($event, 'salaryMax')" /></div>
@@ -274,7 +284,6 @@ onBeforeUnmount(() => { generation++ })
         <section class="publication-preview" aria-label="发布内容预览">
           <h2>内容预览</h2><h3>{{ content.title || '未填写岗位名称' }}</h3>
           <p class="publication-pay">{{ content.salaryMin ?? '待填' }} - {{ content.salaryMax ?? '待填' }} {{ content.recruitmentType === 'internship' ? '元/天' : content.recruitmentType === 'part_time' ? (detailValue('salaryUnit') || '计薪单位待选') : '元/月' }}<span v-if="content.recruitmentType === 'social_full_time'"> · {{ content.salaryMonths }} 薪</span></p>
-          <p>{{ content.location || '未填写工作地点' }}</p>
           <p>{{ content.recruitmentType ? CHANNEL_PUBLICATION_RECRUITMENT_TYPES[content.recruitmentType] : '待选择招聘类型' }} · {{ educationLabels[content.education] }} · {{ content.experience && content.recruitmentType ? experienceLabels[content.experience] : '待选择经验要求' }}</p>
           <div class="publication-description">{{ content.description || '未填写岗位描述' }}</div>
           <h2>发布条件</h2>
@@ -289,11 +298,20 @@ onBeforeUnmount(() => { generation++ })
         </section>
         <footer class="publication-footer">
           <button type="submit" class="btn btn-primary" :disabled="!canSave"><Save :size="16" />{{ saving ? '保存中...' : '保存草稿' }}</button>
+          <p v-if="cliBlocked" role="status">该岗位有发布结果待核对，暂不可再次提交。</p>
+          <p v-else-if="workspace.submission.transport === 'boss-cli' && !selected?.bossCliBound" role="status">此连接尚未绑定 BOSS 招聘账号。</p>
           <button v-if="existingExecution" type="button" class="btn btn-ghost" :disabled="launching" @click="openExecution(true)"><Send :size="16" />查看发布任务</button>
           <button v-if="!existingExecution || canRepublish" type="button" class="btn btn-ghost" :disabled="!canStart" :title="dirty ? '请先保存草稿' : workspace.submission.reason" @click="openExecution()"><Send :size="16" />{{ launching ? '正在打开平台...' : canRepublish ? '重新发布到 BOSS' : '提交到 BOSS' }}</button>
           <button v-if="existingExecution && selected" type="button" class="btn btn-ghost" :disabled="launching || !!publication" @click="statusOpen = true"><Eye :size="16" />查看当前状态</button>
         </footer>
       </form>
+      <div v-if="workspace.submission.transport === 'boss-cli'" class="boss-workbench-entry">
+        <button type="button" class="btn btn-ghost" :disabled="!!publication || workbenchBusy" :aria-expanded="workbenchOpen" @click="workbenchOpen = !workbenchOpen">
+          {{ workbenchOpen ? '收起 BOSS 招聘工作台' : '打开 BOSS 招聘工作台' }}
+        </button>
+        <BossRecruitingWorkbench v-if="workbenchOpen && !publication" :key="scope()" :job-id="jobId" :external-writes="workspace.submission.enabled"
+          @used="workbenchUsed = true" @busy="workbenchBusy = $event" />
+      </div>
     </template>
     <ChannelLoginDialog v-if="publication && publicationConnection" :connection="publicationConnection" :publication="publication" @closed="closeExecution" />
     <ChannelPublicationStatusDialog v-if="statusOpen && existingExecution && selected" :key="existingExecution.id" :job-id="jobId" :connection-id="selected.id" :label="selected.label" :execution="existingExecution" @closed="statusOpen = false" />

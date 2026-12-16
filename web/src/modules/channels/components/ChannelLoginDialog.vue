@@ -23,6 +23,7 @@ let verifyUntil = 0
 let restoredSessionChecked = false
 let authenticatedSessionChecked = false
 const guidedLogin = computed(() => !props.publication && !props.inspectionLogin && view.value?.guidedLoginProtocol === 1)
+const cliAuthorization = computed(() => !props.publication && !props.inspectionLogin && view.value?.cliLogin === true)
 const loginMode = ref<'qr' | 'sms' | null>(null)
 const requestedMode = ref<'qr' | 'sms' | null>(null)
 let frameUntil = 0
@@ -48,7 +49,7 @@ const submitting = computed(() => busy.value && !preparing.value && execution.va
 const outcomeState = computed(() => submitting.value ? 'submitting' : outcomeStates.includes(execution.value?.state ?? '') ? execution.value!.state : null)
 const outcomeDescriptions: Record<string, string> = {
   submitting: '正在处理发布确认，尚未收到平台结果，请勿关闭窗口或重复发布。',
-  submitted: '已识别到平台的发布成功提示。职位是否对外展示，请以平台职位管理中的状态为准。',
+  submitted: 'BOSS 已接收提交。职位是否对外展示，请以平台职位管理中的状态为准。',
   pending_review: '平台已提示职位审核中，尚不能视为已对外发布。',
   published: '平台已确认职位发布。',
   unknown: '未取得可确认的发布回执，暂时无法判断是否发布成功。这不代表发布失败，请先到 BOSS 职位管理核对，勿重复发布。',
@@ -62,7 +63,7 @@ const confirmUntil = computed(() => execution.value?.confirmationExpiresAt ? Dat
 const canConfirm = computed(() => !sessionUnavailable.value && execution.value?.state === 'awaiting_confirmation' && !!execution.value.confirmationDigest && now.value < confirmUntil.value)
 const executionLabels = { opening: '正在打开平台', waiting_login: '等待平台登录或继续填表', needs_attention: '平台需要处理',
   awaiting_confirmation: '请核对平台实际内容后确认发布', submitting: '正在确认发布',
-  submitted: '平台提示发布成功', pending_review: '平台审核中', published: '平台已发布', unknown: '无法确认是否发布成功',
+  submitted: 'BOSS 已接收提交', pending_review: '平台审核中', published: '平台已发布', unknown: '无法确认是否发布成功',
   failed: '未提交', cancelled: '已取消' }
 let clock: ReturnType<typeof setInterval> | undefined
 let alive = true, timer: ReturnType<typeof setTimeout> | undefined
@@ -78,6 +79,7 @@ const currentScope = () => JSON.stringify([authSession.sessionId, authSession.us
 const originalScope = currentScope()
 const usable = () => alive && !closing && originalScope === currentScope()
 const waiting = computed(() => !sessionUnavailable.value && view.value?.state === 'waiting_login' && (!execution.value || ['waiting_login', 'needs_attention'].includes(execution.value.state)))
+const canVerifyLogin = computed(() => (waiting.value && !!view.value?.frame) || view.value?.state === 'verification_pending')
 const active = computed(() => !sessionUnavailable.value && (waiting.value || ['page_unavailable', 'save_failed', 'verification_pending'].includes(view.value?.state ?? '')))
 const remaining = computed(() => view.value ? Math.max(0, Math.ceil((Date.parse(view.value.expiresAt) - now.value) / 1000)) : 0)
 const remainingTime = computed(() => `${Math.floor(remaining.value / 60)}:${String(remaining.value % 60).padStart(2, '0')}`)
@@ -102,6 +104,11 @@ function accept(result: ChannelLoginView) {
 
 function schedule() {
   clearTimeout(timer)
+  if (usable() && cliAuthorization.value && !busy.value && !closeRequested.value && active.value
+    && view.value?.state === 'verification_pending' && view.value.loginFeedback?.state === 'verifying') {
+    timer = setTimeout(() => { void refresh(false) }, 1500)
+    return
+  }
   if (usable() && guidedLogin.value && waiting.value && view.value?.frame && !busy.value && !verifyingLogin.value && !actions.length && !closeRequested.value && !requestedMode.value) {
     const authenticated = view.value.loginFeedback?.state === 'ready' && view.value.loginFeedback.stage === 'authenticated'
     const restored = !restoredSessionChecked && ['session_saved', 'ready_idle', 'needs_verification'].includes(props.connection.status)
@@ -120,7 +127,7 @@ function schedule() {
     if (Date.now() >= verifyUntil) {
       verifyingLogin.value = false
       error.value = '尚未确认登录成功，未保存登录状态。请查看 BOSS 提示，完成验证后继续核验登录。'
-    } else if (waiting.value && view.value?.frame) timer = setTimeout(() => { act({ kind: 'verify_login' }) }, 1500)
+    } else if (canVerifyLogin.value) timer = setTimeout(() => { act({ kind: 'verify_login' }) }, 1500)
     else timer = setTimeout(() => { void refresh(false) }, 1500)
     return
   }
@@ -149,7 +156,7 @@ function selectLoginMode(mode: 'qr' | 'sms') {
 }
 function verifyLogin() {
   if (!usable() || !guidedLogin.value || busy.value || verifyingLogin.value) return
-  if (!waiting.value || !view.value?.frame || requestedMode.value) { void refresh(); return }
+  if (!canVerifyLogin.value || requestedMode.value) { void refresh(); return }
   verifyingLogin.value = true; verifyUntil = Date.now() + 30000
   act({ kind: 'verify_login' })
 }
@@ -194,7 +201,8 @@ async function drain() {
   const action = next.action
   const sequence = next.sequence ?? view.value?.sequence
   if (!active.value || !view.value || sequence === undefined
-    || (!waiting.value && (view.value.state !== 'page_unavailable' || action.kind !== 'refresh'))) return
+    || (!waiting.value && !(view.value.state === 'page_unavailable' && action.kind === 'refresh')
+      && !(view.value.state === 'verification_pending' && action.kind === 'verify_login'))) return
   clearTimeout(timer); busy.value = true; error.value = ''
   pendingLoginAction.value = action.kind
   let failed = false
@@ -206,7 +214,7 @@ async function drain() {
         verifyingLogin.value = true; verifyUntil = Date.now() + 30000
       }
       if (action.kind === 'verify_login' && result.loginFeedback?.state === 'needs_attention') verifyingLogin.value = false
-      if (action.kind === 'verify_login' && !['waiting_login', 'save_failed', 'saved'].includes(result.state)) {
+      if (action.kind === 'verify_login' && !['waiting_login', 'verification_pending', 'save_failed', 'saved'].includes(result.state)) {
         verifyingLogin.value = false
         error.value = '平台页面暂不可用，尚未确认登录成功。请刷新画面后继续核验。'
       }
@@ -236,7 +244,7 @@ async function drain() {
 function act(action: ChannelLoginAction, sequence?: number, buffered = false) {
   if (!usable() || !active.value) return
   if (guidedLogin.value && verifyingLogin.value && action.kind !== 'verify_login') return
-  if (guidedLogin.value && action.kind !== 'refresh' && !view.value?.frame) return
+  if (guidedLogin.value && !['refresh', 'verify_login'].includes(action.kind) && !view.value?.frame) return
   if (action.kind === 'login_mode') loginMode.value = action.mode
   clearTimeout(timer); clearTimeout(inputTimer)
   const last = actions.at(-1)
@@ -506,7 +514,7 @@ onBeforeUnmount(() => {
       <img v-if="resultFrame" class="publication-result-frame" :src="resultFrame.image" alt="提交后的原 BOSS 窗口只读画面" width="1280" height="800" />
     </section>
     <template v-else>
-      <p role="status" class="login-status">{{ execution ? executionLabels[execution.state] : inspectionLogin && waiting ? '平台会话已连接' : status }}</p>
+      <p role="status" class="login-status">{{ cliAuthorization ? view?.loginFeedback?.reason || status : execution ? executionLabels[execution.state] : inspectionLogin && waiting ? '平台会话已连接' : status }}</p>
       <p v-if="execution?.reason && execution.reason !== executionLabels[execution.state]" class="login-status">{{ execution.reason }}</p>
     </template>
     <p v-if="active" class="login-status" :class="{ 'error-note': remaining <= 60 }">{{ inspectionLogin ? '平台窗口' : '登录窗口' }}剩余 {{ remainingTime }}<span v-if="remaining <= 60">，即将到期</span></p>
@@ -521,9 +529,9 @@ onBeforeUnmount(() => {
       <img :src="view.frame.image" alt="BOSS 直聘账号登录画面" width="1280" height="800" draggable="false" :style="{ width: `${zoom}%` }"
         @pointerdown.prevent="pointerDown" @pointermove.prevent="pointerMove" @pointerup.prevent="pointerUp" @pointercancel="cancelGesture" @lostpointercapture="cancelGesture" />
     </div>
-    <div v-else-if="!execution?.snapshot && !outcomeState && (!guidedLogin || !view?.frame)" class="login-placeholder" :aria-busy="busy || !!requestedMode"><LoaderCircle v-if="busy || requestedMode" class="publication-spinner" :size="24" aria-hidden="true" /><p>{{ status }}</p></div>
+    <div v-else-if="!view?.cliLogin && !execution?.snapshot && !outcomeState && (!guidedLogin || !view?.frame)" class="login-placeholder" :aria-busy="busy || !!requestedMode"><LoaderCircle v-if="busy || requestedMode" class="publication-spinner" :size="24" aria-hidden="true" /><p>{{ status }}</p></div>
     <section v-if="execution?.snapshot" class="publication-snapshot" aria-label="平台发布内容核对">
-      <h4>{{ submissionAttempted ? '提交前核对内容（非发布回执）' : '平台实际内容' }}</h4>
+      <h4>{{ submissionAttempted ? '提交前核对内容（非发布回执）' : view?.cliLogin ? 'BOSS 待提交内容' : '平台实际内容' }}</h4>
       <dl><template v-for="(value, label) in execution.snapshot.identity" :key="label"><dt>{{ label }}</dt><dd>{{ value }}</dd></template>
         <template v-for="(value, label) in execution.snapshot.fields" :key="label"><dt>{{ label }}</dt><dd>{{ value || '未填写' }}</dd></template>
         <dt>电话交换助手</dt><dd>{{ { enabled: '已勾选', disabled: '未勾选', unavailable: '无可用权益，未开启' }[execution.snapshot.assistant] }}</dd></dl>
@@ -534,7 +542,7 @@ onBeforeUnmount(() => {
       <summary>平台画面</summary>
       <div class="login-screen-scroll"><img :src="view.frame.image" alt="平台填表后画面" width="1280" height="800" draggable="false" style="width: 100%" /></div>
     </details>
-    <div v-if="active" class="login-tools">
+    <div v-if="active && !view?.cliLogin" class="login-tools">
       <button type="button" class="login-icon" title="刷新" aria-label="刷新登录画面" :disabled="busy" @click="reloadPage"><RefreshCw :size="17" /></button>
     </div>
     <div v-if="waiting && showLoginScreen" class="login-tools">

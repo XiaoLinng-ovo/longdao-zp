@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs'
+import { lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { isAbsolute, extname } from 'node:path'
 
 type Environment = NodeJS.ProcessEnv
 const invalid = () => new Error('CHANNEL_LOGIN_CONFIGURATION_INVALID')
@@ -17,12 +18,17 @@ export function readSecret(env: Environment, name: string): string {
   try { return file ? readFileSync(file, 'utf8').trim() : inline ?? '' } catch { throw invalid() }
 }
 
+export function nativeEndpoint(value: string): URL {
+  if (!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/?$/.test(value)) throw invalid()
+  return desktopEndpoint(value)
+}
+
 export function readChannelLoginConfig(enabled: boolean, env: Environment = process.env) {
   const production = env.NODE_ENV === 'production'
   if (!enabled) return undefined
   const mode = env.CHANNEL_DESKTOP_TRANSPORT ?? (production ? 'remote' : 'docker')
-  if (!['docker', 'remote'].includes(mode) || (production && mode !== 'remote')) throw invalid()
-  const capacity = Number(env.CHANNEL_LOGIN_CAPACITY ?? '2')
+  if (!['docker', 'remote', 'native', 'boss-cli'].includes(mode) || (production && mode === 'docker')) throw invalid()
+  const capacity = mode === 'boss-cli' ? 1 : Number(env.CHANNEL_LOGIN_CAPACITY ?? '2')
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 8) throw invalid()
   const activeKeyId = env.CHANNEL_CREDENTIAL_KEY_ID ?? ''
   const encoded = readSecret(env, 'CHANNEL_CREDENTIAL_KEY_BASE64')
@@ -42,12 +48,24 @@ export function readChannelLoginConfig(enabled: boolean, env: Environment = proc
       if (key.length !== 32 || key.toString('base64') !== value) throw invalid()
     }
     if (!keys.has(activeKeyId) || keys.size > 16) throw invalid()
-    const endpoint = mode === 'remote' ? desktopEndpoint(env.CHANNEL_DESKTOP_ENDPOINT ?? '') : undefined
-    const token = mode === 'remote' ? readSecret(env, 'CHANNEL_DESKTOP_TOKEN') : ''
+    const endpoint = mode === 'native' ? nativeEndpoint(env.BOSS_LOCAL_API_ENDPOINT ?? '')
+      : mode === 'remote' ? desktopEndpoint(env.CHANNEL_DESKTOP_ENDPOINT ?? '') : undefined
+    const token = mode === 'native' ? readSecret(env, 'BOSS_LOCAL_API_TOKEN')
+      : mode === 'remote' ? readSecret(env, 'CHANNEL_DESKTOP_TOKEN') : ''
+    if (mode === 'native' && !/^[!-~]{32,}$/.test(token)) throw invalid()
     if (endpoint && (token.length < 32 || /[\s\x00-\x1f\x7f]/.test(token))) throw invalid()
     if (production && !env.ALLOWED_ORIGINS?.split(',').every(origin => {
       try { const url = new URL(origin.trim()); return url.protocol === 'https:' && url.origin === origin.trim() } catch { return false }
     })) throw invalid()
-    return { mode, capacity, activeKeyId, keys, endpoint, token }
+    let cli
+    if (mode === 'boss-cli') {
+      try {
+        const executable = env.BOSS_CLI_EXECUTABLE?.trim() ?? '', root = env.BOSS_CLI_DATA_ROOT?.trim() ?? ''
+        if (!isAbsolute(executable) || !isAbsolute(root) || (process.platform === 'win32' && extname(executable).toLowerCase() !== '.exe')
+          || !lstatSync(executable).isFile() || !lstatSync(root).isDirectory()) throw invalid()
+        cli = { executable: realpathSync(executable), root: realpathSync(root) }
+      } catch { throw invalid() }
+    }
+    return { mode, capacity, activeKeyId, keys, endpoint, token, cli }
   } catch (error) { for (const key of keys.values()) key.fill(0); throw error }
 }

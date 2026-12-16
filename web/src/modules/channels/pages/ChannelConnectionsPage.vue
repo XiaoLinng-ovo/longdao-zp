@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { LogIn, Pencil, Plus, Power, RefreshCw, Save, X } from '@lucide/vue'
+import { LogIn, Pencil, Plus, Power, RefreshCw, Save, Trash2, X } from '@lucide/vue'
 import type { BrowserChannelProvider, ChannelConnectionCapabilities, ChannelConnectionRecord } from '@smartrecruit-pro/contracts'
 import PageHeader from '../../../shared/components/PageHeader.vue'
 import ChannelLoginDialog from '../components/ChannelLoginDialog.vue'
 import { authSession } from '../../auth/session'
 import { describeApiFailure } from '../../../shared/utils/errorMessage'
 import { getWorkspaceContext } from '../../../shared/api/workspace-context'
-import { createPersonalConnection, getConnectionCapabilities, listPersonalConnections, renamePersonalConnection, setPersonalConnectionEnabled } from '../api'
+import { createPersonalConnection, deleteUnusedPersonalConnection, getConnectionCapabilities, listPersonalConnections, renamePersonalConnection, setPersonalConnectionEnabled } from '../api'
 
 const capabilities = ref<ChannelConnectionCapabilities | null>(null)
 const items = ref<ChannelConnectionRecord[]>([])
@@ -17,7 +17,7 @@ const saving = ref(false)
 const error = ref('')
 const notice = ref('')
 const dialog = ref<HTMLDialogElement>()
-const action = ref<'create' | 'rename' | 'disable' | 'enable' | null>(null)
+const action = ref<'create' | 'rename' | 'disable' | 'enable' | 'delete' | null>(null)
 const target = ref<ChannelConnectionRecord | null>(null)
 const label = ref('')
 const selectedProvider = ref<BrowserChannelProvider | ''>('')
@@ -32,7 +32,7 @@ function closeLogin(saved = false, verified = false) {
 }
 let generation = 0
 const scopeKey = () => JSON.stringify([authSession.sessionId, authSession.user?.id, authSession.user?.workspaceId, getWorkspaceContext().revision])
-const title = computed(() => ({ create: '添加渠道连接', rename: '修改连接备注', disable: '停用连接', enable: '重新启用连接' })[action.value ?? 'create'])
+const title = computed(() => ({ create: '添加渠道连接', rename: '修改连接备注', disable: '停用连接', enable: '重新启用连接', delete: '删除连接' })[action.value ?? 'create'])
 const needsLabel = computed(() => action.value === 'create' || action.value === 'rename')
 const canSubmit = computed(() => !saving.value && (!needsLabel.value || (label.value.trim().length > 0 && label.value.trim().length <= 80))
   && (action.value !== 'create' || (selectedProvider.value !== '' && availableProviders.value.includes(selectedProvider.value))))
@@ -40,6 +40,12 @@ const statuses: Record<ChannelConnectionRecord['status'], string> = {
   login_required: '待登录', session_saved: '资料已保存，登录待验证', ready_idle: '已登录', running: '连接占用中', needs_verification: '需在平台登录或验证', disabled: '已停用',
 }
 const providers = { boss: 'BOSS 直聘', liepin: '猎聘', '51job': '前程无忧' }
+function statusLabel(item: ChannelConnectionRecord) {
+  if (item.loginRecoveryRequired) return '旧会话待恢复'
+  if (capabilities.value?.bossCliLogin && item.provider === 'boss' && !item.bossCliBound
+    && item.status !== 'running' && item.status !== 'disabled') return '待绑定 BOSS'
+  return statuses[item.status]
+}
 
 function closeDialog() {
   if (saving.value) return
@@ -122,12 +128,13 @@ async function submit() {
   try {
     if (kind === 'create' && selectedProvider.value) await createPersonalConnection(label.value.trim(), selectedProvider.value)
     else if (current && kind === 'rename') await renamePersonalConnection(current.id, current.revision, label.value.trim())
+    else if (current && kind === 'delete') await deleteUnusedPersonalConnection(current.id, current.revision)
     else if (current) await setPersonalConnectionEnabled(current.id, current.revision, kind === 'enable')
     else throw new Error('Connection is missing')
     if (version !== generation || scope !== scopeKey()) return
     saving.value = false
     closeDialog()
-    notice.value = kind === 'create' ? '连接已创建，等待登录验证' : kind === 'rename' ? '备注已更新' : kind === 'disable' ? '连接已停用' : '连接已启用，需重新登录验证'
+    notice.value = kind === 'create' ? '连接已创建，等待登录验证' : kind === 'rename' ? '备注已更新' : kind === 'delete' ? '连接已删除' : kind === 'disable' ? '连接已停用' : '连接已启用，需重新登录验证'
     await reload()
   } catch (cause) {
     if (version === generation && scope === scopeKey()) dialogError.value = describeApiFailure(cause, '连接操作失败，请刷新后重试').message
@@ -166,19 +173,21 @@ onBeforeUnmount(() => { generation += 1; clearInterval(occupiedPoll) })
       <p v-if="!availableProviders.length" class="channel-availability" role="status">管理员尚未启用招聘渠道</p>
       <div class="channel-section-head"><h3>我的连接</h3><span>已加载 {{ items.length }} 个</span></div>
       <p v-if="!capabilities.loginEnabled" class="channel-availability">平台登录暂未开放 · 岗位发布与消息任务未启用</p>
-      <p v-if="items.some(item => item.status === 'running')" class="channel-availability" role="status">连接正在被登录窗口或其他任务占用，并不代表正在发布岗位。系统会自动刷新，释放后恢复操作。</p>
+      <p v-if="items.some(item => item.loginRecoveryRequired)" class="channel-availability" role="status">旧会话未确认关闭。请联系管理员核查并释放占用；刷新页面不会强制解锁。</p>
+      <p v-if="items.some(item => item.status === 'running' && !item.loginRecoveryRequired)" class="channel-availability" role="status">连接正在被登录窗口或其他任务占用，并不代表正在发布岗位。系统会自动刷新，释放后恢复操作。</p>
       <div class="channel-table-scroll">
         <table>
           <thead><tr><th scope="col">连接备注</th><th scope="col">招聘平台</th><th scope="col">登录状态</th><th scope="col">自动化</th><th scope="col">操作</th></tr></thead>
           <tbody>
             <tr v-for="item in items" :key="item.id">
               <td class="channel-label">{{ item.label }}</td><td>{{ providers[item.provider] }}</td>
-              <td><span class="channel-status" :class="`state-${item.status}`">{{ statuses[item.status] }}</span></td>
+              <td><span class="channel-status" :class="`state-${item.status}`">{{ statusLabel(item) }}</span></td>
               <td>{{ item.automationEnabled ? '已启用' : '未启用' }}</td>
               <td><div class="channel-row-actions">
                 <button v-if="capabilities.loginEnabled && item.provider === 'boss' && availableProviders.includes(item.provider)" class="btn btn-ghost icon-button" type="button" :title="`登录 ${item.label}`" :aria-label="`登录 ${item.label}`" :disabled="loading || saving || item.status === 'running' || item.status === 'disabled'" @click="loginTarget = { ...item }"><LogIn :size="15" /></button>
                 <button class="btn btn-ghost icon-button" type="button" :title="`修改 ${item.label} 的备注`" :aria-label="`修改 ${item.label} 的备注`" :disabled="loading || saving || item.status === 'running'" @click="openDialog('rename', item)"><Pencil :size="15" /></button>
                 <button class="btn btn-ghost icon-button" type="button" :title="`${item.status === 'disabled' ? '启用' : '停用'} ${item.label}`" :aria-label="`${item.status === 'disabled' ? '启用' : '停用'} ${item.label}`" :disabled="loading || saving || item.status === 'running' || (item.status === 'disabled' && !availableProviders.includes(item.provider))" @click="openDialog(item.status === 'disabled' ? 'enable' : 'disable', item)"><Power :size="15" /></button>
+                <button v-if="item.canDelete" class="btn btn-ghost icon-button" type="button" :title="`删除 ${item.label}`" :aria-label="`删除 ${item.label}`" :disabled="loading || saving" @click="openDialog('delete', item)"><Trash2 :size="15" /></button>
               </div></td>
             </tr>
             <tr v-if="!items.length"><td colspan="5" class="channel-empty">{{ loading ? '正在加载...' : error ? '连接暂不可用' : '暂无渠道连接' }}</td></tr>
@@ -203,9 +212,10 @@ onBeforeUnmount(() => { generation += 1; clearInterval(occupiedPoll) })
           <input id="channel-connection-label" v-model="label" maxlength="80" required autocomplete="off" :disabled="saving" autofocus />
         </template>
         <p v-else-if="action === 'disable'">确认停用“{{ target?.label }}”？连接将不再进入后续任务。此操作不会退出平台账号。</p>
+        <p v-else-if="action === 'delete'">确认删除未使用的连接“{{ target?.label }}”？此操作无法撤销。</p>
         <p v-else>确认重新启用“{{ target?.label }}”？需重新验证登录状态，自动化仍保持关闭。</p>
         <p v-if="dialogError" class="error-note" role="alert">{{ dialogError }}</p>
-        <footer><button class="btn btn-ghost" type="button" :disabled="saving" @click="closeDialog">取消</button><button class="btn btn-primary" type="submit" :disabled="!canSubmit"><Save v-if="needsLabel" :size="15" /><Power v-else :size="15" />{{ saving ? '提交中...' : needsLabel ? '保存' : '确认' }}</button></footer>
+        <footer><button class="btn btn-ghost" type="button" :disabled="saving" @click="closeDialog">取消</button><button class="btn btn-primary" type="submit" :disabled="!canSubmit"><Save v-if="needsLabel" :size="15" /><Trash2 v-else-if="action === 'delete'" :size="15" /><Power v-else :size="15" />{{ saving ? '提交中...' : needsLabel ? '保存' : action === 'delete' ? '确认删除' : '确认' }}</button></footer>
       </form>
     </dialog>
   </main>

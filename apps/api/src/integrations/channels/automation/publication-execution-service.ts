@@ -32,6 +32,7 @@ export class ChannelPublicationExecutionService {
     private readonly inspectionConnection?: (id: string) => Promise<ChannelConnectionRecord>) {}
   list(jobId: string) { return this.store.list(jobId) }
   get(jobId: string, id: string) { return this.store.get(jobId, id) }
+  get cli() { return this.login.cli === true }
   async inspect(jobId: string, id: string): Promise<ChannelPublicationInspection> {
     return (await this.inspectSession(jobId, id, false)).inspection
   }
@@ -51,8 +52,9 @@ export class ChannelPublicationExecutionService {
     let session: ChannelLoginView | undefined
     let handedOff = false
     try {
-      session = await this.login.start(binding, connection.revision)
-      const result = await this.login.publication(binding, session.sessionId, { kind: 'inspect', title })
+      session = this.cli ? await this.login.start(binding, connection.revision, undefined, 'inspection')
+        : await this.login.start(binding, connection.revision)
+      const result = await this.login.publication(binding, session.sessionId, { kind: 'inspect', title, publicationId: execution.id })
       const allowed = ['not_found', 'candidates_found', 'login_required', 'unavailable']
       if (!record(result) || !allowed.includes(String(result.state)) || !['failed', 'pending_review', 'published', 'unknown'].includes(String(result.conclusion)) || result.title !== title
         || typeof result.reason !== 'string' || result.reason.length > 1000 || !Array.isArray(result.evidence)
@@ -108,10 +110,13 @@ export class ChannelPublicationExecutionService {
     if (!draft || draft.revision !== input.expectedRevision || draft.sourceHash !== source.hash
       || draft.content.title !== source.title || channelPublicationMissingFields(draft.content).length) throw invalid()
     const republish = previous as ChannelPublicationRepublishConfirmation | undefined
-    const execution = await this.store.create(source.jobId, input.connectionId, draft.revision, source.hash, Number(input.connectionRevision), republish)
+    const execution = this.cli
+      ? await this.store.create(source.jobId, input.connectionId, draft.revision, source.hash, Number(input.connectionRevision), republish, true)
+      : await this.store.create(source.jobId, input.connectionId, draft.revision, source.hash, Number(input.connectionRevision), republish)
     let view: ChannelLoginView | undefined
     try {
-      view = await this.login.start(this.binding(execution), Number(input.connectionRevision), execution.sessionId ?? undefined)
+      view = this.cli ? await this.login.start(this.binding(execution), Number(input.connectionRevision), execution.sessionId ?? undefined, 'publication')
+        : await this.login.start(this.binding(execution), Number(input.connectionRevision), execution.sessionId ?? undefined)
       const saved = await this.store.transition(source.jobId, execution.id, execution.revision, ['opening'],
         { state: 'waiting_login', sessionId: view.sessionId })
       return { execution: saved, login: view }
@@ -141,7 +146,7 @@ export class ChannelPublicationExecutionService {
     if (channelPublicationMissingFields(draft.content).length) throw invalid()
     execution = await this.store.transition(source.jobId, id, revision, [...preparable], { state: 'waiting_login', reason: '正在填表，尚未提交' })
     let result: unknown
-    try { result = await this.login.publication(this.binding(execution), execution.sessionId!, { kind: 'prepare', content: draft.content }) }
+    try { result = await this.login.publication(this.binding(execution), execution.sessionId!, { kind: 'prepare', content: draft.content, publicationId: execution.id }) }
     catch (error) { return this.store.transition(source.jobId, id, execution.revision, ['waiting_login'],
       { state: 'needs_attention', reason: desktopError(error instanceof ChannelLoginError ? error.code : undefined).message + '；未执行最终发布' }) }
     if (!record(result)) throw unavailable()
@@ -149,8 +154,11 @@ export class ChannelPublicationExecutionService {
       { state: 'needs_attention', reason: typeof result.reason === 'string' ? result.reason.slice(0, 1000) : '请检查平台页面' })
     if (result.state !== 'awaiting_confirmation' || typeof result.digest !== 'string' || !/^[a-f0-9]{64}$/.test(result.digest)) throw unavailable()
     const snapshot = publicationSnapshot(result.snapshot)
+    const expires = typeof result.expiresAt === 'string' ? Date.parse(result.expiresAt) : NaN
+    if (this.cli && (!Number.isFinite(expires) || expires <= Date.now())) throw unavailable()
     return this.store.transition(source.jobId, id, execution.revision, ['waiting_login'],
-      { state: 'awaiting_confirmation', snapshot, confirmationDigest: result.digest })
+      { state: 'awaiting_confirmation', snapshot, confirmationDigest: result.digest,
+        ...(this.cli ? { confirmationExpiresAt: new Date(expires).toISOString() } : {}) })
   }
   async confirm(source: ChannelPublicationSource, id: string, revision: number, digest: string): Promise<ChannelPublicationExecution> {
     const started = performance.now()
@@ -175,7 +183,7 @@ export class ChannelPublicationExecutionService {
     let desktopReturned = false
     let unknownReason = '发布请求响应中断，无法确认平台是否接收；请查看原窗口，勿重复发布'
     try {
-      result = await this.login.publication(this.binding(execution), execution.sessionId!, { kind: 'submit', digest })
+      result = await this.login.publication(this.binding(execution), execution.sessionId!, { kind: 'submit', digest, publicationId: execution.id })
       desktopReturned = true
     } catch (error) {
       const code = error instanceof ChannelLoginError && confirmationErrorCodes.has(error.code) ? error.code : 'UNCLASSIFIED'
@@ -191,11 +199,15 @@ export class ChannelPublicationExecutionService {
               : '发布请求响应中断，无法确认平台是否接收；请查看原窗口，勿重复发布'
       result = { state: 'unknown', reason: unknownReason }
     }
-    const state = record(result) && ['submitted', 'pending_review', 'published', 'needs_attention'].includes(String(result.state))
+    const receipt = this.cli && record(result) && typeof result.bossReceiptJobId === 'string'
+      && /^[A-Za-z0-9_-]{1,160}$/u.test(result.bossReceiptJobId) ? result.bossReceiptJobId : undefined
+    const state = record(result) && (this.cli ? ['submitted', 'needs_attention'] : ['submitted', 'pending_review', 'published', 'needs_attention']).includes(String(result.state))
+      && (!this.cli || result.state !== 'submitted' || receipt)
       ? result.state as 'submitted' | 'pending_review' | 'published' | 'needs_attention' : 'unknown'
     if (desktopReturned) trace('desktop_result', state)
     try {
       const saved = await this.store.transition(source.jobId, id, execution.revision, ['submitting'], { state,
+        ...(state === 'submitted' && receipt ? { bossReceiptJobId: receipt } : {}),
         reason: record(result) && typeof result.reason === 'string'
           ? result.reason.slice(0, 1000) : '请核对平台结果' })
       trace('result_saved', state)

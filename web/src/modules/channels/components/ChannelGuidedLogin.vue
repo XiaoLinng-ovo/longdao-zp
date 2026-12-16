@@ -63,7 +63,7 @@ onBeforeUnmount(() => { clearInterval(timer); phone.value = ''; code.value = '' 
         <div class="login-actions"><button type="submit" class="btn btn-primary" :disabled="!/^[0-9]{6}$/.test(code)"><LogIn :size="16" />确认并登录</button><button type="button" class="btn" :disabled="remaining > 0" @click="requestCode"><Send :size="16" />{{ remaining ? remaining + ' 秒后重发' : '重新发送验证码' }}</button></div>
       </form>
       <div v-if="mode === 'qr' && stage === 'qr_ready'" class="login-actions"><button type="button" class="btn btn-primary" @click="emit('verify')"><QrCode :size="18" />已扫码，确认登录</button></div>
-      <button v-else-if="stage === 'authenticated'" type="button" class="btn btn-primary" @click="emit('verify')"><LogIn :size="16" />已有登录会话，核验并保存</button>
+      <button v-else-if="stage === 'authenticated' || view.state === 'verification_pending'" type="button" class="btn btn-primary" @click="emit('verify')"><LogIn :size="16" />核验并保存登录</button>
       <button v-else-if="hasFrame && (view.loginFeedback?.state === 'verifying' || view.loginFeedback?.state === 'needs_attention' || (mode === 'sms' && view.smsFeedback?.state === 'login_clicked'))" type="button" class="btn" @click="emit('verify')"><LogIn :size="16" />继续核验登录</button>
       <p v-if="hasFrame && view.loginFeedback?.state === 'needs_attention'" role="status">平台画面可能已登录，但本系统尚未确认登录结果。无需因核验失败而退出平台账号。</p>
       <p v-else-if="mode === 'qr' && !view.loginFeedback && stage !== 'qr_ready' && stage !== 'authenticated'" role="status">尚未取得二维码确认结果。</p>

@@ -1,7 +1,52 @@
-import { existsSync, mkdirSync, openSync, closeSync } from 'node:fs'
+import { existsSync, mkdirSync, openSync, closeSync, readFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { createConnection } from 'node:net'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+
+export async function ensureNativeBoss(root, release, env) {
+  const configured = env.BOSS_LOCAL_API_ENDPOINT ?? ''
+  if (process.platform !== 'win32' || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/?$/.test(configured)) throw new Error('BOSS_NATIVE_LOOPBACK_REQUIRED')
+  const url = new URL(configured), port = Number(url.port || 80)
+  const inline = env.BOSS_LOCAL_API_TOKEN?.trim(), file = env.BOSS_LOCAL_API_TOKEN_FILE?.trim()
+  if ((inline && file) || (file && !isAbsolute(file))) throw new Error('BOSS_NATIVE_TOKEN_INVALID')
+  const token = file ? readFileSync(file, 'utf8').trim() : inline
+  const capacity = Number(env.CHANNEL_LOGIN_CAPACITY ?? '2')
+  if (!/^[!-~]{32,}$/.test(token ?? '') || !Number.isInteger(capacity) || capacity < 1 || capacity > 8) throw new Error('BOSS_NATIVE_CONFIGURATION_INVALID')
+  const ready = async () => {
+    try {
+      const response = await fetch(new URL('/v1/health', url), { redirect: 'error', signal: AbortSignal.timeout(1200), headers: { authorization: 'Bearer ' + token } })
+      const result = response.ok ? await response.json() : null
+      return result?.service === 'smartrecruit-boss-native' && result.state === 'ready' && result.protocol === 1
+        && result.publicationProtocol === 1 && result.release === (release === root ? 'source' : release.split(/[\\/]/u).at(-1))
+    } catch { return false }
+  }
+  if (await ready()) return { ready: true, started: false }
+  if (await occupied(port)) throw new Error('BOSS_NATIVE_PORT_OCCUPIED_OR_RELEASE_MISMATCH')
+  const python = env.BOSS_NATIVE_PYTHON?.trim() || join(root, 'apps/boss-service/.venv/Scripts/python.exe')
+  const cwd = join(release, 'apps/boss-service')
+  if (!isAbsolute(python) || !existsSync(python) || !existsSync(join(cwd, 'boss_service/platform_api.py'))) throw new Error('BOSS_NATIVE_ARTIFACT_OR_PYTHON_MISSING')
+  const logs = resolve(env.RUNTIME_HOME || join(root, 'logs/runtime'), 'logs')
+  mkdirSync(logs, { recursive: true })
+  const fd = openSync(join(logs, 'boss-native.log'), 'a')
+  let failed = false
+  try {
+    const serviceEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
+      /^(PATH|SYSTEMROOT|WINDIR|TEMP|TMP|COMSPEC|APPDATA|LOCALAPPDATA|USERPROFILE|HOME|PATHEXT|SYSTEMDRIVE|PROGRAMFILES(?:\(X86\))?|PLAYWRIGHT_BROWSERS_PATH)$/iu.test(key)))
+    const child = spawn(python, ['-m', 'boss_service.local_api', '--platform-only', '--port', String(port), '--capacity', String(capacity)], {
+      cwd, detached: true, windowsHide: true, stdio: ['ignore', fd, fd], env: { ...serviceEnv,
+        BOSS_LOCAL_API_TOKEN: token, BOSS_NATIVE_RELEASE: release === root ? 'source' : release.split(/[\\/]/u).at(-1), PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
+    })
+    child.once('error', () => { failed = true })
+    child.once('exit', () => { failed = true })
+    child.unref()
+    for (let i = 0; i < 40 && !failed; i++) {
+      if (await ready()) return { ready: true, started: true }
+      await delay(300)
+    }
+    throw new Error('BOSS_NATIVE_NOT_READY')
+  } finally { closeSync(fd) }
+}
 
 function localEndpoint(value, path) {
   try {

@@ -6,7 +6,7 @@ from typing import Any, Protocol
 
 Permitted = Callable[[], bool]
 LOGIN_URL = "https://www.zhipin.com/web/user/?ka=header-login"
-RECRUITER_URL = "https://www.zhipin.com/web/boss/recommend"
+RECRUITER_URL = "https://www.zhipin.com/web/user/?intent=1"
 
 
 class SurfaceChanged(Exception):

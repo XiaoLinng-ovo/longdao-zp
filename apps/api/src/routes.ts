@@ -27,7 +27,10 @@ import { NormalizedRecruitingRepository, RepositoryNotFoundError } from './recru
 import { AdminService, AdminConflictError, AdminNotFoundError, AdminValidationError, type AiPromptSkillTarget } from './admin/service.js';
 import { ChannelSettingsValidationError } from './integrations/channels/settings.js';
 import type { ChannelProvider } from './integrations/channels/types.js';
-import { ChannelFoundationStore } from './integrations/channels/automation/foundation-store.js';
+import { ChannelConnectionConflictError, ChannelConnectionNotFoundError, ChannelFoundationStore } from './integrations/channels/automation/foundation-store.js';
+import { runBossWorkbench } from './integrations/channels/automation/boss-workbench.js';
+import { ChannelJobBindingStore } from './integrations/channels/automation/job-binding-store.js';
+import { ChannelLoginError } from './integrations/channels/automation/login-store.js';
 import { ChannelPublicationStore } from './integrations/channels/automation/publication-store.js';
 import { handleChannelPublicationRequest } from './integrations/channels/automation/publication-routes.js';
 import { ChannelPublicationExecutionStore } from './integrations/channels/automation/publication-execution-store.js';
@@ -2044,18 +2047,44 @@ const routeMiddleware: Middleware = async (context, next) => {
     if (jobMatch) {
       const id = jobMatch[1]!; const suffix = jobMatch[2] ?? '';
       const job = await recruiting.getJob(id); assertDepartmentScope(auth, job.departmentId);
+      if (suffix === 'boss-workbench') {
+        requireRole(auth, JOB_WRITE_ROLES);
+        if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 POST');
+        if (!channelLogin?.cli || !await channelManagementEnabled() || !(await adminService.getChannelSettings()).boss.enabled)
+          throw new HttpError(403, 'BOSS_WORKBENCH_DISABLED', 'BOSS CLI 招聘工作台未启用');
+        context.res.setHeader('cache-control', 'private, no-store');
+        const body = await readJson(context);
+        if (body.action === 'import-online' || body.action === 'import-attachment') requireRole(auth, CANDIDATE_WRITE_ROLES);
+        if (['online', 'offline', 'reply', 'request', 'accept'].includes(String(body.action)) && !await channelPublicationEnabled())
+          throw new HttpError(403, 'BOSS_WORKBENCH_WRITE_DISABLED', '管理员尚未开启 BOSS 外部操作权限');
+        const organizationId = auth.user.workspaceId!, ownerUserId = auth.user.id;
+        try {
+          const connection = await new ChannelFoundationStore(pool, organizationId, ownerUserId).getBossCliConnection();
+          const scope = { organizationId, ownerUserId, connectionId: connection.id, provider: 'boss' as const };
+          const result = await runResumeImportAction(() => runBossWorkbench({ scope, revision: connection.revision,
+            jobId: job.id, body, login: channelLogin, bindings: new ChannelJobBindingStore(pool, scope),
+            imports: () => resumeImportsFor(recruiting, organizationId) }));
+          sendSuccess(context, result); return;
+        } catch (error) {
+          if (error instanceof ChannelLoginError) throw new HttpError(error.status, error.code, error.message);
+          if (error instanceof ChannelConnectionNotFoundError) throw new HttpError(409, 'BOSS_CLI_LOGIN_REQUIRED', '请先在招聘渠道登录并绑定 BOSS 招聘账号');
+          if (error instanceof ChannelConnectionConflictError) throw new HttpError(409, error.code, 'BOSS 账号正在执行其他任务或连接状态已变更');
+          throw error;
+        }
+      }
       if (suffix === 'channel-publications' || suffix === 'channel-publications/submit'
         || /^channel-publications\/executions(?:\/[a-f0-9-]{36}(?:\/(?:prepare|confirm|close|inspect|inspect-platform))?)?$/.test(suffix)) {
         requireRole(auth, JOB_WRITE_ROLES);
         if ((suffix.endsWith('/inspect') || suffix.endsWith('/inspect-platform')) && !(await adminService.getChannelSettings()).boss.enabled)
           throw new HttpError(403, 'CHANNEL_PROVIDER_DISABLED', '管理员已停用该招聘渠道');
+        const publicationHistory = new ChannelPublicationExecutionStore(pool, auth.user.workspaceId!, auth.user.id);
         await handleChannelPublicationRequest(context, job,
           (organizationId, ownerUserId) => new ChannelPublicationStore(pool, organizationId, ownerUserId),
           await channelManagementEnabled(), await channelPublicationEnabled() && channelLogin
             ? new ChannelPublicationExecutionService({ organizationId: auth.user.workspaceId!, ownerUserId: auth.user.id, provider: 'boss' },
-              new ChannelPublicationExecutionStore(pool, auth.user.workspaceId!, auth.user.id),
+              publicationHistory,
               new ChannelPublicationStore(pool, auth.user.workspaceId!, auth.user.id), channelLogin,
-              id => new ChannelFoundationStore(pool, auth.user.workspaceId!, auth.user.id).getConnection(id)) : undefined);
+              id => new ChannelFoundationStore(pool, auth.user.workspaceId!, auth.user.id).getConnection(id)) : undefined, publicationHistory, channelLogin?.cli === true);
         return;
       }
       if (!suffix && method === 'GET') { setVersionEtag(context, job.version); sendSuccess(context, job); return; }

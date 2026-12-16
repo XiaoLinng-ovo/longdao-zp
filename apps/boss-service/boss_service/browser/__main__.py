@@ -2,9 +2,10 @@
 import argparse
 import json
 
-from ..protocol import AgentError
+from ..protocol import AgentError, uuid_string
 from .account_profile import PROFILE_NAME, account_key, account_lock, worker_state
 from .account_store import AccountStore
+from .native_login import open_native_login
 from .windows_runner import WindowsPlaywrightRunner
 from .workbench import account_browser, _report, serve
 
@@ -34,12 +35,20 @@ def accounts(args):
 
 
 def run(args):
+    if args.command == 'publication':
+        record = AccountStore().publication(account_key(args.account), uuid_string(args.publication_id))
+        if record is None:
+            raise AgentError('BOSS_PUBLICATION_NOT_FOUND')
+        print(json.dumps(record, ensure_ascii=False, indent=2), flush=True)
+        return
     if args.command == 'accounts':
         print(json.dumps(accounts(args), ensure_ascii=False, indent=2), flush=True)
         return
-    if args.command in ('workbench', 'login'):
-        serve(args.account, recover=args.recover, open_login=args.command == 'login',
-              recruiter_entry=getattr(args, 'recruiter_entry', True))
+    if args.command in ('login', 'native-login'):
+        open_native_login(args.account, recruiter_entry=args.recruiter_entry)
+        return
+    if args.command == 'workbench':
+        serve(args.account, recover=args.recover)
         return
     with account_browser(AccountStore(), args.account, recover=args.recover) as workbench:
         runner = workbench.runner
@@ -51,6 +60,8 @@ def run(args):
             workbench.command(f'bind {args.recruiter}|{args.company}')
             argument = args.draft if args.command == 'prepare' else args.title
             result = workbench.job(args.command, argument)
+            if result.get('state') == 'awaiting_confirmation':
+                result = {'state': 'prepared_only', 'snapshot': result['snapshot']}
             feedback = json.dumps(result, ensure_ascii=False, indent=2)
     print(feedback, flush=True)
 
@@ -65,11 +76,14 @@ def main():
             command.add_argument('--account', required=True)
         if action == 'add':
             command.add_argument('--label', help='本地显示名，不填写手机号或凭证')
-    for name in ('workbench', 'login', 'verify', 'prepare', 'inspect'):
+    for name in ('workbench', 'login', 'native-login', 'verify', 'prepare', 'inspect'):
         command = commands.add_parser(name)
-        command.add_argument('--account', default='default', help='本机账号环境标识，小写字母/数字/连字符/下划线')
-        command.add_argument('--recover', action='store_true', help='进程已退出后，显式重新打开异常中断的账号环境')
-        if name == 'login':
+        native = name in ('login', 'native-login')
+        command.add_argument('--account', required=native, default=None if native else 'default',
+                             help='本机账号环境标识，小写字母/数字/连字符/下划线')
+        if name != 'native-login':
+            command.add_argument('--recover', action='store_true', help='兼容旧命令；已确认进程退出后默认重开原环境')
+        if native:
             entry = command.add_mutually_exclusive_group()
             entry.add_argument('--recruiter-entry', action='store_true', help='打开 BOSS 招聘端入口（默认）')
             entry.add_argument('--general-entry', action='store_false', dest='recruiter_entry',
@@ -79,6 +93,9 @@ def main():
             command.add_argument('--recruiter', required=True)
             command.add_argument('--company', required=True)
             command.add_argument('draft' if name == 'prepare' else 'title')
+    publication = commands.add_parser('publication', help='查询已写入本机的发布结果，不打开浏览器')
+    publication.add_argument('--account', required=True)
+    publication.add_argument('publication_id')
     try:
         run(parser.parse_args())
     except (AgentError, OSError, ValueError) as error:

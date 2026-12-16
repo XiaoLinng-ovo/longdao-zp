@@ -74,7 +74,7 @@ it('requires an explicit confirmation and blocks duplicate clicks while awaiting
   expect(api.actPublicationExecution.mock.calls.filter(call => call[2] === 'confirm')).toHaveLength(1)
   expect(button('确认真实发布').disabled).toBe(true)
   resolve({ ...prepared(), state: 'submitted', revision: 6, confirmationDigest: null }); await flush()
-  expect(root.textContent).toContain('平台提示发布成功')
+  expect(root.textContent).toContain('BOSS 已接收提交')
   expect(root.textContent).not.toContain('确认真实发布')
 })
 it('expires confirmation locally and offers a new preparation instead of a stale publish', async () => {
@@ -182,7 +182,7 @@ it('does not start another platform inspection if releasing the old desktop fail
   expect(api.actPublicationExecution.mock.calls).toEqual([['job', task, 'close']])
 })
 it.each([
-  ['submitted', '平台提示发布成功', '职位是否对外展示'],
+  ['submitted', 'BOSS 已接收提交', '职位是否对外展示'],
   ['pending_review', '平台审核中', '尚不能视为已对外发布'],
   ['published', '平台已发布', '平台已确认职位发布'],
 ] as const)('displays a distinct %s receipt without treating the old snapshot as the result', async (state, title, detail) => {

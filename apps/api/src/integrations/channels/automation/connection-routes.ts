@@ -2,13 +2,13 @@ import { parseChannelLoginAction, type BrowserChannelProvider, type ChannelConne
 import { readJson } from '../../../body.js'
 import { HttpError, type RequestContext } from '../../../http.js'
 import { sendSuccess } from '../../../response.js'
-import { ChannelConnectionConflictError, ChannelConnectionNotFoundError, type ChannelFoundationStore } from './foundation-store.js'
+import { ChannelConnectionConflictError, ChannelConnectionHasHistoryError, ChannelConnectionNotFoundError, type ChannelFoundationStore } from './foundation-store.js'
 import { ChannelScopeError, normalizeChannelScope } from './scope.js'
 import { ChannelLoginError } from './login-store.js'
 import type { ChannelLoginService } from './login-service.js'
 
 export type PersonalConnectionStore = Pick<ChannelFoundationStore,
-  'createConnection' | 'getConnection' | 'listConnectionPage' | 'updateConnection'>
+  'createConnection' | 'getConnection' | 'listConnectionPage' | 'updateConnection' | 'deleteUnusedConnection'>
 const prefix = '/api/v1/channel-connections'
 const invalid = () => new HttpError(400, 'CHANNEL_CONNECTION_INPUT_INVALID', '连接参数无效，请检查后重试')
 
@@ -26,7 +26,8 @@ function revision(value: unknown): number {
 function publicConnection(record: ChannelConnectionRecord): ChannelConnectionRecord {
   return { id: record.id, organizationId: record.organizationId, ownerUserId: record.ownerUserId,
     provider: record.provider, label: record.label, status: record.status,
-    automationEnabled: record.automationEnabled, revision: record.revision }
+    automationEnabled: record.automationEnabled, revision: record.revision, ...(record.bossCliBound ? { bossCliBound: true as const } : {}),
+    ...(record.canDelete ? { canDelete: true } : {}), ...(record.loginRecoveryRequired ? { loginRecoveryRequired: true } : {}) }
 }
 
 // Called only inside the application's protected, CSRF-checked route branch.
@@ -42,6 +43,7 @@ export async function handleChannelConnectionRequest(context: RequestContext,
   context.res.setHeader('cache-control', 'private, no-store')
   if (path === `${prefix}/capabilities` && method === 'GET') {
     const capabilities: ChannelConnectionCapabilities = { managementEnabled: enabled, loginEnabled: enabled && allowedProviders.includes('boss') && !!login,
+      ...(enabled && allowedProviders.includes('boss') && login?.cli ? { bossCliLogin: true } : {}),
       publishingEnabled: enabled && allowedProviders.includes('boss') && !!login?.publication && publicationEnabled, messagingEnabled: false, providers: enabled ? [...allowedProviders] : [] }
     sendSuccess(context, capabilities)
     return
@@ -87,7 +89,8 @@ export async function handleChannelConnectionRequest(context: RequestContext,
         const after = params.get('after')
         if (after !== null) normalizeChannelScope({ organizationId: auth.user.workspaceId, ownerUserId: auth.user.id,
           provider: 'boss', connectionId: after })
-        const result = await store.listConnectionPage(limit, after ?? undefined)
+        const result = login?.cli ? await store.listConnectionPage(limit, after ?? undefined, true)
+          : await store.listConnectionPage(limit, after ?? undefined)
         sendSuccess(context, { items: result.items.map(publicConnection), nextCursor: result.nextCursor })
         return
       }
@@ -96,12 +99,14 @@ export async function handleChannelConnectionRequest(context: RequestContext,
         exactKeys(body, ['provider', 'label'])
         if (typeof body.provider !== 'string' || !['boss', 'liepin', '51job'].includes(body.provider)) throw invalid()
         if (!allowedProviders.includes(body.provider as BrowserChannelProvider)) throw new HttpError(403, 'CHANNEL_PROVIDER_DISABLED', '管理员尚未启用该招聘渠道')
-        sendSuccess(context, publicConnection(await store.createConnection(body.provider as BrowserChannelProvider, label(body.label))), 201)
+        const provider = body.provider as BrowserChannelProvider, title = label(body.label)
+        const connection = login?.cli && provider === 'boss' ? await store.createConnection(provider, title, true) : await store.createConnection(provider, title)
+        sendSuccess(context, publicConnection(connection), connection.bossCliBound ? 200 : 201)
         return
       }
       throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 GET 和 POST')
     }
-    const match = path.match(/^\/api\/v1\/channel-connections\/([^/]+)(?:\/(disable|enable))?$/)
+    const match = path.match(/^\/api\/v1\/channel-connections\/([^/]+)(?:\/(disable|enable|delete))?$/)
     if (!match) throw new HttpError(404, 'CHANNEL_ROUTE_NOT_FOUND', '渠道接口不存在')
     const id = normalizeChannelScope({ organizationId: auth.user.workspaceId, ownerUserId: auth.user.id,
       provider: 'boss', connectionId: match[1]! }).connectionId
@@ -113,6 +118,11 @@ export async function handleChannelConnectionRequest(context: RequestContext,
     if ((!action && method === 'PATCH') || (action && method === 'POST')) {
       const body = await readJson(context)
       exactKeys(body, action ? ['expectedRevision'] : ['expectedRevision', 'label'])
+      if (action === 'delete') {
+        await store.deleteUnusedConnection(id, revision(body.expectedRevision))
+        sendSuccess(context, { deleted: true })
+        return
+      }
       if (action === 'enable' && !allowedProviders.includes((await store.getConnection(id)).provider)) {
         throw new HttpError(403, 'CHANNEL_PROVIDER_DISABLED', '管理员已停用该招聘渠道')
       }
@@ -126,6 +136,7 @@ export async function handleChannelConnectionRequest(context: RequestContext,
     if (error instanceof ChannelScopeError) throw invalid()
     if (error instanceof ChannelConnectionNotFoundError) throw new HttpError(404, error.code, '连接不存在或无权访问')
     if (error instanceof ChannelConnectionConflictError) throw new HttpError(409, error.code, '连接已变更或正在执行任务，请刷新后重试')
+    if (error instanceof ChannelConnectionHasHistoryError) throw new HttpError(409, error.code, '该连接已有授权或业务记录，不能删除；可以停用以保留历史')
     throw error
   }
 }

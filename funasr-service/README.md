@@ -17,6 +17,8 @@ FUNASR_BATCH_SIZE_S=30
 
 流式识别仍使用 GPU；离线识别、VAD、标点和 CAM++ 在 CPU 上运行，保留原模型和说话人能力，代价是离线识别可能更慢。未配置单独设备时仍沿用 `FUNASR_DEVICE`（默认 `cuda`）；无 CUDA 时回落到 CPU。
 
+默认模型优先读取仓库根目录 `model/funasr/` 下的完整快照：`paraformer-zh`、`paraformer-zh-streaming`、`fsmn-vad`、`ct-punc`、`campplus`。每个目录须包含 `configuration.json`、权重和随模型分发的配套文件。没有对应目录时沿用原 ModelScope 模型标识，显式配置的自定义名称或路径保持不变。模型目录不提交到 Git，也不会打包进根目录的 Docker 构建上下文。
+
 `/health` 显示两个模型的实际设备、加载状态和错误。`/ready` 仅在离线和流式模型均成功加载后返回 200，否则返回 503；不要仅凭 `/health` 的 HTTP 200 判断转录已就绪。内存不足不会再触发去掉说话人模型后的重复加载。
 
 验证（在本目录执行）：
