@@ -17,7 +17,7 @@ watch(title, (value) => { document.title = `${value} | 招聘管理` }, { immedi
   <div class="app-shell">
     <SidebarNav />
     <div class="app-main">
-      <TopBar :title="title" :crumb="crumb" />
+      <TopBar :title="title" :crumb="crumb" :show-compute-recharge="route.name === 'dashboard'" />
       <BackgroundInterviewUploads />
       <main class="page-content">
         <TrialQuotaBanner v-if="authSession.user?.workspaceId" />
