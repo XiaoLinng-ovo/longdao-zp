@@ -30,7 +30,7 @@
 必须先把两个项目的代码一并更新，按项目的数据库发布流程应用 `0132_channel_boss_cli.sql`。使用目标 Windows 桌面用户启动 API；API 与操作者应共享同一个交互式桌面。本轮的本地授权不适用于共享远程站点或无人值守 Windows 服务。只在可信本机试点，限制监听和访问范围，不经公网代理暴露授权入口。
 
 ```powershell
-# 在 boss直聘/boss-agent-cli 内将本次源码安装到其现有虚拟环境
+# 在 boss-agent-cli 内将本次源码安装到其现有虚拟环境
 uv pip install --no-deps --reinstall . --python .venv\Scripts\python.exe
 ```
 
@@ -38,7 +38,7 @@ uv pip install --no-deps --reinstall . --python .venv\Scripts\python.exe
 
 ```dotenv
 CHANNEL_DESKTOP_TRANSPORT=boss-cli
-BOSS_CLI_EXECUTABLE=D:/work/智能招聘平台/boss直聘/boss-agent-cli/.venv/Scripts/boss.exe
+BOSS_CLI_EXECUTABLE=D:/work/智能招聘平台/boss-agent-cli/.venv/Scripts/boss.exe
 BOSS_CLI_DATA_ROOT=D:/private/boss-cli-accounts
 ```
 
@@ -71,4 +71,4 @@ BOSS_CLI_DATA_ROOT=D:/private/boss-cli-accounts
 3. 由操作者明确批准一次 CLI 实写，核对回执、外部 ID、审核状态和岗位绑定，再逐项验收旧登录体验、上下线、投递、沟通和授权附件导入。结果不明时冻结，不反向切回旧写入重试。
 4. 通过上述验收后，移除主站旧 BOSS 专用 FastAPI/桌面执行器、Broker、相关 Compose、启动配置和无用代码。确认停用旧端口和镜像后，实际发布制品仍能直接调用 CLI，旧历史仍可读取；其他招聘渠道不受影响。
 
-代码参考：[主站现有发布服务](../apps/api/src/integrations/channels/automation/publication-execution-service.ts)、[发布路由](../apps/api/src/integrations/channels/automation/publication-routes.ts)、[岗位绑定](../db/migrations/0124_channel_job_bindings.sql)。CLI 实现在 `boss直聘/boss-agent-cli/src/boss_agent_cli/commands/recruiter/` 与 `services/job_publication.py`。
+代码参考：[主站现有发布服务](../apps/api/src/integrations/channels/automation/publication-execution-service.ts)、[发布路由](../apps/api/src/integrations/channels/automation/publication-routes.ts)、[岗位绑定](../db/migrations/0124_channel_job_bindings.sql)。CLI 实现在 `boss-agent-cli/src/boss_agent_cli/commands/recruiter/` 与 `services/job_publication.py`。
