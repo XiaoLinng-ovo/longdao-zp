@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readChannelLoginConfig, desktopEndpoint } from './login-config.js'
@@ -20,6 +20,21 @@ test('local and public deployments use the same explicit login switch; legacy pi
   assert.equal(readChannelLoginConfig(true, production)?.mode, 'remote')
   assert.equal(readChannelLoginConfig(true, { ...production, CHANNEL_LOGIN_ENABLED: undefined, CHANNEL_BROWSER_LOGIN_PILOT: 'on' })?.mode, 'remote')
 })
+test('configured BOSS CLI paths select boss-cli automatically unless transport is explicit', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'channel-cli-config-'))
+  try {
+    const executable = join(directory, process.platform === 'win32' ? 'boss.exe' : 'boss'), dataRoot = join(directory, 'data')
+    writeFileSync(executable, '')
+    mkdirSync(dataRoot)
+    const config = readChannelLoginConfig(true, { ...local, BOSS_CLI_EXECUTABLE: executable, BOSS_CLI_DATA_ROOT: dataRoot })!
+    assert.equal(config.mode, 'boss-cli')
+    assert.equal(config.capacity, 1)
+    assert.equal(config.cli?.root, realpathSync(dataRoot))
+    assert.equal(readChannelLoginConfig(true, { ...local, CHANNEL_DESKTOP_TRANSPORT: 'docker',
+      BOSS_CLI_EXECUTABLE: executable, BOSS_CLI_DATA_ROOT: dataRoot })?.mode, 'docker')
+  } finally { rmSync(directory, { recursive: true, force: true }) }
+})
+
 test('native transport requires a bearer-authenticated loopback BOSS service in every environment', () => {
   const config = readChannelLoginConfig(true, { ...local, CHANNEL_DESKTOP_TRANSPORT: 'native',
     BOSS_LOCAL_API_ENDPOINT: 'http://127.0.0.1:8410', BOSS_LOCAL_API_TOKEN: 'n'.repeat(48) })!

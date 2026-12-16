@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { lstatSync, mkdirSync, realpathSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs'
 import { lstat, mkdtemp, readFile, rmdir, unlink } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -133,12 +133,62 @@ function snapshotOf(raw: Json, content: Json, identity: Identity, warnings: unkn
 }
 
 export function bossCliLoginChild(options: BossCliOptions, start: BossCliStart = startBossCli): LoginChild {
-  let dir: string | undefined, accountRef: string | undefined, expectedKey: string | undefined
+  let dir: string | undefined, rootDir: string | undefined, accountRef: string | undefined, expectedKey: string | undefined
+  let stagingDir: string | undefined
   let identity: Identity | undefined, running = false, abandoned = false, stopped = false
   let loginState: 'idle' | 'ready' | 'failed' = 'idle'
   let loginReason = '请在本机打开的 BOSS 窗口扫码或使用手机号登录'
   let prepared: { id: string; digest: string; expires: number } | undefined
   let inFlight: BossCliRun | undefined
+
+  function safeChildDirectory(root: string, path: string): string {
+    const resolved = resolve(path)
+    if (dirname(resolved) !== root) throw unavailable()
+    if (!existsSync(resolved)) return resolved
+    const info = lstatSync(resolved)
+    if (!info.isDirectory() || info.isSymbolicLink() || realpathSync(resolved) !== resolved) throw unavailable()
+    return resolved
+  }
+  function removeLoginStaging(path: string | undefined) {
+    if (!path || !rootDir || dirname(resolve(path)) !== rootDir || !path.startsWith(join(rootDir, '.boss-login-'))) return
+    try {
+      const info = lstatSync(path)
+      if (info.isDirectory() && !info.isSymbolicLink()) rmSync(path, { recursive: true, force: true })
+    } catch { /* A stale private staging directory is safer than deleting an unexpected path. */ }
+  }
+  function openLoginStaging() {
+    if (!rootDir || !accountRef) throw unavailable()
+    const staging = mkdtempSync(join(rootDir, '.boss-login-'))
+    const checked = safeChildDirectory(rootDir, staging)
+    if (!checked.startsWith(join(rootDir, '.boss-login-'))) throw unavailable()
+    stagingDir = checked
+    dir = checked
+  }
+  function commitLoginStaging(): boolean {
+    if (!stagingDir) return false
+    if (!rootDir || !accountRef || !existsSync(stagingDir)) throw unavailable()
+    const staging = safeChildDirectory(rootDir, stagingDir)
+    const canonical = safeChildDirectory(rootDir, join(rootDir, accountRef))
+    const backup = join(rootDir, '.boss-backup-' + randomUUID())
+    let movedOld = false
+    if (existsSync(canonical)) {
+      renameSync(canonical, backup)
+      movedOld = true
+    }
+    try {
+      renameSync(staging, canonical)
+    } catch (error) {
+      if (movedOld && !existsSync(canonical)) renameSync(backup, canonical)
+      throw error
+    }
+    if (movedOld) {
+      const previous = safeChildDirectory(rootDir, backup)
+      rmSync(previous, { recursive: true, force: true })
+    }
+    dir = canonical
+    stagingDir = undefined
+    return true
+  }
 
   async function run(args: readonly string[], command: string, input?: Json): Promise<Json> {
     if (!dir || abandoned || stopped || inFlight) throw unavailable()
@@ -162,6 +212,9 @@ export function bossCliLoginChild(options: BossCliOptions, start: BossCliStart =
         catch (error) { if (!(error instanceof ChannelLoginError) || !['BOSS_CLI_LOGIN_REQUIRED', 'BOSS_CLI_ACCOUNT_MISMATCH'].includes(error.code)) throw error }
       }
       if (!identity && !stopped && !abandoned) {
+        // A new BOSS login is staged outside the active account directory. Only a verified
+        // identity can replace it, so an accidental login to another account cannot poison it.
+        openLoginStaging()
         await run(['login', '--isolated-browser', '--timeout', '180'], 'login')
         if (!stopped && !abandoned) identity = await verify()
       }
@@ -178,6 +231,11 @@ export function bossCliLoginChild(options: BossCliOptions, start: BossCliStart =
         // A timed-out child may still be alive; do not release the database claim.
         if (running || inFlight) { stopped = true; return { closed: false } }
         stopped = true
+        if (stagingDir) {
+          if (identity) commitLoginStaging()
+          else removeLoginStaging(stagingDir)
+          stagingDir = undefined
+        }
         return { closed: true, ...(data.capture && identity ? { accountRef, bindingKey: identity.key } : {}) }
       }
       if (abandoned || stopped) throw unavailable()
@@ -190,8 +248,8 @@ export function bossCliLoginChild(options: BossCliOptions, start: BossCliStart =
           if (typeof data.bindingKey !== 'string' || !digestPattern.test(data.bindingKey)) throw unavailable()
           expectedKey = data.bindingKey
         }
-        const root = realpathSync(options.root)
-        const candidate = join(root, accountRef)
+        rootDir = realpathSync(options.root)
+        const candidate = safeChildDirectory(rootDir, join(rootDir, accountRef))
         mkdirSync(candidate, { recursive: true, mode: 0o700 })
         const folder = lstatSync(candidate)
         if (!folder.isDirectory() || folder.isSymbolicLink() || realpathSync(candidate) !== candidate) throw unavailable()

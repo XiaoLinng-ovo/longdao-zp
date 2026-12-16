@@ -28,6 +28,25 @@ const pageNum = (value: unknown) => {
 }
 const paging = (data: Json, page: number) => ({ page, hasMore: page === 200 ? false : (obj(data.cliPagination).hasMore ?? null) })
 const secure = (value: unknown) => typeof value === 'string' && value.length <= 2048 && /^[!-~]+$/u.test(value) && !value.startsWith('-') && value !== '[REDACTED]' ? value : undefined
+const optionValue = (value: unknown, max = 512, allowEmpty = false) => {
+  const str = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value
+  return typeof str === 'string' && str.length <= max && (allowEmpty || str.length > 0) && !/[\x00-\x1f\x7f]/u.test(str) ? str : undefined
+}
+const cliOption = (flag: string, value: string) => [`${flag}=${value}`]
+const jobDetailView = (data: Json) => {
+  const job = Object.keys(obj(data.job)).length ? obj(data.job) : data
+  return {
+    id: jobKey(data) ?? jobKey(job) ?? '',
+    title: first(job, 'jobName', 'positionName', 'title', 'name') || first(data, 'jobName', 'positionName', 'title', 'name'),
+    status: first(job, 'jobStatusDesc', 'statusDesc', 'status') || first(data, 'jobStatusDesc', 'statusDesc'),
+    city: first(job, 'cityName', 'city', 'workArea') || first(data, 'cityName', 'city'),
+    salary: first(job, 'salaryDesc', 'salary') || first(data, 'salaryDesc', 'salary'),
+    experience: first(job, 'experienceName', 'experienceDesc', 'experience') || first(data, 'experienceName', 'experience'),
+    education: first(job, 'degreeName', 'degree') || first(data, 'degreeName', 'degree'),
+    description: text(job.postDescription, 8000) || text(job.description, 8000) || text(job.jobDescription, 8000)
+      || text(data.postDescription, 8000) || text(data.description, 8000),
+  }
+}
 const mime = { pdf: 'application/pdf', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }
 const filterPolicy = { version: 1, experience: { kind: 'any' }, minimumEducation: null } as const
 
@@ -72,9 +91,9 @@ export async function runBossWorkbench(input: { scope: ChannelConnectionScope; r
   imports: () => Pick<ResumeImportService, 'findBossBatch' | 'importBossFile'> }) {
   const { scope, jobId, revision, body, login, bindings } = input
   const action = body.action
-  if (typeof action !== 'string' || !['mapped', 'jobs', 'bind', 'unbind', 'online', 'offline', 'list', 'resume', 'import-online',
-    'messages', 'reply', 'request', 'accept', 'import-attachment'].includes(action)) throw invalid()
-  if (['bind', 'unbind', 'online', 'offline', 'import-online', 'reply', 'request', 'accept', 'import-attachment'].includes(action)
+  if (typeof action !== 'string' || !['mapped', 'jobs', 'detail', 'bind', 'unbind', 'online', 'offline', 'list', 'resume', 'import-online',
+    'greet', 'collect', 'location', 'exchange', 'messages', 'reply', 'request', 'accept', 'import-attachment'].includes(action)) throw invalid()
+  if (['bind', 'unbind', 'online', 'offline', 'import-online', 'greet', 'collect', 'location', 'exchange', 'reply', 'request', 'accept', 'import-attachment'].includes(action)
     && body.confirmed !== true) throw invalid()
   if (action === 'mapped') return { jobIds: await bindings.listForJob(jobId) }
   const page = pageNum(body.page)
@@ -94,7 +113,7 @@ export async function runBossWorkbench(input: { scope: ChannelConnectionScope; r
       ...(kind === 'chat' ? ['--summary-limit', '0'] : [])], `hr.${kind}`)
     return { data, records: rows(data, kind === 'applications' || kind === 'chat' ? ['friendList', 'result', 'list', 'items'] : ['geekList', 'result', 'list', 'items']) }
   }
-  const mapped = action !== 'jobs' && action !== 'bind'
+  const mapped = action !== 'jobs' && action !== 'detail' && action !== 'bind'
   const assertMapped = async () => {
     try { if ((await bindings.resolve(job!)).jobId !== jobId) throw missing() }
     catch (error) { if (error instanceof ChannelJobBindingError) throw missing(); throw error }
@@ -102,6 +121,10 @@ export async function runBossWorkbench(input: { scope: ChannelConnectionScope; r
   if (mapped) await assertMapped()
   const result = await login.withBossCli(scope, revision, async run => {
     if (mapped) await assertMapped()
+    if (action === 'detail') {
+      const data = await run(['hr', 'jobs', 'detail', job!], 'hr.jobs.detail')
+      return { detail: jobDetailView(data) }
+    }
     if (action === 'jobs' || action === 'bind' || action === 'online' || action === 'offline') {
       const data = await run(['hr', 'jobs', 'list', '--page', String(page)], 'hr.jobs.list')
       const items = rows(data, ['jobList', 'items', 'list', 'data'])
@@ -138,6 +161,30 @@ export async function runBossWorkbench(input: { scope: ChannelConnectionScope; r
     const matches = records.filter(row => rowKey(row) === subject)
     if (matches.length !== 1) throw missing()
     const row = matches[0]!
+    if (action === 'greet' || action === 'collect') {
+      if (source !== 'recommendations' || isConversation) throw invalid()
+      const geek = geekKey(row), security = secure(row.securityId)
+      if (!geek || !security) throw new HttpError(409, 'BOSS_CANDIDATE_ACTION_UNAVAILABLE', 'BOSS 未返回该推荐候选人的操作凭据')
+      if (action === 'collect') {
+        const receipt = await run(['hr', 'collect', ...cliOption('--geek-id', geek), ...cliOption('--security-id', security), '--yes'], 'hr.collect')
+        if (receipt.collected !== true || external(receipt.geek_id) !== geek)
+          throw new HttpError(503, 'BOSS_CLI_RESULT_UNKNOWN', '未收到匹配的收藏回执，请在 BOSS 核对，勿重复操作')
+        return { done: true }
+      }
+      const message = text(body.message, 1000)
+      if (!message || message.length !== String(body.message).trim().length || /[\x00-\x08\x0b\x0c\x0e-\x1f]/u.test(message)) throw invalid()
+      const expectId = optionValue(row.expectId)
+      const lid = row.lid == null ? '' : optionValue(row.lid, 512, true)
+      const suid = row.suid == null ? '' : optionValue(row.suid, 512, true)
+      if (!expectId || lid === undefined || suid === undefined) throw new HttpError(409, 'BOSS_GREET_UNAVAILABLE', 'BOSS 未返回该候选人的开聊参数')
+      const receipt = await run(['hr', 'greet',
+        ...cliOption('--geek-id', geek), ...cliOption('--job-id', job!), ...cliOption('--expect-id', expectId),
+        ...cliOption('--lid', lid), ...cliOption('--security-id', security), ...(suid ? cliOption('--suid', suid) : []),
+        ...cliOption('--message', message), '--yes'], 'hr.greet')
+      if (receipt.sent !== true || external(receipt.geek_id) !== geek || external(receipt.job_id) !== job)
+        throw new HttpError(503, 'BOSS_CLI_RESULT_UNKNOWN', '未收到匹配的首次招呼回执，请在 BOSS 核对，勿重复发送')
+      return { done: true }
+    }
     if (action === 'resume' || action === 'import-online') {
       const geek = geekKey(row), security = secure(row.securityId)
       if (!isConversation && (!geek || !security)) throw new HttpError(409, 'BOSS_ONLINE_RESUME_UNAVAILABLE', 'BOSS 未提供该候选人的在线简历凭据')
@@ -158,6 +205,21 @@ export async function runBossWorkbench(input: { scope: ChannelConnectionScope; r
         messages: rows(history, ['messages', 'items', 'list']).map(item => bossMessage(item, subject)) }
     }
     if (body.confirmed !== true) throw invalid()
+    if (action === 'location') {
+      const receipt = await run(['hr', 'location', subject, '--yes'], 'hr.location')
+      if (receipt.sent !== true || numericBossId(receipt.friend_id) !== subject)
+        throw new HttpError(503, 'BOSS_CLI_RESULT_UNKNOWN', '未收到匹配的工作地点发送回执，请在 BOSS 核对，勿重复发送')
+      return { done: true }
+    }
+    if (action === 'exchange') {
+      const exchangeType = body.exchangeType === 'wechat' ? 'wechat' : body.exchangeType === 'phone' ? 'phone' : undefined
+      if (!exchangeType) throw invalid()
+      const receipt = await run(['hr', 'resume', '--exchange', '--friend-id', subject, '--type', exchangeType], 'hr.resume.exchange')
+      const returnedFriend = numericBossId(receipt.friendId) ?? numericBossId(receipt.friend_id)
+      if (returnedFriend !== subject || (receipt.confirmation !== 'history_observed' && receipt.message !== '联系方式交换请求已发送'))
+        throw new HttpError(503, 'BOSS_CLI_RESULT_UNKNOWN', '未收到匹配的联系方式交换回执，请在 BOSS 核对，勿重复发送')
+      return { done: true }
+    }
     if (action === 'reply') {
       const message = text(body.message, 1000)
       if (!message || message.length !== String(body.message).trim().length || /[\x00-\x08\x0b\x0c\x0e-\x1f]/u.test(message)) throw invalid()
@@ -167,14 +229,16 @@ export async function runBossWorkbench(input: { scope: ChannelConnectionScope; r
     }
     if (action === 'request') {
       const receipt = await run(['hr', 'request-resume', subject], 'hr.request-resume')
-      if (receipt.requested !== true) throw new HttpError(503, 'BOSS_CLI_RESULT_UNKNOWN', '未收到索要简历回执，请在会话核对，勿重复发送')
+      if (receipt.requested !== true || numericBossId(receipt.friend_id) !== subject)
+        throw new HttpError(503, 'BOSS_CLI_RESULT_UNKNOWN', '未收到匹配的索要简历回执，请在会话核对，勿重复发送')
       return { done: true }
     }
     const messageId = numericBossId(body.messageId)
     if (!messageId) throw invalid()
     if (action === 'accept') {
       const receipt = await run(['hr', 'accept-resume', subject, '--message-id', messageId, '--yes'], 'hr.accept-resume')
-      if (receipt.accepted !== true) throw new HttpError(503, 'BOSS_CLI_RESULT_UNKNOWN', '未收到接受简历回执，请在会话核对，勿重复操作')
+      if (receipt.accepted !== true || numericBossId(receipt.friend_id) !== subject || numericBossId(receipt.message_id) !== messageId)
+        throw new HttpError(503, 'BOSS_CLI_RESULT_UNKNOWN', '未收到匹配的接受简历回执，请在会话核对，勿重复操作')
       return { done: true }
     }
     if (action !== 'import-attachment') throw invalid()

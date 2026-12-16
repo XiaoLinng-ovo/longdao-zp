@@ -106,12 +106,23 @@ export async function handleChannelConnectionRequest(context: RequestContext,
       }
       throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 GET 和 POST')
     }
-    const match = path.match(/^\/api\/v1\/channel-connections\/([^/]+)(?:\/(disable|enable|delete))?$/)
+    const match = path.match(/^\/api\/v1\/channel-connections\/([^/]+)(?:\/(disable|enable|delete|recover))?$/)
     if (!match) throw new HttpError(404, 'CHANNEL_ROUTE_NOT_FOUND', '渠道接口不存在')
     const id = normalizeChannelScope({ organizationId: auth.user.workspaceId, ownerUserId: auth.user.id,
       provider: 'boss', connectionId: match[1]! }).connectionId
     const action = match[2]
     if (!action && method === 'GET') {
+      sendSuccess(context, publicConnection(await store.getConnection(id)))
+      return
+    }
+    if (action === 'recover') {
+      if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 POST')
+      if (!login?.recover) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_RECOVERY_UNSUPPORTED', '当前执行模式不支持恢复旧会话')
+      const body = await readJson(context)
+      exactKeys(body, ['expectedRevision', 'confirmed'])
+      if (body.confirmed !== true) throw invalid()
+      await store.getConnection(id)
+      await login.recover({ organizationId: auth.user.workspaceId, ownerUserId: auth.user.id, provider: 'boss', connectionId: id }, revision(body.expectedRevision))
       sendSuccess(context, publicConnection(await store.getConnection(id)))
       return
     }

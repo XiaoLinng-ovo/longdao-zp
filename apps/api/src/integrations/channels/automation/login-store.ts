@@ -19,6 +19,7 @@ export interface ChannelLoginStore {
   checkpoint(scope: ChannelConnectionScope, sessionId: string, runtimeId: string, previousRevision: number, envelope: ChannelCredentialEnvelope): Promise<void>
   finish(scope: ChannelConnectionScope, sessionId: string, runtimeId: string, envelope: ChannelCredentialEnvelope | null, loginVerified?: boolean, bindingKey?: string): Promise<void>
   recovery(scope: ChannelConnectionScope, sessionId: string, runtimeId: string): Promise<void>
+  recoverStale?(scope: ChannelConnectionScope, expectedRevision: number, runtimeId: string): Promise<void>
 }
 const availableMember = `EXISTS(SELECT 1 FROM public.organization_members m
  JOIN public.users u ON u.id=m.user_id
@@ -159,6 +160,54 @@ export class PostgresChannelLoginStore implements ChannelLoginStore {
       throw error
     }
     finally { client.release() }
+  }
+
+  async recoverStale(input: ChannelConnectionScope, expectedRevision: number, runtimeId: string): Promise<void> {
+    const scope = normalizeChannelScope(input), schema = organizationSchemaName(scope.organizationId)
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1 || typeof runtimeId !== 'string' || !runtimeId) {
+      throw new ChannelLoginError(400, 'CHANNEL_LOGIN_INPUT_INVALID', '恢复参数无效')
+    }
+    const client = await this.pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query('SELECT pg_advisory_xact_lock(782336,1)')
+      const connection = await client.query<{ status: string; revision: number }>(
+        `SELECT status,revision FROM ${schema}.channel_browser_connections
+         WHERE organization_id=$1 AND owner_user_id=$2 AND id=$3 AND provider=$4 AND ${availableMember} FOR UPDATE`,
+        [scope.organizationId, scope.ownerUserId, scope.connectionId, scope.provider])
+      const current = connection.rows[0]
+      if (!current) throw new ChannelConnectionNotFoundError()
+      if (current.revision !== expectedRevision || current.status !== 'running') throw new ChannelConnectionConflictError()
+      const claim = await client.query<{ slot: number; runtimeId: string; state: string; expired: boolean }>(
+        `SELECT slot,runtime_id AS "runtimeId",state,expires_at<=clock_timestamp() AS expired
+         FROM public.channel_login_runtime_claims
+         WHERE organization_id=$1 AND owner_user_id=$2 AND connection_id=$3 FOR UPDATE`,
+        [scope.organizationId, scope.ownerUserId, scope.connectionId])
+      const active = claim.rows[0]
+      if (active && !active.expired && (active.state === 'active' || active.runtimeId === runtimeId)) {
+        // Another runtime may still own a live BOSS child or browser, and this runtime
+        // must not force-release a claim it created itself. Only a recovery claim left by
+        // a previous runtime or an expired lease can be released here.
+        throw new ChannelLoginError(409, 'CHANNEL_LOGIN_RECOVERY_NOT_ELIGIBLE', '当前登录会话仍可能在运行，暂不能强制释放')
+      }
+      if (active) {
+        await client.query(`DELETE FROM public.channel_login_runtime_claims
+         WHERE organization_id=$1 AND owner_user_id=$2 AND connection_id=$3 AND slot=$4`,
+        [scope.organizationId, scope.ownerUserId, scope.connectionId, active.slot])
+      }
+      const updated = await client.query(`UPDATE ${schema}.channel_browser_connections SET
+       status=CASE WHEN credential_envelope IS NULL THEN 'login_required'
+        WHEN last_verified_at IS NOT NULL THEN 'ready_idle' ELSE 'needs_verification' END,
+       automation_enabled=false,revision=revision+1,updated_at=clock_timestamp()
+       WHERE organization_id=$1 AND owner_user_id=$2 AND id=$3 AND provider=$4 AND revision=$5 AND status='running'
+       AND ${availableMember} RETURNING id`,
+      [scope.organizationId, scope.ownerUserId, scope.connectionId, scope.provider, expectedRevision])
+      if (!updated.rows[0]) throw new ChannelConnectionConflictError()
+      await client.query('COMMIT')
+    } catch (error) {
+      await client.query('ROLLBACK')
+      throw error
+    } finally { client.release() }
   }
 
   async recovery(input: ChannelConnectionScope, sessionId: string, runtimeId: string): Promise<void> {

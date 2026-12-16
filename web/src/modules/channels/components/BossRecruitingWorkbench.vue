@@ -5,18 +5,20 @@ import { apiClient } from '../../../shared/api'
 import { describeApiFailure } from '../../../shared/utils/errorMessage'
 
 interface Job { id: string; title: string; status: string; city: string; salary: string }
+interface JobDetail { id: string; title: string; status: string; city: string; salary: string; experience: string; education: string; description: string }
 interface Person { id: string; name: string; title: string; education: string; experience: string; hasOnlineResume: boolean; conversation: boolean }
 interface Message { id?: string; text: string; incoming: boolean; attachment: boolean; request: boolean; time: number | null }
 interface WorkbenchResult { jobIds?: string[]; page?: number; hasMore?: boolean | null; items?: unknown[]; resume?: string; done?: boolean;
-  messages?: Message[]; nextMessageId?: string | null; batchId?: string }
+  detail?: JobDetail; messages?: Message[]; nextMessageId?: string | null; batchId?: string }
 
 const props = defineProps<{ jobId: string; externalWrites: boolean }>()
 const emit = defineEmits<{ used: []; busy: [busy: boolean] }>()
 const busy = ref(false), error = ref(''), notice = ref(''), accountRequired = ref(false)
 const mapped = ref<string[]>([]), jobs = ref<Job[]>([]), activeJob = ref(''), jobPage = ref(1), moreJobs = ref<boolean | null>(false)
+const jobDetail = ref<JobDetail | null>(null)
 const source = ref<'applications' | 'chat' | 'recommendations' | 'candidates'>('applications'), keyword = ref(''), search = ref('')
 const people = ref<Person[]>([]), person = ref<Person>(), page = ref(1), more = ref<boolean | null>(false), queried = ref(false)
-const view = ref<'messages' | 'resume'>(), messages = ref<Message[]>([]), before = ref<string | null>(null), resume = ref(''), reply = ref('')
+const view = ref<'messages' | 'resume'>(), messages = ref<Message[]>([]), before = ref<string | null>(null), resume = ref(''), reply = ref(''), greetText = ref('')
 const batches = ref<Record<string, string>>({})
 let disposed = false
 onBeforeUnmount(() => { disposed = true; emit('busy', false) })
@@ -45,11 +47,15 @@ onMounted(async () => {
 async function loadJobs(next = 1) {
   const data = await call('jobs', { page: next })
   if (!data) return
-  jobs.value = (data.items ?? []) as Job[]; jobPage.value = next; moreJobs.value = data.hasMore ?? null
+  jobs.value = (data.items ?? []) as Job[]; jobPage.value = next; moreJobs.value = data.hasMore ?? null; jobDetail.value = null
+}
+async function showJobDetail(job: Job) {
+  const data = await call('detail', { externalJobId: job.id })
+  if (data?.detail) jobDetail.value = data.detail
 }
 function clearDetails() { person.value = undefined; view.value = undefined; messages.value = []; before.value = null; resume.value = ''; reply.value = ''; batches.value = {} }
 function resetPeople() { people.value = []; queried.value = false; page.value = 1; more.value = false; search.value = ''; clearDetails() }
-function selectJob(id: string) { activeJob.value = id; resetPeople() }
+function selectJob(id: string) { activeJob.value = id; greetText.value = ''; resetPeople() }
 async function unbind() {
   const title = jobs.value.find(job => job.id === activeJob.value)?.title || activeJob.value
   if (!window.confirm(`解除「${title}」与当前岗位的关联？已导入的简历和申请会保留。`)) return
@@ -103,6 +109,29 @@ async function importResume(messageId?: string) {
   const data = await call(messageId ? 'import-attachment' : 'import-online', { ...target(), confirmed: true, ...(messageId ? { messageId } : {}) })
   if (data?.batchId) { batches.value[messageId ?? 'online'] = data.batchId; notice.value = '已进入简历导入批次' }
 }
+async function greetCandidate(row: Person) {
+  if (!greetText.value.trim()) return
+  if (!window.confirm(`确认向 BOSS 候选人「${row.name || row.id}」发送首次招呼？`)) return
+  const result = await call('greet', { externalJobId: activeJob.value, source: 'recommendations', page: page.value, subject: row.id, message: greetText.value, confirmed: true })
+  if (!result?.done) return
+  greetText.value = ''; notice.value = '首次招呼已发送。'
+}
+async function collectCandidate(row: Person) {
+  if (!window.confirm(`确认收藏 BOSS 推荐候选人「${row.name || row.id}」？`)) return
+  const result = await call('collect', { externalJobId: activeJob.value, source: 'recommendations', page: page.value, subject: row.id, confirmed: true })
+  if (result?.done) notice.value = '候选人已收藏。'
+}
+async function sendLocation() {
+  if (!window.confirm(`确认向 BOSS 候选人「${person.value?.name || '当前候选人'}」发送当前岗位的工作地点？`)) return
+  const result = await call('location', { ...target(), confirmed: true })
+  if (result?.done) notice.value = '工作地点已发送。'
+}
+async function exchangeContact(exchangeType: 'phone' | 'wechat') {
+  const label = exchangeType === 'phone' ? '手机号' : '微信'
+  if (!window.confirm(`确认向 BOSS 候选人「${person.value?.name || '当前候选人'}」请求交换${label}？`)) return
+  const result = await call('exchange', { ...target(), exchangeType, confirmed: true })
+  if (result?.done) notice.value = `已发送交换${label}请求。`
+}
 const timeLabel = (time: number | null) => time && time > 0 && time < 8.64e15 ? new Date(time).toLocaleString('zh-CN') : ''
 </script>
 
@@ -121,6 +150,7 @@ const timeLabel = (time: number | null) => time && time > 0 && time < 8.64e15 ? 
         <li v-for="job in jobs" :key="job.id">
           <div><strong>{{ job.title || job.id }}</strong><small>{{ [job.status, job.city, job.salary].filter(Boolean).join(' · ') }}</small></div>
           <div class="boss-actions">
+            <button class="btn btn-ghost" type="button" :disabled="busy" @click="showJobDetail(job)"><FileText :size="15" />详情</button>
             <button v-if="!mapped.includes(job.id)" class="btn btn-ghost" type="button" :disabled="busy" @click="bind(job)"><Link2 :size="15" />关联</button>
             <template v-else>
               <button class="btn btn-ghost" type="button" :disabled="busy || activeJob === job.id" @click="selectJob(job.id)">{{ activeJob === job.id ? '当前职位' : '查看候选人' }}</button>
@@ -135,6 +165,11 @@ const timeLabel = (time: number | null) => time && time > 0 && time < 8.64e15 ? 
         <span>第 {{ jobPage }} 页</span>
         <button class="btn btn-ghost boss-icon" type="button" aria-label="下一页职位" :disabled="busy || moreJobs === false || !jobs.length" @click="loadJobs(jobPage + 1)"><ChevronRight :size="16" /></button>
       </div>
+      <section v-if="jobDetail" class="boss-detail" aria-label="BOSS 职位详情">
+        <h3>BOSS 职位详情</h3>
+        <p><strong>{{ jobDetail.title || jobDetail.id }}</strong> {{ [jobDetail.status, jobDetail.city, jobDetail.salary, jobDetail.experience, jobDetail.education].filter(Boolean).join(' · ') }}</p>
+        <div class="boss-resume">{{ jobDetail.description || '暂无职位描述' }}</div>
+      </section>
     </div>
     <p v-if="!mapped.length && !busy && !error && !jobs.length">暂无已关联的 BOSS 职位。</p>
     <template v-if="activeJob">
@@ -147,6 +182,7 @@ const timeLabel = (time: number | null) => time && time > 0 && time < 8.64e15 ? 
           <option value="applications">投递与沟通</option><option value="chat">沟通列表</option><option value="recommendations">职位推荐</option><option value="candidates">候选人搜索</option>
         </select></label>
         <input v-if="source === 'candidates'" v-model="keyword" maxlength="100" aria-label="候选人关键词" placeholder="候选人关键词" :disabled="busy" />
+        <input v-if="source === 'recommendations' && externalWrites" v-model="greetText" maxlength="1000" aria-label="首次招呼内容" placeholder="首次招呼内容" :disabled="busy" />
         <button class="btn btn-ghost" type="submit" :disabled="busy || (source === 'candidates' && !keyword.trim())"><Search :size="16" />查询</button>
       </form>
       <p v-if="queried && !people.length && !busy">BOSS 本页未返回候选人。</p>
@@ -156,6 +192,8 @@ const timeLabel = (time: number | null) => time && time > 0 && time < 8.64e15 ? 
             <li v-for="row in people" :key="row.id" :class="{ 'boss-selected': person?.id === row.id }">
               <div><strong>{{ row.name || '未提供姓名' }}</strong><small>{{ [row.title, row.education, row.experience].filter(Boolean).join(' · ') }}</small></div>
               <div class="boss-actions">
+                <button v-if="source === 'recommendations' && externalWrites" class="btn btn-ghost" type="button" :disabled="busy || !greetText.trim()" @click="greetCandidate(row)"><Send :size="15" />打招呼</button>
+                <button v-if="source === 'recommendations' && externalWrites" class="btn btn-ghost" type="button" :disabled="busy" @click="collectCandidate(row)"><Link2 :size="15" />收藏</button>
                 <button v-if="row.conversation" class="btn btn-ghost" type="button" :disabled="busy" @click="openDetails(row, 'messages')"><MessageSquare :size="15" />会话</button>
                 <button v-if="row.hasOnlineResume || row.conversation" class="btn btn-ghost" type="button" :disabled="busy" @click="openDetails(row, 'resume')"><FileText :size="15" />在线简历</button>
               </div>
@@ -178,6 +216,9 @@ const timeLabel = (time: number | null) => time && time > 0 && time < 8.64e15 ? 
             <div class="boss-actions">
               <button class="btn btn-ghost" type="button" :disabled="busy" @click="readMessages()"><RefreshCw :size="15" />刷新消息</button>
               <button v-if="externalWrites" class="btn btn-ghost" type="button" :disabled="busy" @click="externalAction('request')"><Mail :size="15" />索要附件</button>
+              <button v-if="externalWrites" class="btn btn-ghost" type="button" :disabled="busy" @click="sendLocation()"><Mail :size="15" />发送地点</button>
+              <button v-if="externalWrites" class="btn btn-ghost" type="button" :disabled="busy" @click="exchangeContact('phone')"><Link2 :size="15" />换手机号</button>
+              <button v-if="externalWrites" class="btn btn-ghost" type="button" :disabled="busy" @click="exchangeContact('wechat')"><Link2 :size="15" />换微信</button>
               <button v-if="before" class="btn btn-ghost" type="button" :disabled="busy" @click="readMessages(true)">更早消息</button>
             </div>
             <p v-if="!messages.length && !busy">暂无消息。</p>

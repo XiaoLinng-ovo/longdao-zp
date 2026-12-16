@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
+import { readdirSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,22 +17,32 @@ const result = () => ({ state: 'awaiting_confirmation', publicationId: id, diges
   snapshot: { ...draft, lowSalary: 10, highSalary: 20, salaryMonth: 13, salaryUnit: 'K/月', positionCategory: '软件研发',
     addressLabel: '深圳总部', hasRelationIdJson: true, phoneAssistantStatus: 0 } })
 
-async function fixture(t: TestContext, respond: (command: string, input?: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>) {
+async function waitFor(check: () => boolean | Promise<boolean>) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (await check()) return
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  throw new Error('fixture wait timed out')
+}
+
+async function fixture(t: TestContext, respond: (command: string, input: Record<string, unknown> | undefined, dir: string) => Record<string, unknown> | Promise<Record<string, unknown>>) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'boss-cli-test-')))
+  const canonical = join(root, accountRef)
   t.after(() => rm(root, { recursive: true, force: true }))
-  const calls: string[] = []
+  const calls: string[] = [], dirs: string[] = []
   const start: BossCliStart = (_, dir, args, command, input) => {
-    calls.push(command)
-    assert.equal(dir, join(root, accountRef))
+    calls.push(command); dirs.push(dir)
+    assert.ok(dir === canonical || dir.startsWith(join(root, '.boss-login-')), 'CLI must only receive its scoped account directory or a private login staging directory')
     if (command === 'login') assert.deepEqual(args, ['login', '--isolated-browser', '--timeout', '180'])
-    const result = Promise.resolve().then(() => respond(command, input))
+    const result = Promise.resolve().then(() => respond(command, input, dir))
     return { result, exited: result.then(() => {}, () => {}) }
   }
   const child = bossCliLoginChild({ root, executable: 'not-invoked' }, start)
   const init = (purpose: string, bound = true) => child.request('init', { binding: scope, purpose, accountRef: bound ? accountRef : null, bindingKey })
   const prepare = () => child.request('publication', { command: { kind: 'prepare', publicationId: id, content: draft } })
   const submit = () => child.request('publication', { command: { kind: 'submit', publicationId: id, digest } })
-  return { child, calls, init, prepare, submit }
+  const workbench = (args: readonly string[], operation: string) => child.request('publication', { command: { kind: 'workbench', args, operation } })
+  return { child, calls, dirs, root, canonical, init, prepare, submit, workbench }
 }
 
 test('isolated local login captures only an online-verified recruiter binding', async t => {
@@ -41,6 +52,105 @@ test('isolated local login captures only an online-verified recruiter binding', 
   assert.equal((await f.child.request('view') as { loginVerified: boolean }).loginVerified, true)
   assert.deepEqual(await f.child.request('stop', { capture: true }), { closed: true, accountRef, bindingKey })
   assert.deepEqual(f.calls, ['login', 'hr.whoami'])
+})
+
+test('different enterprise, platform user, connection and provider scopes always map to distinct CLI directories', () => {
+  const variants = [scope,
+    { ...scope, organizationId: randomUUID(), connectionId: randomUUID() },
+    { ...scope, ownerUserId: randomUUID(), connectionId: randomUUID() },
+    { ...scope, connectionId: randomUUID() },
+    { ...scope, provider: 'liepin' as const, connectionId: randomUUID() }]
+  const refs = variants.map(bossCliAccountRef)
+  assert.equal(new Set(refs).size, variants.length)
+  for (const ref of refs) assert.match(ref, /^connection-[a-f0-9]{64}$/u)
+})
+
+test('initial BOSS login is staged and only the verified directory is published', async t => {
+  const f = await fixture(t, (command, _input, dir) => {
+    if (command === 'login') { writeFileSync(join(dir, 'session.txt'), 'verified'); return {} }
+    return whoami
+  })
+  await f.init('login', false)
+  await waitFor(async () => (await f.child.request('view') as { loginVerified: boolean }).loginVerified)
+  assert.ok(f.dirs[0]!.startsWith(join(f.root, '.boss-login-')))
+  assert.equal(existsSync(join(f.canonical, 'session.txt')), false)
+  assert.deepEqual(await f.child.request('stop', { capture: true }), { closed: true, accountRef, bindingKey })
+  assert.equal(readFileSync(join(f.canonical, 'session.txt'), 'utf8'), 'verified')
+  assert.deepEqual(readdirSync(f.root), [accountRef])
+})
+
+test('reauthentication into another BOSS account discards the staging directory and preserves the active account', async t => {
+  const other = { ...whoami, binding: { ...whoami.binding, recruiterId: 'recruiter2' } }
+  const f = await fixture(t, (command, _input, dir) => command === 'login'
+    ? (writeFileSync(join(dir, 'session.txt'), 'other-account'), {}) : other)
+  mkdirSync(f.canonical, { recursive: true })
+  writeFileSync(join(f.canonical, 'session.txt'), 'original-account')
+  await f.init('login', true)
+  await waitFor(async () => (await f.child.request('view') as { loginFeedback?: { state: string } }).loginFeedback?.state === 'needs_attention')
+  assert.ok(f.dirs[0] === f.canonical)
+  assert.ok(f.dirs.slice(1).every(dir => dir.startsWith(join(f.root, '.boss-login-'))))
+  const stopped = await f.child.request('stop', { capture: true }) as { closed: boolean; bindingKey?: string }
+  assert.equal(stopped.closed, true)
+  assert.equal(stopped.bindingKey, undefined)
+  assert.equal(readFileSync(join(f.canonical, 'session.txt'), 'utf8'), 'original-account')
+  assert.deepEqual(readdirSync(f.root), [accountRef])
+  assert.ok(!f.calls.some(command => command.startsWith('hr.jobs.') || command.startsWith('hr.reply')))
+})
+
+test('matching staged reauthentication atomically replaces the active account directory', async t => {
+  const other = { ...whoami, binding: { ...whoami.binding, recruiterId: 'recruiter2' } }
+  const f = await fixture(t, (command, _input, dir) => {
+    if (command === 'login') { writeFileSync(join(dir, 'session.txt'), 'refreshed'); return {} }
+    return dir === f.canonical ? other : whoami
+  })
+  mkdirSync(f.canonical, { recursive: true })
+  writeFileSync(join(f.canonical, 'session.txt'), 'old')
+  await f.init('login', true)
+  await waitFor(async () => (await f.child.request('view') as { loginVerified: boolean }).loginVerified)
+  assert.equal(readFileSync(join(f.canonical, 'session.txt'), 'utf8'), 'old')
+  assert.deepEqual(await f.child.request('stop', { capture: true }), { closed: true, accountRef, bindingKey })
+  assert.equal(readFileSync(join(f.canonical, 'session.txt'), 'utf8'), 'refreshed')
+  assert.deepEqual(readdirSync(f.root), [accountRef])
+})
+
+test('two platform users run concurrently against distinct scoped directories without cross-routing', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'boss-cli-two-users-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const ownerA = randomUUID(), ownerB = randomUUID(), connectionA = randomUUID(), connectionB = randomUUID()
+  const scopeA = { ...scope, ownerUserId: ownerA, connectionId: connectionA }
+  const scopeB = { ...scope, ownerUserId: ownerB, connectionId: connectionB }
+  const refA = bossCliAccountRef(scopeA), refB = bossCliAccountRef(scopeB)
+  assert.notEqual(refA, refB)
+  const identityKey = (id: string, company: string) => createHash('sha256').update(JSON.stringify([id, company])).digest('hex')
+  const keyA = identityKey('recruiter-a', 'company-a'), keyB = identityKey('recruiter-b', 'company-b')
+  const seen: Array<{ command: string; dir: string }> = []
+  const start: BossCliStart = (_, dir, _args, command) => {
+    seen.push({ command, dir })
+    const owner = dir === join(root, refA) ? 'a' : dir === join(root, refB) ? 'b' : 'unexpected'
+    const result = Promise.resolve(command === 'hr.whoami'
+      ? { ready: true, side: 'recruiter', binding: { recruiterId: `recruiter-${owner}`, companyId: `company-${owner}`, recruiterName: `招聘者${owner}`, companyName: `公司${owner}` } }
+      : { sent: true })
+    return { result, exited: result.then(() => {}, () => {}) }
+  }
+  const childA = bossCliLoginChild({ root, executable: 'not-invoked' }, start)
+  const childB = bossCliLoginChild({ root, executable: 'not-invoked' }, start)
+  await childA.request('init', { binding: scopeA, purpose: 'publication', accountRef: refA, bindingKey: keyA })
+  await childB.request('init', { binding: scopeB, purpose: 'publication', accountRef: refB, bindingKey: keyB })
+  await Promise.all([
+    childA.request('publication', { command: { kind: 'workbench', args: ['hr', 'reply', '--', '1', 'a'], operation: 'hr.reply' } }),
+    childB.request('publication', { command: { kind: 'workbench', args: ['hr', 'reply', '--', '2', 'b'], operation: 'hr.reply' } }),
+  ])
+  const replies = seen.filter(item => item.command === 'hr.reply')
+  assert.deepEqual(replies.map(item => item.dir).sort(), [join(root, refA), join(root, refB)].sort())
+  assert.equal(new Set(seen.filter(item => item.command === 'hr.whoami').map(item => item.dir)).size, 2)
+})
+
+test('business operations run only after the scoped directory proves the exact bound BOSS account', async t => {
+  const other = { ...whoami, binding: { ...whoami.binding, recruiterId: 'recruiter2' } }
+  const f = await fixture(t, command => command === 'hr.whoami' ? other : { sent: true, friend_id: '42' })
+  await f.init('publication')
+  await assert.rejects(f.workbench(['hr', 'reply', '--', '42', 'hello'], 'hr.reply'), { code: 'BOSS_CLI_ACCOUNT_MISMATCH' })
+  assert.deepEqual(f.calls, ['hr.whoami'])
 })
 
 test('publication scopes Chinese draft without opening a login window; submission returns a receipt once', async t => {

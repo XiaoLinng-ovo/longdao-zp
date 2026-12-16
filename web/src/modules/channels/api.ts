@@ -25,6 +25,9 @@ export async function setPersonalConnectionEnabled(id: string, expectedRevision:
 export async function deleteUnusedPersonalConnection(id: string, expectedRevision: number): Promise<void> {
   await apiClient.postJson<{ deleted: true }>(`${path}/${encodeURIComponent(id)}/delete`, { expectedRevision })
 }
+export async function recoverPersonalConnection(id: string, expectedRevision: number): Promise<ChannelConnectionRecord> {
+  return (await apiClient.postJson<ChannelConnectionRecord>(`${path}/${encodeURIComponent(id)}/recover`, { expectedRevision, confirmed: true })).data
+}
 
 const loginPath = (id: string, sessionId?: string) => `${path}/${encodeURIComponent(id)}/login${sessionId ? '/' + encodeURIComponent(sessionId) : ''}`
 export async function startPersonalLogin(id: string, expectedRevision: number): Promise<ChannelLoginView> {

@@ -167,6 +167,31 @@ test('enabled platforms can be selected without API credentials; disabled platfo
   } finally { allowedProviders = ['boss']; current = record() }
 })
 
+test('recovery requires confirmation and current revision, and stays inside the authenticated connection scope', async () => {
+  current = { ...record(), status: 'running', revision: 2 }
+  const recovered: Array<{ organizationId: string; ownerUserId: string; connectionId: string; revision: number }> = []
+  login = {
+    async start() { throw new Error('unexpected start') },
+    async read() { throw new Error('unexpected read') },
+    async act() { throw new Error('unexpected act') },
+    async stop() { throw new Error('unexpected stop') },
+    async recover(scope, revision) {
+      recovered.push({ organizationId: scope.organizationId, ownerUserId: scope.ownerUserId, connectionId: scope.connectionId, revision })
+      current = { ...current, status: 'login_required', revision: current.revision + 1 }
+    },
+    async close() {},
+  }
+  try {
+    assert.equal((await request(`/${connectionId}/recover`, 'POST', { expectedRevision: 2 })).status, 400)
+    assert.equal((await request(`/${connectionId}/recover`, 'POST', { expectedRevision: 2, confirmed: false })).status, 400)
+    assert.equal((await request(`/${otherId}/recover`, 'POST', { expectedRevision: 2, confirmed: true })).status, 404)
+    const response = await request(`/${connectionId}/recover`, 'POST', { expectedRevision: 2, confirmed: true })
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).data.status, 'login_required')
+    assert.deepEqual(recovered, [{ organizationId, ownerUserId, connectionId, revision: 2 }])
+  } finally { login = undefined }
+})
+
 test('login API binds authenticated scope and validates gesture/sequence before calling a private runtime', async () => {
   current = record()
   const sessionId = '55555555-5555-4555-8555-555555555555'

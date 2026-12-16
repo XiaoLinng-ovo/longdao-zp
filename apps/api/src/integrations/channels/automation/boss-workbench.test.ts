@@ -63,3 +63,64 @@ test('imports the exact attachment receipt once and rejects an unrelated receipt
   const wrong = fixture({ 'hr.download-resume': { ...artifact, messageId: '1' } })
   await assert.rejects(wrong.execute(request), { code: 'BOSS_ATTACHMENT_RECEIPT_INVALID' })
 })
+
+test('requires request-resume and accept-resume receipts to match the exact conversation and message', async () => {
+  const ok = fixture({
+    'hr.request-resume': { requested: true, friend_id: friendId },
+    'hr.accept-resume': { accepted: true, friend_id: friendId, message_id: messageId },
+  })
+  assert.deepEqual(await ok.execute({ action: 'request', ...target, confirmed: true }), { done: true })
+  assert.deepEqual(await ok.execute({ action: 'accept', ...target, messageId, confirmed: true }), { done: true })
+
+  const wrongFriend = fixture({ 'hr.request-resume': { requested: true, friend_id: '999' } })
+  await assert.rejects(wrongFriend.execute({ action: 'request', ...target, confirmed: true }), { code: 'BOSS_CLI_RESULT_UNKNOWN' })
+  for (const receipt of [
+    { accepted: true, friend_id: '999', message_id: messageId },
+    { accepted: true, friend_id: friendId, message_id: '999' },
+    { accepted: true, friend_id: friendId },
+  ]) {
+    const wrongAccept = fixture({ 'hr.accept-resume': receipt })
+    await assert.rejects(wrongAccept.execute({ action: 'accept', ...target, messageId, confirmed: true }), { code: 'BOSS_CLI_RESULT_UNKNOWN' })
+  }
+})
+
+test('reads a BOSS job detail without requiring a local job binding', async () => {
+  const f = fixture({ 'hr.jobs.detail': { encryptJobId: 'job_enc', job: {
+    jobName: 'Agent 应用开发', postDescription: '负责 Agent 平台建设', cityName: '杭州', salaryDesc: '20-30K',
+  } } })
+  const result = await f.execute({ action: 'detail', externalJobId: 'job_enc' }) as { detail?: unknown }
+  assert.deepEqual(result.detail, {
+    id: 'job_enc', title: 'Agent 应用开发', status: '', city: '杭州', salary: '20-30K', experience: '', education: '',
+    description: '负责 Agent 平台建设',
+  })
+  assert.deepEqual(f.calls.map(call => call.command), ['hr.jobs.detail'])
+})
+
+test('greets a recommendation after confirmation and verifies its receipt', async () => {
+  const recommendation = { geekList: [{ encryptGeekId: 'geek_enc', securityId: 'security_1', expectId: 'expect_1', lid: 'lid_1', name: '候选人' }] }
+  const f = fixture({ 'hr.recommendations': recommendation, 'hr.greet': { sent: true, geek_id: 'geek_enc', job_id: 'job_enc' } })
+  const request = { action: 'greet', externalJobId: 'job_enc', source: 'recommendations', page: 1, subject: 'geek_enc', message: '你好', confirmed: true }
+  assert.deepEqual(await f.execute(request), { done: true })
+  assert.deepEqual(f.calls.map(call => call.command), ['hr.recommendations', 'hr.greet'])
+  assert.ok(f.calls[1]!.args.includes('--geek-id=geek_enc'))
+  assert.ok(f.calls[1]!.args.includes('--security-id=security_1'))
+  await assert.rejects(f.execute({ ...request, confirmed: false }), { code: 'BOSS_WORKBENCH_INPUT_INVALID' })
+})
+
+test('collects a recommendation only after confirmation', async () => {
+  const recommendation = { geekList: [{ encryptGeekId: 'geek_enc', securityId: 'security_1', name: '候选人' }] }
+  const f = fixture({ 'hr.recommendations': recommendation, 'hr.collect': { collected: true, geek_id: 'geek_enc' } })
+  const request = { action: 'collect', externalJobId: 'job_enc', source: 'recommendations', page: 1, subject: 'geek_enc', confirmed: true }
+  assert.deepEqual(await f.execute(request), { done: true })
+  assert.deepEqual(f.calls.map(call => call.command), ['hr.recommendations', 'hr.collect'])
+  await assert.rejects(f.execute({ ...request, confirmed: false }), { code: 'BOSS_WORKBENCH_INPUT_INVALID' })
+})
+
+test('sends a job location and requests phone or wechat exchange with verified receipts', async () => {
+  const location = fixture({ 'hr.location': { sent: true, friend_id: friendId } })
+  assert.deepEqual(await location.execute({ action: 'location', ...target, confirmed: true }), { done: true })
+  assert.deepEqual(location.calls.map(call => call.command), ['hr.applications', 'hr.location'])
+  const exchange = fixture({ 'hr.resume.exchange': { friendId: friendId, confirmation: 'history_observed', message: '联系方式交换请求已发送' } })
+  assert.deepEqual(await exchange.execute({ action: 'exchange', ...target, exchangeType: 'phone', confirmed: true }), { done: true })
+  assert.deepEqual(exchange.calls.map(call => call.command), ['hr.applications', 'hr.resume.exchange'])
+})

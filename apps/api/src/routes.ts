@@ -2055,7 +2055,7 @@ const routeMiddleware: Middleware = async (context, next) => {
         context.res.setHeader('cache-control', 'private, no-store');
         const body = await readJson(context);
         if (body.action === 'import-online' || body.action === 'import-attachment') requireRole(auth, CANDIDATE_WRITE_ROLES);
-        if (['online', 'offline', 'reply', 'request', 'accept'].includes(String(body.action)) && !await channelPublicationEnabled())
+        if (['online', 'offline', 'reply', 'request', 'accept', 'greet', 'collect', 'location', 'exchange'].includes(String(body.action)) && !await channelPublicationEnabled())
           throw new HttpError(403, 'BOSS_WORKBENCH_WRITE_DISABLED', '管理员尚未开启 BOSS 外部操作权限');
         const organizationId = auth.user.workspaceId!, ownerUserId = auth.user.id;
         try {

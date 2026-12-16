@@ -26,7 +26,10 @@ export function nativeEndpoint(value: string): URL {
 export function readChannelLoginConfig(enabled: boolean, env: Environment = process.env) {
   const production = env.NODE_ENV === 'production'
   if (!enabled) return undefined
-  const mode = env.CHANNEL_DESKTOP_TRANSPORT ?? (production ? 'remote' : 'docker')
+  const cliConfigured = Boolean(env.BOSS_CLI_EXECUTABLE?.trim() || env.BOSS_CLI_DATA_ROOT?.trim())
+  const mode = env.CHANNEL_DESKTOP_TRANSPORT !== undefined
+    ? env.CHANNEL_DESKTOP_TRANSPORT
+    : cliConfigured ? 'boss-cli' : production ? 'remote' : 'docker'
   if (!['docker', 'remote', 'native', 'boss-cli'].includes(mode) || (production && mode === 'docker')) throw invalid()
   const capacity = mode === 'boss-cli' ? 1 : Number(env.CHANNEL_LOGIN_CAPACITY ?? '2')
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 8) throw invalid()

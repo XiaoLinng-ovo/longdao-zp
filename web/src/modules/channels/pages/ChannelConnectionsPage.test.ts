@@ -6,7 +6,7 @@ import type { ChannelConnectionRecord } from '@smartrecruit-pro/contracts'
 import { authSession } from '../../auth/session'
 
 const api = vi.hoisted(() => ({ getConnectionCapabilities: vi.fn(), listPersonalConnections: vi.fn(),
-  createPersonalConnection: vi.fn(), renamePersonalConnection: vi.fn(), setPersonalConnectionEnabled: vi.fn(), deleteUnusedPersonalConnection: vi.fn() }))
+  createPersonalConnection: vi.fn(), renamePersonalConnection: vi.fn(), setPersonalConnectionEnabled: vi.fn(), deleteUnusedPersonalConnection: vi.fn(), recoverPersonalConnection: vi.fn() }))
 vi.mock('../api', () => api)
 vi.mock('../../auth/session', async () => {
   const { reactive } = await import('vue')
@@ -153,6 +153,22 @@ describe('personal recruitment channel management', () => {
     await submit()
     expect(api.deleteUnusedPersonalConnection).toHaveBeenCalledWith('unused', 7)
     expect(root.textContent).toContain('连接已删除')
+  })
+  it('recovers a stale occupied connection only through an explicit confirmed action', async () => {
+    api.getConnectionCapabilities.mockResolvedValue({ ...capabilities, loginEnabled: true, bossCliLogin: true })
+    api.listPersonalConnections.mockResolvedValueOnce({ items: [connection({ id: 'stale', label: '旧会话', status: 'running', loginRecoveryRequired: true })], nextCursor: null })
+    mount(); await flush()
+    const recover = namedButton('恢复 旧会话')
+    expect(recover).toBeDefined()
+    expect(recover.disabled).toBe(false)
+    recover.click(); await flush()
+    expect(root.textContent).toContain('仅在确认没有对应 BOSS 窗口仍在运行时操作')
+    expect(api.recoverPersonalConnection).not.toHaveBeenCalled()
+    api.recoverPersonalConnection.mockResolvedValue(connection({ id: 'stale', label: '旧会话', status: 'login_required', revision: 8 }))
+    api.listPersonalConnections.mockResolvedValueOnce({ items: [connection({ id: 'stale', label: '旧会话', status: 'login_required', revision: 8 })], nextCursor: null })
+    await submit()
+    expect(api.recoverPersonalConnection).toHaveBeenCalledWith('stale', 7)
+    expect(root.textContent).toContain('旧会话占用已释放')
   })
   it('disables actions on running connections and loads more without repeating rows', async () => {
     api.listPersonalConnections.mockResolvedValueOnce({ items: [connection({ status: 'running' })], nextCursor: 'cursor-1' })

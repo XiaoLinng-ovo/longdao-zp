@@ -16,6 +16,7 @@ export interface ChannelLoginService {
   read(scope: ChannelConnectionScope, sessionId: string): Promise<ChannelLoginView>
   act(scope: ChannelConnectionScope, sessionId: string, sequence: number, action: ChannelLoginAction): Promise<ChannelLoginView>
   stop(scope: ChannelConnectionScope, sessionId: string): Promise<ChannelLoginView>
+  recover?(scope: ChannelConnectionScope, expectedRevision: number): Promise<void>
   publication?(scope: ChannelConnectionScope, sessionId: string, command: Record<string, unknown>): Promise<unknown>
   close(): Promise<void>
 }
@@ -317,6 +318,18 @@ export class LocalChannelLoginService implements ChannelLoginService {
     entry.busy = true
     try { return await this.finish(entry) } finally { entry.busy = false }
   }
+  async recover(input: ChannelConnectionScope, expectedRevision: number): Promise<void> {
+    if (!this.cli) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_RECOVERY_UNSUPPORTED', '当前执行模式不支持自动恢复旧会话')
+    const scope = normalizeChannelScope(input)
+    const key = channelScopeKey(scope)
+    if ([...this.entries.values()].some(entry => channelScopeKey(entry.scope) === key
+      && (!entry.terminal || entry.terminal.state === 'recovery_required'))) {
+      throw new ChannelLoginError(409, 'CHANNEL_LOGIN_RECOVERY_ACTIVE', '当前服务仍持有该连接会话，请先关闭登录窗口或稍后重试')
+    }
+    if (!this.store.recoverStale) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_RECOVERY_UNSUPPORTED', '当前登录存储不支持恢复旧会话')
+    await this.store.recoverStale(scope, expectedRevision, this.runtimeId)
+  }
+
   async publication(scope: ChannelConnectionScope, id: string, command: Record<string, unknown>): Promise<unknown> {
     const entry = this.find(scope, id)
     if (!this.desktop || !entry.publicationReady || this.closing || entry.busy || entry.terminal || entry.saveRequested
