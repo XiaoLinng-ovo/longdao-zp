@@ -411,3 +411,51 @@ test('logout decrypts the scoped BOSS CLI account, runs logout, and clears only 
   assert.equal(released, true)
   assert.deepEqual(events, ['acquire', 'init', 'logout', 'stop', 'clear'])
 })
+
+test('CLI QR login keeps credentials out of the DB until explicit owner confirmation', async () => {
+  const accountRef = bossCliAccountRef(scope), key = 'b'.repeat(64)
+  const cipher = new ChannelCredentialCipher(new Map([['test', randomBytes(32)]]), 'test')
+  let confirm = false, released = false, closed = false, verifiedSave = false
+  const claims = new Set([channelScopeKey(scope)])
+  const store: ChannelLoginStore = {
+    async acquire() { return { sessionId: 'scan-session', expiresAt: new Date(Date.now() + 600_000).toISOString(), credentialRevision: 0, credentialEnvelope: null } },
+    async assertActive() {}, async checkpoint() {}, async recovery() {},
+    async finish(_scope, _id, _runtime, envelope, verified) {
+      assert.equal(verifyDb, true); assert.equal(verified, true); assert.ok(envelope); sealed = envelope
+      released = true; claims.delete(channelScopeKey(scope))
+    },
+  }
+  let verifyDb = false, sealed: import('@smartrecruit-pro/contracts').ChannelCredentialEnvelope | undefined
+  const child: LoginChild = {
+    async request(method, data) {
+      if (method === 'init') return { publicationProtocol: 1 }
+      if (method === 'act') {
+        if ((data?.action as { kind: string }).kind === 'refresh') return {}
+        assert.equal((data?.action as { kind: string }).kind, 'save_session')
+        return { scanReady: confirm, ...(confirm ? { loginVerified: true } : {}) }
+      }
+      if (method === 'view') return { state: 'waiting_login', cliLogin: true, loginVerified: confirm, scanStarted: true, scanPending: !confirm }
+      if (method === 'stop') { assert.equal(data?.capture, true); assert.equal(confirm, true); closed = true; return { closed: true, accountRef, bindingKey: key } }
+      throw Error('unexpected')
+    }, abandon() {},
+  }
+  const service = new LocalChannelLoginService(store, cipher, () => child, 1, 'chrome', Date.now, true, false, true)
+  try {
+    const opened = await service.start(scope, 1)
+    assert.equal(opened.loginSession, 'scanning')
+    assert.equal(service.cli, true)
+    verifyDb = true
+    assert.equal(released, false)
+    await assert.rejects(service.act(scope, opened.sessionId, opened.sequence, { kind: 'save_session' }), { code: 'BOSS_SCAN_PENDING' })
+    assert.equal(released, false)
+    confirm = true
+    const pending = await service.act(scope, opened.sessionId, opened.sequence + 1, { kind: 'save_session' })
+    assert.equal(pending.loginSession, 'saving')
+    assert.equal(released, false)
+    const saved = await service.stop(scope, opened.sessionId)
+    assert.equal(saved.state, 'saved'); assert.equal(saved.loginVerified, true); assert.equal(closed, true); assert.equal(released, true)
+    assert.ok(sealed); const plain = cipher.open(scope, 1, sealed!); const profile = JSON.parse(plain.toString()); plain.fill(0)
+    assert.deepEqual(profile, { format: 'boss-cli-account-v1', accountRef, bindingKey: key })
+    assert.throws(() => cipher.open({ ...scope, ownerUserId: '44444444-4444-4444-8444-444444444444' }, 1, sealed!))
+  } finally { await service.close() }
+})

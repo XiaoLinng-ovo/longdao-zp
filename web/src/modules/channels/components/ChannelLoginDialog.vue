@@ -97,17 +97,19 @@ function accept(result: ChannelLoginView) {
   if (result.state === 'saved') {
     requestedMode.value = null
     verifyingLogin.value = false
-    if (result.loginVerified) emit('closed', true, true)
+    savingLogin.value = false
+    if (result.loginVerified || result.cliLogin) emit('closed', true, true)
     else emit('closed', true)
   }
 }
 
 function schedule() {
   clearTimeout(timer)
-  if (usable() && cliAuthorization.value && !busy.value && !closeRequested.value && active.value
-    && view.value?.state === 'verification_pending' && view.value.loginFeedback?.state === 'verifying') {
-    timer = setTimeout(() => { void refresh(false) }, 1500)
-    return
+  if (usable() && cliAuthorization.value && !busy.value && !closeRequested.value && active.value) {
+    if (view.value?.loginSession === 'scanning' || view.value?.loginSession === 'saving' || view.value?.state === 'verification_pending') {
+      timer = setTimeout(() => { void refresh(false) }, 1500)
+      return
+    }
   }
   if (usable() && guidedLogin.value && waiting.value && view.value?.frame && !busy.value && !verifyingLogin.value && !actions.length && !closeRequested.value && !requestedMode.value) {
     const authenticated = view.value.loginFeedback?.state === 'ready' && view.value.loginFeedback.stage === 'authenticated'
@@ -156,6 +158,12 @@ function selectLoginMode(mode: 'qr' | 'sms') {
 }
 function verifyLogin() {
   if (!usable() || !guidedLogin.value || busy.value || verifyingLogin.value) return
+  if (view.value?.cliLogin === true) {
+    if (view.value.loginSession !== 'scanning') return
+    savingLogin.value = true
+    act({ kind: 'save_session' })
+    return
+  }
   if (!canVerifyLogin.value || requestedMode.value) { void refresh(); return }
   verifyingLogin.value = true; verifyUntil = Date.now() + 30000
   act({ kind: 'verify_login' })
@@ -202,7 +210,8 @@ async function drain() {
   const sequence = next.sequence ?? view.value?.sequence
   if (!active.value || !view.value || sequence === undefined
     || (!waiting.value && !(view.value.state === 'page_unavailable' && action.kind === 'refresh')
-      && !(view.value.state === 'verification_pending' && action.kind === 'verify_login'))) return
+      && !(view.value.state === 'verification_pending' && (action.kind === 'verify_login' || action.kind === 'save_session'
+        || (action.kind === 'refresh' && view.value.cliLogin === true))))) return
   clearTimeout(timer); busy.value = true; error.value = ''
   pendingLoginAction.value = action.kind
   let failed = false
@@ -210,6 +219,10 @@ async function drain() {
     const result = await actPersonalLogin(props.connection.id, view.value.sessionId, sequence, action)
     if (usable()) {
       accept(result)
+      if (result.cliLogin === true && result.loginSession === 'saving' && action.kind === 'save_session') {
+        try { accept(await stopPersonalLogin(props.connection.id, result.sessionId)) }
+        catch (cause) { error.value = describeApiFailure(cause, '确认登录核验结果失败，尚未再次扫码').message }
+      }
       if (guidedLogin.value && action.kind === 'sms_login' && result.smsFeedback?.state === 'login_clicked') {
         verifyingLogin.value = true; verifyUntil = Date.now() + 30000
       }
@@ -244,7 +257,7 @@ async function drain() {
 function act(action: ChannelLoginAction, sequence?: number, buffered = false) {
   if (!usable() || !active.value) return
   if (guidedLogin.value && verifyingLogin.value && action.kind !== 'verify_login') return
-  if (guidedLogin.value && !['refresh', 'verify_login'].includes(action.kind) && !view.value?.frame) return
+  if (guidedLogin.value && !view.value?.cliLogin && !['refresh', 'verify_login'].includes(action.kind) && !view.value?.frame) return
   if (action.kind === 'login_mode') loginMode.value = action.mode
   clearTimeout(timer); clearTimeout(inputTimer)
   const last = actions.at(-1)
@@ -299,6 +312,7 @@ function enterText() {
 }
 function saveLogin() {
   if (!usable() || !waiting.value || savingLogin.value) return
+  if (view.value?.cliLogin === true && view.value.loginSession !== 'scanning') return
   savingLogin.value = true
   void act({ kind: 'save_session' })
 }
@@ -545,7 +559,7 @@ onBeforeUnmount(() => {
     <div v-if="active && !view?.cliLogin" class="login-tools">
       <button type="button" class="login-icon" title="刷新" aria-label="刷新登录画面" :disabled="busy" @click="reloadPage"><RefreshCw :size="17" /></button>
     </div>
-    <div v-if="waiting && showLoginScreen" class="login-tools">
+    <div v-if="waiting && showLoginScreen && !view?.cliLogin" class="login-tools">
       <label class="login-zoom">画面缩放<input v-model.number="zoom" type="range" min="100" max="250" step="25" :disabled="busy" /></label>
       <button type="button" class="login-icon" title="切换输入框" aria-label="切换输入框" :disabled="busy" @click="act({ kind: 'key', key: 'Tab' })"><ArrowRightToLine :size="17" /></button>
       <button type="button" class="login-icon" title="删除一个字符" aria-label="删除一个字符" :disabled="busy" @click="act({ kind: 'key', key: 'Backspace' })"><Delete :size="17" /></button>

@@ -30,7 +30,8 @@ async function fixture(t: TestContext, respond: (command: string, input: Record<
   const canonical = join(root, accountRef)
   t.after(() => rm(root, { recursive: true, force: true }))
   const calls: string[] = [], dirs: string[] = []
-  const start: BossCliStart = (_, dir, args, command, input) => {
+  const start: BossCliStart = (_, dir, args, command, input, endpoint) => {
+    if (command === 'login' && endpoint) assert.match(endpoint, /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/u)
     calls.push(command); dirs.push(dir)
     assert.ok(dir === canonical || dir.startsWith(join(root, '.boss-login-')), 'CLI must only receive its scoped account directory or a private login staging directory')
     if (command === 'login') assert.deepEqual(args, ['login', '--isolated-browser', '--timeout', '180'])
@@ -38,17 +39,21 @@ async function fixture(t: TestContext, respond: (command: string, input: Record<
     return { result, exited: result.then(() => {}, () => {}) }
   }
   const child = bossCliLoginChild({ root, executable: 'not-invoked' }, start)
+  const startScan = () => child.request('act', { action: { kind: 'refresh' }, purpose: 'login' })
   const init = (purpose: string, bound = true) => child.request('init', { binding: scope, purpose, accountRef: bound ? accountRef : null, bindingKey })
+  const scan = async () => child.request('act', { action: { kind: 'refresh' }, purpose: 'login' })
   const prepare = () => child.request('publication', { command: { kind: 'prepare', publicationId: id, content: draft } })
   const submit = () => child.request('publication', { command: { kind: 'submit', publicationId: id, digest } })
   const workbench = (args: readonly string[], operation: string) => child.request('publication', { command: { kind: 'workbench', args, operation } })
-  return { child, calls, dirs, root, canonical, init, prepare, submit, workbench }
+  return { child, calls, dirs, root, canonical, init, startScan, prepare, submit, workbench }
 }
 
 test('isolated local login captures only an online-verified recruiter binding', async t => {
-  const f = await fixture(t, command => command === 'login' ? {} : whoami)
+  const f = await fixture(t, (command, _input, dir) => command === 'login'
+    ? (mkdirSync(join(dir, 'auth'), { recursive: true }), writeFileSync(join(dir, 'auth', 'session.enc'), 'verified'), {}) : whoami)
   await f.init('login', false)
-  await new Promise(resolve => setImmediate(resolve))
+  await f.startScan()
+  await waitFor(async () => (await f.child.request('view') as { loginVerified: boolean }).loginVerified)
   assert.equal((await f.child.request('view') as { loginVerified: boolean }).loginVerified, true)
   assert.deepEqual(await f.child.request('stop', { capture: true }), { closed: true, accountRef, bindingKey })
   assert.deepEqual(f.calls, ['login', 'hr.whoami'])
@@ -67,32 +72,38 @@ test('different enterprise, platform user, connection and provider scopes always
 
 test('initial BOSS login is staged and only the verified directory is published', async t => {
   const f = await fixture(t, (command, _input, dir) => {
-    if (command === 'login') { writeFileSync(join(dir, 'session.txt'), 'verified'); return {} }
+    if (command === 'login') { mkdirSync(join(dir, 'auth'), { recursive: true }); writeFileSync(join(dir, 'auth', 'session.enc'), 'verified'); return {} }
     return whoami
   })
   await f.init('login', false)
+  await f.startScan()
   await waitFor(async () => (await f.child.request('view') as { loginVerified: boolean }).loginVerified)
   assert.ok(f.dirs[0]!.startsWith(join(f.root, '.boss-login-')))
-  assert.equal(existsSync(join(f.canonical, 'session.txt')), false)
+  assert.equal(existsSync(join(f.canonical, 'auth', 'session.enc')), false)
   assert.deepEqual(await f.child.request('stop', { capture: true }), { closed: true, accountRef, bindingKey })
-  assert.equal(readFileSync(join(f.canonical, 'session.txt'), 'utf8'), 'verified')
+  assert.equal(readFileSync(join(f.canonical, 'auth', 'session.enc'), 'utf8'), 'verified')
   assert.deepEqual(readdirSync(f.root), [accountRef])
 })
 
 test('reauthentication into another BOSS account discards the staging directory and preserves the active account', async t => {
   const other = { ...whoami, binding: { ...whoami.binding, recruiterId: 'recruiter2' } }
   const f = await fixture(t, (command, _input, dir) => command === 'login'
-    ? (writeFileSync(join(dir, 'session.txt'), 'other-account'), {}) : other)
-  mkdirSync(f.canonical, { recursive: true })
-  writeFileSync(join(f.canonical, 'session.txt'), 'original-account')
+    ? (mkdirSync(join(dir, 'auth'), { recursive: true }), writeFileSync(join(dir, 'auth', 'session.enc'), 'other-account'), {})
+    : dir === f.canonical && existsSync(join(dir, 'checks', 'matching')) ? { ready: false, side: 'unknown' } : other)
+  mkdirSync(join(f.canonical, 'auth'), { recursive: true })
+  writeFileSync(join(f.canonical, 'auth', 'session.enc'), 'original-account')
+  mkdirSync(join(f.canonical, 'checks'), { recursive: true })
+  writeFileSync(join(f.canonical, 'checks', 'matching'), 're-authenticate')
   await f.init('login', true)
+  f.calls.length = 0; f.dirs.length = 0
+  await f.startScan()
   await waitFor(async () => (await f.child.request('view') as { loginFeedback?: { state: string } }).loginFeedback?.state === 'needs_attention')
-  assert.ok(f.dirs[0] === f.canonical)
-  assert.ok(f.dirs.slice(1).every(dir => dir.startsWith(join(f.root, '.boss-login-'))))
+  assert.equal(f.calls[0], 'login')
+  assert.ok(f.dirs[0]!.startsWith(join(f.root, '.boss-login-')))
   const stopped = await f.child.request('stop', { capture: true }) as { closed: boolean; bindingKey?: string }
   assert.equal(stopped.closed, true)
   assert.equal(stopped.bindingKey, undefined)
-  assert.equal(readFileSync(join(f.canonical, 'session.txt'), 'utf8'), 'original-account')
+  assert.equal(readFileSync(join(f.canonical, 'auth', 'session.enc'), 'utf8'), 'original-account')
   assert.deepEqual(readdirSync(f.root), [accountRef])
   assert.ok(!f.calls.some(command => command.startsWith('hr.jobs.') || command.startsWith('hr.reply')))
 })
@@ -100,16 +111,19 @@ test('reauthentication into another BOSS account discards the staging directory 
 test('matching staged reauthentication atomically replaces the active account directory', async t => {
   const other = { ...whoami, binding: { ...whoami.binding, recruiterId: 'recruiter2' } }
   const f = await fixture(t, (command, _input, dir) => {
-    if (command === 'login') { writeFileSync(join(dir, 'session.txt'), 'refreshed'); return {} }
-    return dir === f.canonical ? other : whoami
+    if (command === 'login') { mkdirSync(join(dir, 'auth'), { recursive: true }); writeFileSync(join(dir, 'auth', 'session.enc'), 'refreshed'); return {} }
+    return dir === f.canonical && existsSync(join(dir, 'checks', 'matching')) ? { ready: false, side: 'unknown' } : whoami
   })
   mkdirSync(f.canonical, { recursive: true })
-  writeFileSync(join(f.canonical, 'session.txt'), 'old')
+  mkdirSync(join(f.canonical, 'auth'), { recursive: true }); writeFileSync(join(f.canonical, 'auth', 'session.enc'), 'old')
+  mkdirSync(join(f.canonical, 'checks'), { recursive: true }); writeFileSync(join(f.canonical, 'checks', 'matching'), 're-authenticate')
   await f.init('login', true)
+  await f.startScan()
+  await f.startScan()
   await waitFor(async () => (await f.child.request('view') as { loginVerified: boolean }).loginVerified)
-  assert.equal(readFileSync(join(f.canonical, 'session.txt'), 'utf8'), 'old')
+  assert.equal(readFileSync(join(f.canonical, 'auth', 'session.enc'), 'utf8'), 'old')
   assert.deepEqual(await f.child.request('stop', { capture: true }), { closed: true, accountRef, bindingKey })
-  assert.equal(readFileSync(join(f.canonical, 'session.txt'), 'utf8'), 'refreshed')
+  assert.equal(readFileSync(join(f.canonical, 'auth', 'session.enc'), 'utf8'), 'refreshed')
   assert.deepEqual(readdirSync(f.root), [accountRef])
 })
 

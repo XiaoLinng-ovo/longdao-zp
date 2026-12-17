@@ -59,6 +59,8 @@ export interface ChannelLoginView {
   frame: { image: string; width: number; height: number } | null
   pageIssue?: 'returned_to_blank'
   cliLogin?: true
+  loginSession?: 'scan_required' | 'scanning' | 'saving' | 'invalid'
+  scanExpiresAt?: string
   smsLoginProtocol?: 1
   guidedLoginProtocol?: 1
   loginVerified?: true

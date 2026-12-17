@@ -1,5 +1,5 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
-import { isAbsolute, extname } from 'node:path'
+import { isAbsolute, extname, join } from 'node:path'
 
 type Environment = NodeJS.ProcessEnv
 const invalid = () => new Error('CHANNEL_LOGIN_CONFIGURATION_INVALID')
@@ -66,7 +66,13 @@ export function readChannelLoginConfig(enabled: boolean, env: Environment = proc
         const executable = env.BOSS_CLI_EXECUTABLE?.trim() ?? '', root = env.BOSS_CLI_DATA_ROOT?.trim() ?? ''
         if (!isAbsolute(executable) || !isAbsolute(root) || (process.platform === 'win32' && extname(executable).toLowerCase() !== '.exe')
           || !lstatSync(executable).isFile() || !lstatSync(root).isDirectory()) throw invalid()
-        cli = { executable: realpathSync(executable), root: realpathSync(root) }
+        const rootPath = realpathSync(root)
+        const realExecutable = realpathSync(executable)
+        const tool = env.BOSS_CLI_PYTHON?.trim()
+          ? realpathSync(env.BOSS_CLI_PYTHON.trim())
+          : join(realExecutable, '..', 'python.exe')
+        if (env.BOSS_CLI_PYTHON?.trim() && !lstatSync(tool).isFile()) throw invalid()
+        cli = { executable: realExecutable, root: rootPath, ...(env.BOSS_CLI_PYTHON?.trim() ? { python: tool } : {}) }
       } catch { throw invalid() }
     }
     return { mode, capacity, activeKeyId, keys, endpoint, token, cli }

@@ -44,6 +44,20 @@ interface Entry {
 }
 const unavailable = () => new ChannelLoginError(404, 'CHANNEL_LOGIN_NOT_FOUND', '登录会话不存在或不属于当前账号')
 const stale = () => new ChannelLoginError(409, 'CHANNEL_LOGIN_STALE', '登录画面已变化，请刷新后重试')
+async function randomFreeLoopbackPort(): Promise<number> {
+  const { createServer } = await import('node:net')
+  return await new Promise<number>((ok, fail) => {
+    const server = createServer()
+    server.once('error', fail)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      if (!address || typeof address === 'string' || address.port < 20000 || address.port > 60999) {
+        server.close(); fail(new Error('CHANNEL_LOGIN_CONFIGURATION_INVALID')); return
+      }
+      server.close(error => error ? fail(error) : ok(address.port))
+    })
+  })
+}
 const nativeAccount = (scope: ChannelConnectionScope) => 'platform-' + createHash('sha256').update(channelScopeKey(scope)).digest('hex').slice(0, 48)
 
 export class LocalChannelLoginService implements ChannelLoginService {
@@ -93,7 +107,7 @@ export class LocalChannelLoginService implements ChannelLoginService {
     return entry.terminal
   }
   private async save(entry: Entry): Promise<ChannelLoginView> {
-    if (!entry.saveRequested || !this.desktop) throw stale()
+    if (!entry.saveRequested || !(this.desktop || this.cli)) throw stale()
     if (!entry.stopped) {
       try {
         const stopped = await entry.child.request('stop', { capture: true }) as { closed?: boolean; profileArchive?: unknown; accountRef?: unknown; bindingKey?: unknown }
@@ -149,7 +163,7 @@ export class LocalChannelLoginService implements ChannelLoginService {
   }
   private async render(entry: Entry): Promise<ChannelLoginView> {
     let view: { state?: string; frame?: ChannelLoginView['frame']; pageIssue?: unknown; cliLogin?: boolean;
-      loginVerified?: boolean; loginFeedback?: ChannelLoginView['loginFeedback'] }
+      loginVerified?: boolean; scanStarted?: boolean; scanPending?: boolean; loginFeedback?: ChannelLoginView['loginFeedback'] }
     for (let attempt = 0; ; attempt++) {
       try { view = await entry.child.request('view') as typeof view; break }
       catch (error) {
@@ -165,7 +179,12 @@ export class LocalChannelLoginService implements ChannelLoginService {
         entry.saveRequested = true
         return this.save(entry)
       }
-      return { ...this.terminal(entry, 'verification_pending'), ...(view.loginFeedback ? { loginFeedback: view.loginFeedback } : {}) }
+      return { ...this.terminal(entry, 'verification_pending'), cliLogin: true as const,
+        loginSession: view.scanStarted && view.scanPending ? 'scanning' as const : 'scan_required' as const,
+        loginFeedback: { state: 'ready' as const,
+          reason: view.scanStarted && view.scanPending
+            ? '请在刚打开的专属 BOSS 窗口中扫码；扫码后系统会核验招聘者与公司'
+            : '点击“打开扫码登录”后，在专属浏览器窗口中用 BOSS App 扫码' } }
     }
     // A protected-looking URL is not proof of an authenticated recruiter account.
     if (view?.state === 'verification_pending') return { ...this.terminal(entry, 'verification_pending'),
@@ -240,7 +259,10 @@ export class LocalChannelLoginService implements ChannelLoginService {
       entry.smsReady = this.desktop && initialized?.smsLoginProtocol === 1
       entry.guidedReady = this.desktop && initialized?.guidedLoginProtocol === 1
       await this.store.assertActive(scope, reservation.sessionId, this.runtimeId)
-      if (this.cli) return await this.render(entry)
+      if (this.cli) {
+        await child.request('act', { action: { kind: 'refresh' }, purpose: 'login' })
+        return await this.render(entry)
+      }
       try { return await this.render(entry) }
       catch { return this.terminal(entry, 'page_unavailable') }
     } catch (error) {
@@ -268,7 +290,9 @@ export class LocalChannelLoginService implements ChannelLoginService {
     return this.operate(scope, id, async entry => {
       entry.sequence += 1
       if (entry.saveRequested) return this.save(entry)
-      // A screenshot/navigation race or IPC timeout does not mean the user cancelled login.
+      // CLI confirmation closes and persists through the same two-phase
+      // stop/capture path as other runtimes, not a parallel credential store.
+      // A screenshot/navigation race or IPC timeout does not mean cancellation.
       return this.render(entry)
     })
   }
@@ -278,6 +302,14 @@ export class LocalChannelLoginService implements ChannelLoginService {
       if (!Number.isSafeInteger(sequence) || sequence !== entry.sequence) throw stale()
       entry.sequence += 1; entry.lastAction = this.now()
       if (entry.saveRequested) throw stale()
+      if (this.cli && action.kind === 'save_session') {
+        const result = await entry.child.request('act', { action, purpose: 'login' }) as { scanReady?: boolean; loginVerified?: boolean }
+        if (result?.scanReady !== true || result.loginVerified !== true)
+          throw new ChannelLoginError(409, 'BOSS_SCAN_PENDING', '请先在专属 BOSS 窗口中完成扫码，再核验招聘者与公司')
+        entry.loginVerified = true
+        return { ...this.terminal(entry, 'verification_pending'), cliLogin: true,
+          loginSession: 'saving', loginFeedback: { state: 'verifying', reason: '招聘者与公司已核验，正在关闭专属窗口并保存登录凭据' } }
+      }
       if (action.kind === 'login_mode' || action.kind === 'verify_login') {
         if (!entry.guidedReady) throw new ChannelLoginError(409, 'CHANNEL_GUIDED_LOGIN_UNAVAILABLE', '当前执行器尚不支持引导登录，请升级执行器')
         entry.loginFeedback = undefined
@@ -296,7 +328,7 @@ export class LocalChannelLoginService implements ChannelLoginService {
       }
       if (action.kind === 'save_session' || action.kind === 'confirm_identity') {
         if (this.native) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_CONFIRM_UNAVAILABLE', '请先使用核验登录')
-        if (!this.desktop) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_CONFIRM_UNAVAILABLE', '请使用独立桌面登录')
+        if (!this.desktop && !this.cli) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_CONFIRM_UNAVAILABLE', '请使用独立桌面登录')
         entry.saveRequested = true
         if (action.kind === 'confirm_identity') entry.identity = { recruiterName: action.recruiterName, companyName: action.companyName,
           confirmedAt: new Date(this.now()).toISOString(), verification: 'user_confirmed' }
@@ -317,7 +349,38 @@ export class LocalChannelLoginService implements ChannelLoginService {
     const entry = this.find(scope, id)
     if (entry.busy) throw stale()
     entry.busy = true
-    try { return await this.finish(entry) } finally { entry.busy = false }
+    try {
+      if (!this.cli || entry.terminal) return await this.finish(entry)
+      if (entry.loginVerified !== true) {
+        const cancelled = await this.finish(entry)
+        entry.terminal = this.terminal(entry, 'closed')
+        return entry.terminal
+      }
+      try { await this.store.assertActive(entry.scope, id, this.runtimeId) }
+      catch (error) { await this.finish(entry); throw error }
+      const stopped = await entry.child.request('stop', { capture: true }) as { closed?: boolean; accountRef?: unknown; bindingKey?: unknown }
+      if (stopped?.closed !== true) throw new Error('CHANNEL_BROWSER_CLOSE_UNCONFIRMED')
+      entry.stopped = true
+      if (typeof stopped.accountRef !== 'string' || !stopped.accountRef.startsWith('connection-')
+        || typeof stopped.bindingKey !== 'string' || !/^[a-f0-9]{64}$/u.test(stopped.bindingKey))
+        throw new Error('CHANNEL_PROFILE_MISSING')
+      entry.pendingSnapshot = stopped.accountRef
+      entry.bindingKey = stopped.bindingKey
+      if (this.cli) {
+        const plain = Buffer.from(JSON.stringify({ format: 'boss-cli-account-v1', accountRef: stopped.accountRef, bindingKey: stopped.bindingKey }))
+        try { entry.pendingEnvelope = this.cipher.seal(entry.scope, entry.reservation.credentialRevision + 1, plain) }
+        finally { plain.fill(0) }
+        entry.saveRequested = true
+        entry.pendingSnapshot = undefined
+        return await this.save(entry)
+      }
+      return await this.save(entry)
+    } catch (error) {
+      if (error instanceof ChannelLoginError && error.code === 'BOSS_SCAN_PENDING') throw error
+      await this.store.recovery(entry.scope, id, this.runtimeId).catch(() => undefined)
+      entry.terminal = this.terminal(entry, 'recovery_required')
+      return entry.terminal
+    } finally { entry.busy = false }
   }
   async logout(input: ChannelConnectionScope, expectedRevision: number): Promise<void> {
     if (!this.cli || !this.store.clearAccount) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_LOGOUT_UNSUPPORTED', '当前执行模式不支持退出 BOSS 登录')
@@ -424,7 +487,11 @@ export function createConfiguredChannelLogin(pool: RepositoryPool, enabled: bool
   if (!config) return undefined
   try {
     const native = config.mode === 'native'
-    const child = config.cli ? () => bossCliLoginChild(config.cli!)
+    const child = config.cli ? () => {
+      const cli = config.cli!
+      return bossCliLoginChild({ ...cli, browserPort: randomFreeLoopbackPort,
+        ...(cli.python ? { python: cli.python } : {}) })
+    }
       : config.endpoint ? () => remoteLoginChild(config.endpoint!, config.token, native) : () => spawnDesktopLoginChild()
     return new LocalChannelLoginService(new PostgresChannelLoginStore(pool),
       new ChannelCredentialCipher(config.keys, config.activeKeyId), child, config.capacity, 'chromium', Date.now, true, native, !!config.cli)

@@ -72,3 +72,18 @@ it('asks for the code only after sending returns, and clears code on submit', as
   expect(root.querySelector('form')).toBeNull()
   expect(button('二维码登录').disabled).toBe(true)
 })
+
+it('shows one explicit owner scan action, then a separate confirmation, never a simulated QR', async () => {
+  const f = await setup()
+  f.props.mode = 'qr'
+  f.props.view = { state: 'verification_pending', cliLogin: true, loginSession: 'scan_required', sequence: 2, expiresAt: '2026-12-03T12:00:00Z', frame: null } as ChannelLoginView
+  await nextTick()
+  expect(button('打开扫码登录')).toBeDefined()
+  expect(button('我已扫码')).toBeUndefined()
+  expect(root.querySelector('img')).toBeNull()
+  button('打开扫码登录').click(); expect(f.action).toHaveBeenLastCalledWith({ kind: 'refresh' })
+  f.props.view = { ...f.props.view, loginSession: 'scanning' }; await nextTick()
+  expect(button('我已扫码，确认并保存')).toBeDefined()
+  button('我已扫码，确认并保存').click(); expect(f.verify).toHaveBeenCalledOnce()
+  expect(root.textContent).toContain('当前用户的连接')
+})
