@@ -2,7 +2,7 @@
 
 ## 1. 范围和部署
 
-每个优渥用户在当前企业内最多绑定 **一个有效 BOSS 招聘账号**。不同用户使用各自授权的账号，不设全局共享账号、账号池或发布时的账号选择器。目标运行环境是 Windows 本机：优渥现有 Node API 使用固定版本的 `boss-agent-cli`，按操作启动子进程。前端继续访问优渥 API。不新增 FastAPI、HTTP Connector、MCP 或独立 worker，不解析交互向导。若用户和执行 CLI 的主机不在同一台机器，不能假定后端可以读取用户电脑上已打开的浏览器。
+每个优渥用户在当前企业内最多绑定 **一个有效 BOSS 招聘账号**。不同用户使用各自授权的账号，不设全局共享账号、账号池或发布时的账号选择器。桌面试点使用现有 Node API 调用固定版本的 `boss-agent-cli`，按操作启动子进程。请参阅[用户本机登录部署](./boss-cli-local-desktop.md)了解 Windows、macOS 和手机端边界。不新增 FastAPI、HTTP Connector、MCP 或独立 worker，不解析交互向导。若用户和执行 CLI 的主机不在同一台机器，不能假定后端可以读取用户电脑上已打开的浏览器。
 
 复用现有按 `organizationId + ownerUserId` 隔离的渠道连接，约束每组只有一个有效 BOSS 连接。CLI 可执行文件路径统一配置，后端按 `organizationId + ownerUserId + provider + connectionId` 分配唯一专属 `data-dir`，只允许执行服务账户访问。客户端不能传目录、浏览器调试地址或命令；优渥不读取 Cookie。数据库再由 `channel_boss_cli_bindings` 的 `(organization_id, owner_user_id)` 主键和 `account_key` 唯一约束保证：同一平台用户只能绑定一个 BOSS 连接，同一 BOSS 招聘者/公司只能绑定一个平台用户。历史保留原连接与账号归属，停用连接会阻止新动作，但不等于退出 BOSS。
 

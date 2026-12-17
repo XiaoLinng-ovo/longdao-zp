@@ -2,6 +2,8 @@ import { parseChannelLoginAction, type BrowserChannelProvider, type ChannelConne
 import { readJson } from '../../../body.js'
 import { HttpError, type RequestContext } from '../../../http.js'
 import { sendSuccess } from '../../../response.js'
+import { isTrustedProxyAddress } from '../../../auth/client-ip.js'
+import { requestOrigin } from '../../../auth/request-origin.js'
 import { ChannelConnectionConflictError, ChannelConnectionHasHistoryError, ChannelConnectionNotFoundError, type ChannelFoundationStore } from './foundation-store.js'
 import { ChannelScopeError, normalizeChannelScope } from './scope.js'
 import { ChannelLoginError } from './login-store.js'
@@ -11,6 +13,14 @@ export type PersonalConnectionStore = Pick<ChannelFoundationStore,
   'createConnection' | 'getConnection' | 'listConnectionPage' | 'updateConnection' | 'deleteUnusedConnection'>
 const prefix = '/api/v1/channel-connections'
 const invalid = () => new HttpError(400, 'CHANNEL_CONNECTION_INPUT_INVALID', '连接参数无效，请检查后重试')
+
+export function isLocalCliRequest(context: RequestContext): boolean {
+  const origin = requestOrigin(context.req)
+  if (!origin || !isTrustedProxyAddress(context.req.socket.remoteAddress, '127.0.0.1/8,::1')) return false
+  const source = context.req.headers.origin
+  return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(origin).hostname)
+    && (source === undefined || source === origin)
+}
 
 function exactKeys(body: Record<string, unknown>, keys: string[]): void {
   if (Object.keys(body).some(key => !keys.includes(key)) || keys.some(key => !Object.hasOwn(body, key))) throw invalid()
@@ -42,10 +52,11 @@ export async function handleChannelConnectionRequest(context: RequestContext,
   const method = context.req.method
   context.res.setHeader('cache-control', 'private, no-store')
   if (path === `${prefix}/capabilities` && method === 'GET') {
-    const capabilities: ChannelConnectionCapabilities = { managementEnabled: enabled, loginEnabled: enabled && allowedProviders.includes('boss') && !!login,
+    const canUseLogin = enabled && allowedProviders.includes('boss') && !!login && (!login.cli || isLocalCliRequest(context))
+    const capabilities: ChannelConnectionCapabilities = { managementEnabled: enabled, loginEnabled: canUseLogin,
       ...(enabled && allowedProviders.includes('boss') && login?.cli ? { bossCliLogin: true } : {}),
-      publishingEnabled: enabled && allowedProviders.includes('boss') && !!login?.publication && publicationEnabled,
-      messagingEnabled: enabled && allowedProviders.includes('boss') && !!login?.publication && publicationEnabled, providers: enabled ? [...allowedProviders] : [] }
+      publishingEnabled: canUseLogin && !!login?.publication && publicationEnabled,
+      messagingEnabled: canUseLogin && !!login?.publication && publicationEnabled, providers: enabled ? [...allowedProviders] : [] }
     sendSuccess(context, capabilities)
     return
   }
@@ -55,6 +66,8 @@ export async function handleChannelConnectionRequest(context: RequestContext,
     const loginMatch = path.match(/^\/api\/v1\/channel-connections\/([^/]+)\/login(?:\/([^/]+)(?:\/(action))?)?$/)
     if (loginMatch) {
       if (!login) throw new ChannelLoginError(503, 'CHANNEL_LOGIN_DISABLED', '平台登录试点尚未启用')
+      if (login.cli && !isLocalCliRequest(context))
+        throw new ChannelLoginError(403, 'BOSS_CLI_LOCAL_DESKTOP_REQUIRED', '请在运行优渥 API 和 BOSS CLI 的电脑上打开本机端入口')
       const scope = normalizeChannelScope({ organizationId: auth.user.workspaceId, ownerUserId: auth.user.id,
         provider: 'boss', connectionId: loginMatch[1]! })
       const connection = await store.getConnection(scope.connectionId)
@@ -118,6 +131,8 @@ export async function handleChannelConnectionRequest(context: RequestContext,
     }
     if (action === 'logout') {
       if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 POST')
+      if (login?.cli && !isLocalCliRequest(context))
+        throw new ChannelLoginError(403, 'BOSS_CLI_LOCAL_DESKTOP_REQUIRED', '请在运行优渥 API 和 BOSS CLI 的电脑上打开本机端入口')
       if (!login?.logout) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_LOGOUT_UNSUPPORTED', '当前执行模式不支持退出 BOSS 登录')
       const body = await readJson(context)
       exactKeys(body, ['expectedRevision', 'confirmed'])
@@ -129,6 +144,8 @@ export async function handleChannelConnectionRequest(context: RequestContext,
     }
     if (action === 'recover') {
       if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 POST')
+      if (login?.cli && !isLocalCliRequest(context))
+        throw new ChannelLoginError(403, 'BOSS_CLI_LOCAL_DESKTOP_REQUIRED', '请在运行优渥 API 和 BOSS CLI 的电脑上打开本机端入口')
       if (!login?.recover) throw new ChannelLoginError(409, 'CHANNEL_LOGIN_RECOVERY_UNSUPPORTED', '当前执行模式不支持恢复旧会话')
       const body = await readJson(context)
       exactKeys(body, ['expectedRevision', 'confirmed'])

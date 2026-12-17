@@ -35,7 +35,7 @@ import { ChannelPublicationStore } from './integrations/channels/automation/publ
 import { handleChannelPublicationRequest } from './integrations/channels/automation/publication-routes.js';
 import { ChannelPublicationExecutionStore } from './integrations/channels/automation/publication-execution-store.js';
 import { ChannelPublicationExecutionService } from './integrations/channels/automation/publication-execution-service.js';
-import { handleChannelConnectionRequest } from './integrations/channels/automation/connection-routes.js';
+import { handleChannelConnectionRequest, isLocalCliRequest } from './integrations/channels/automation/connection-routes.js';
 import { createConfiguredChannelLogin } from './integrations/channels/automation/login-service.js';
 import type { Pool } from 'pg';
 import { MemoryResumeImportStore, PostgresResumeImportStore, ResumeImportError, ResumeImportService } from './recruiting/resume-import.js';
@@ -2052,6 +2052,8 @@ const routeMiddleware: Middleware = async (context, next) => {
         if (method !== 'POST') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '此接口仅支持 POST');
         if (!channelLogin?.cli || !await channelManagementEnabled() || !(await adminService.getChannelSettings()).boss.enabled)
           throw new HttpError(403, 'BOSS_WORKBENCH_DISABLED', 'BOSS CLI 招聘工作台未启用');
+        if (!isLocalCliRequest(context))
+          throw new HttpError(403, 'BOSS_CLI_LOCAL_DESKTOP_REQUIRED', '请在运行优渥 API 和 BOSS CLI 的电脑上打开本机端入口');
         context.res.setHeader('cache-control', 'private, no-store');
         const body = await readJson(context);
         if (body.action === 'import-online' || body.action === 'import-attachment') requireRole(auth, CANDIDATE_WRITE_ROLES);
@@ -2080,7 +2082,7 @@ const routeMiddleware: Middleware = async (context, next) => {
         const publicationHistory = new ChannelPublicationExecutionStore(pool, auth.user.workspaceId!, auth.user.id);
         await handleChannelPublicationRequest(context, job,
           (organizationId, ownerUserId) => new ChannelPublicationStore(pool, organizationId, ownerUserId),
-          await channelManagementEnabled(), await channelPublicationEnabled() && channelLogin
+          await channelManagementEnabled(), await channelPublicationEnabled() && channelLogin && (!channelLogin.cli || isLocalCliRequest(context))
             ? new ChannelPublicationExecutionService({ organizationId: auth.user.workspaceId!, ownerUserId: auth.user.id, provider: 'boss' },
               publicationHistory,
               new ChannelPublicationStore(pool, auth.user.workspaceId!, auth.user.id), channelLogin,

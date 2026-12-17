@@ -68,11 +68,7 @@ export function readChannelLoginConfig(enabled: boolean, env: Environment = proc
           || !lstatSync(executable).isFile() || !lstatSync(root).isDirectory()) throw invalid()
         const rootPath = realpathSync(root)
         const realExecutable = realpathSync(executable)
-        const tool = env.BOSS_CLI_PYTHON?.trim()
-          ? realpathSync(env.BOSS_CLI_PYTHON.trim())
-          : join(realExecutable, '..', 'python.exe')
-        if (env.BOSS_CLI_PYTHON?.trim() && !lstatSync(tool).isFile()) throw invalid()
-        cli = { executable: realExecutable, root: rootPath, ...(env.BOSS_CLI_PYTHON?.trim() ? { python: tool } : {}) }
+        cli = { executable: realExecutable, root: rootPath }
       } catch { throw invalid() }
     }
     return { mode, capacity, activeKeyId, keys, endpoint, token, cli }

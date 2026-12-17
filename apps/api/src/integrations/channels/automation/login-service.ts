@@ -23,6 +23,7 @@ export interface ChannelLoginService {
 }
 interface Entry {
   scope: ChannelConnectionScope
+  purpose: 'login' | 'publication' | 'inspection'
   reservation: LoginReservation
   child: LoginChild
   sequence: number
@@ -44,20 +45,6 @@ interface Entry {
 }
 const unavailable = () => new ChannelLoginError(404, 'CHANNEL_LOGIN_NOT_FOUND', '登录会话不存在或不属于当前账号')
 const stale = () => new ChannelLoginError(409, 'CHANNEL_LOGIN_STALE', '登录画面已变化，请刷新后重试')
-async function randomFreeLoopbackPort(): Promise<number> {
-  const { createServer } = await import('node:net')
-  return await new Promise<number>((ok, fail) => {
-    const server = createServer()
-    server.once('error', fail)
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address()
-      if (!address || typeof address === 'string' || address.port < 20000 || address.port > 60999) {
-        server.close(); fail(new Error('CHANNEL_LOGIN_CONFIGURATION_INVALID')); return
-      }
-      server.close(error => error ? fail(error) : ok(address.port))
-    })
-  })
-}
 const nativeAccount = (scope: ChannelConnectionScope) => 'platform-' + createHash('sha256').update(channelScopeKey(scope)).digest('hex').slice(0, 48)
 
 export class LocalChannelLoginService implements ChannelLoginService {
@@ -221,7 +208,7 @@ export class LocalChannelLoginService implements ChannelLoginService {
       await this.store.finish(scope, reservation.sessionId, this.runtimeId, null)
       throw error
     }
-    const entry: Entry = { scope, reservation, child, sequence: 1, busy: true, lastAction: this.now(), terminal: null }
+    const entry: Entry = { scope, purpose, reservation, child, sequence: 1, busy: true, lastAction: this.now(), terminal: null }
     this.entries.set(reservation.sessionId, entry)
     try {
       let storageState: unknown
@@ -467,6 +454,15 @@ export class LocalChannelLoginService implements ChannelLoginService {
       }
       if (this.now() >= Date.parse(entry.reservation.expiresAt)) {
         await this.stop(entry.scope, id).catch(() => undefined)
+      } else if (this.cli && entry.purpose === 'login') {
+        // The verified result must not depend on an active Web tab.
+        entry.busy = true
+        try {
+          if (!entry.pendingEnvelope) await this.store.assertActive(entry.scope, id, this.runtimeId)
+          if (entry.saveRequested) await this.save(entry)
+          else await this.render(entry)
+        } catch { /* A background check can retry without cancelling the login. */ }
+        finally { entry.busy = false }
       }
     }
   }
@@ -487,11 +483,7 @@ export function createConfiguredChannelLogin(pool: RepositoryPool, enabled: bool
   if (!config) return undefined
   try {
     const native = config.mode === 'native'
-    const child = config.cli ? () => {
-      const cli = config.cli!
-      return bossCliLoginChild({ ...cli, browserPort: randomFreeLoopbackPort,
-        ...(cli.python ? { python: cli.python } : {}) })
-    }
+    const child = config.cli ? () => bossCliLoginChild(config.cli!)
       : config.endpoint ? () => remoteLoginChild(config.endpoint!, config.token, native) : () => spawnDesktopLoginChild()
     return new LocalChannelLoginService(new PostgresChannelLoginStore(pool),
       new ChannelCredentialCipher(config.keys, config.activeKeyId), child, config.capacity, 'chromium', Date.now, true, native, !!config.cli)

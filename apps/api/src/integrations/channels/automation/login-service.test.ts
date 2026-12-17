@@ -11,7 +11,7 @@ import { bossCliAccountRef } from './boss-cli-child.js'
 
 const scope: ChannelConnectionScope = { organizationId: '11111111-1111-4111-8111-111111111111',
   ownerUserId: '22222222-2222-4222-8222-222222222222', provider: 'boss', connectionId: '33333333-3333-4333-8333-333333333333' }
-function fixture(desktop = false, sms = false, guided = false) {
+function fixture(desktop = false, sms = false, guided = false, cli = false) {
   let verified = false
   let now = Date.parse('2026-12-03T00:00:00Z'), active = true, pageState = 'waiting_login', failStop = false
   let viewFailures = 0, frameNotReadyFailures = 0
@@ -50,12 +50,14 @@ function fixture(desktop = false, sms = false, guided = false) {
       if (method === 'view') {
         if (frameNotReadyFailures > 0) { frameNotReadyFailures--; throw new ChannelLoginError(503, 'DESKTOP_FRAME_NOT_READY', 'not ready') }
         if (viewFailures > 0) { viewFailures--; throw new Error('Transient screenshot failure') }
+        if (cli) return { state: 'verification_pending', cliLogin: true, loginVerified: verified }
         return { state: pageState, pageIssue, frame: pageState === 'waiting_login' ? { width: 1280, height: 800, image: 'data:image/jpeg;base64,/9j/' } : null }
       }
       if (method === 'capture') { events.push('capture'); throw new Error('Unverified state must not be captured') }
       if (method === 'stop') {
         events.push('stop')
         if (failStop) throw new Error('Unknown browser termination')
+        if (cli) return { closed: true, ...(data?.capture ? { accountRef: bossCliAccountRef(scope), bindingKey: 'a'.repeat(64) } : {}) }
         return { closed: true, profileArchive: data?.capture ? Buffer.from('synthetic-profile').toString('base64') : undefined,
           storage: data?.capture ? '{"cookies":[],"origins":[]}' : null }
       }
@@ -64,7 +66,7 @@ function fixture(desktop = false, sms = false, guided = false) {
     abandon() {},
   }
   const cipher = new ChannelCredentialCipher(new Map([['test', randomBytes(32)]]), 'test')
-  const service = new LocalChannelLoginService(store, cipher, () => child, 2, 'chrome', () => now, desktop)
+  const service = new LocalChannelLoginService(store, cipher, () => child, 2, 'chrome', () => now, desktop, false, cli)
   return { service, store, calls, claims, finished, verificationResults, checkpoints, events, recovery, cipher,
     verify: () => { verified = true },
     advance: (ms: number) => { now += ms }, deactivate: () => { active = false },
@@ -74,6 +76,27 @@ function fixture(desktop = false, sms = false, guided = false) {
     leaveLogin: () => { pageState = 'verification_pending' }, returnToLogin: () => { pageState = 'waiting_login' },
     setState: (value: string) => { pageState = value }, blankPage: () => { pageState = 'page_unavailable' }, failClose: () => { failStop = true } }
 }
+test('verified CLI login persists and retries without a browser polling request', async () => {
+  const f = fixture(true, false, false, true)
+  try {
+    const first = await f.service.start(scope, 1)
+    assert.equal(first.state, 'verification_pending')
+    await f.service.sweep()
+    assert.deepEqual(f.events, [])
+    f.verify(); f.failNextSave()
+    await f.service.sweep()
+    assert.deepEqual(f.events, ['stop'])
+    await f.service.sweep()
+    assert.deepEqual(f.events, ['stop', 'finish'])
+    assert.deepEqual(f.verificationResults, [true])
+    assert.equal(f.claims.size, 0)
+    const envelope = f.finished[0] as Parameters<ChannelCredentialCipher['open']>[2]
+    assert.deepEqual(JSON.parse(f.cipher.open(scope, 1, envelope).toString()), {
+      format: 'boss-cli-account-v1', accountRef: bossCliAccountRef(scope), bindingKey: 'a'.repeat(64),
+    })
+    assert.equal((await f.service.read(scope, first.sessionId)).state, 'saved')
+  } finally { await f.service.close() }
+})
 test('desktop save needs no identity fields, closes first, seals a scoped profile and reopens it', async () => {
   const f = fixture(true)
   try {

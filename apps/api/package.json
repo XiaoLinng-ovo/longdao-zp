@@ -8,8 +8,7 @@
   "types": "dist/src/index.d.ts",
   "scripts": {
     "prebuild": "npm --prefix ../../packages/resume-intelligence run build",
-    "build": "tsc -p tsconfig.json && node scripts/copy-channel-assets.mjs",
-    "postbuild:production": "node scripts/copy-channel-assets.mjs",
+    "build": "tsc -p tsconfig.json",
     "prebuild:production": "npm --prefix ../../packages/resume-intelligence run build",
     "build:production": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",

@@ -4,7 +4,6 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync
 import { lstat, mkdtemp, readFile, rmdir, unlink } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { fileURLToPath } from 'node:url'
 import { ChannelLoginError } from './login-store.js'
 import type { LoginChild } from './login-child.js'
 import { channelScopeKey, normalizeChannelScope } from './scope.js'
@@ -18,9 +17,9 @@ const compactText = (value: unknown, max = 200) => typeof value === 'string' ? v
 const unavailable = () => new ChannelLoginError(503, 'BOSS_CLI_UNAVAILABLE', 'BOSS CLI 不可用，请检查运行配置')
 const reauthorize = () => new ChannelLoginError(409, 'BOSS_CLI_LOGIN_REQUIRED', '请先在招聘渠道完成 BOSS 招聘者登录及核验')
 const interrupted = () => new ChannelLoginError(503, 'BOSS_CLI_RESULT_UNKNOWN', 'BOSS CLI 结果不明，请勿重复提交')
-export interface BossCliOptions { executable: string; root: string; browserPort?: () => Promise<number>; python?: string; browserEndpoint?: string; assistant?: string }
+export interface BossCliOptions { executable: string; root: string }
 export interface BossCliRun { result: Promise<Json>; exited: Promise<void> }
-export type BossCliStart = (options: BossCliOptions, dir: string, args: readonly string[], command: string, input?: Json, endpoint?: string) => BossCliRun
+export type BossCliStart = (options: BossCliOptions, dir: string, args: readonly string[], command: string, input?: Json) => BossCliRun
 
 function cliEnvironment() {
   const env = Object.fromEntries(['SystemRoot', 'WINDIR', 'PATH', 'Path', 'TEMP', 'TMP', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME', 'ProgramFiles', 'ProgramFiles(x86)']
@@ -48,17 +47,10 @@ export async function preflightBossCli(options: BossCliOptions) {
 }
 
 export function startBossCli(options: BossCliOptions, dir: string, actualArgs: readonly string[], command: string, input?: Json): BossCliRun {
-  return spawnBossCli(options.executable, dir, actualArgs, command, input, options.browserEndpoint)
+  return spawnBossCli(options.executable, dir, actualArgs, command, input)
 }
-export function spawnBossCli(executable: string, dir: string, actualArgs: readonly string[], command: string, input?: Json, endpoint?: string): BossCliRun {
-  // A tenant browser uses a process-owned endpoint, not a fixed port shared by
-  // different users. Both `boss login --cdp-url` and later CDP operations use
-  // that exact endpoint and never fall back to a desktop Chrome profile.
-  const extra = endpoint ? ['--cdp-url', endpoint, '--browser-source', 'stored-cookie'] : []
-  const args = command === 'login'
-    ? [...actualArgs.filter(value => value !== '--isolated-browser'), ...extra]
-    : [...actualArgs]
-  const child = spawn(executable, ['--json', '--platform', 'zhipin', '--role', 'recruiter', '--data-dir', dir, ...args], {
+export function spawnBossCli(executable: string, dir: string, actualArgs: readonly string[], command: string, input?: Json): BossCliRun {
+  const child = spawn(executable, ['--json', '--platform', 'zhipin', '--role', 'recruiter', '--data-dir', dir, ...actualArgs], {
     cwd: dirname(executable), shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
     env: cliEnvironment(),
   })
@@ -144,23 +136,15 @@ function snapshotOf(raw: Json, content: Json, identity: Identity, warnings: unkn
   return { identity: { 招聘者: identity.recruiter, 公司名称: identity.company }, fields, assistant: 'disabled', warnings: notices }
 }
 
-export function bossCliLoginChild(options: BossCliOptions, start: BossCliStart = (o, d, a, c, i, endpoint) => spawnBossCli(o.executable, d, a, c, i, endpoint)): LoginChild {
+export function bossCliLoginChild(options: BossCliOptions, start: BossCliStart = startBossCli): LoginChild {
   let dir: string | undefined, rootDir: string | undefined, accountRef: string | undefined, expectedKey: string | undefined
   let identity: Identity | undefined, running = false, abandoned = false, stopped = false
   let loginState: 'idle' | 'ready' | 'failed' = 'idle'
   let scanStarted = false
-  let loginReason = '请在本机打开的 BOSS 窗口扫码或使用手机号登录'
+  let loginReason = '浏览器会在运行优渥 API 的电脑上打开；请在该电脑完成扫码或手机号登录'
   let prepared: { id: string; digest: string; expires: number } | undefined
   let inFlight: BossCliRun | undefined
-  let browserPort = 0
-  let browserProcess: ReturnType<typeof spawn> | undefined
-  let browserStarting = false
   let scanDir: string | undefined
-  // Both source (src/...) and compiled (dist/src/...) trees keep this helper in
-  // the same source automation directory. Never search unrelated install homes.
-  const compiledRoot = dirname(fileURLToPath(import.meta.url))
-  const assistant = options.assistant ?? (existsSync(join(compiledRoot, 'boss-cli-qr.py')) ? join(compiledRoot, 'boss-cli-qr.py')
-    : resolve(compiledRoot, '..', '..', '..', '..', '..', 'src', 'integrations', 'channels', 'automation', 'boss-cli-qr.py'))
 
   function safeChildDirectory(root: string, path: string): string {
     const resolved = resolve(path)
@@ -181,57 +165,11 @@ export function bossCliLoginChild(options: BossCliOptions, start: BossCliStart =
     if (!rootDir) throw unavailable()
     if (!scanDir) scanDir = safeChildDirectory(rootDir, mkdtempSync(join(rootDir, '.boss-login-')))
   }
-  async function stopBrowser() {
-    // Do not even ask a helper to stop until it is up; a not-yet-ready window
-    // has no verified identity and will be closed instead of reused.
-    const child = browserProcess
-    if (!child) return true
-    browserProcess = undefined
-    if (child.exitCode !== null) return true
-    return await new Promise<boolean>(resolve => {
-      let done = false
-      const finish = (value: boolean) => { if (!done) { done = true; clearTimeout(timer); resolve(value) } }
-      const timer = setTimeout(() => { try { child.kill() } catch {} finish(false) }, 4000)
-      child.once('close', () => finish(true))
-      try { child.stdin?.write('stop\n') } catch { finish(true) }
-    })
-  }
-  async function startBrowser() {
-    if (!scanDir || !options.browserPort) return
-    const chosen = await options.browserPort()
-    if (!Number.isInteger(chosen) || chosen < 20000 || chosen > 60999) throw unavailable()
-    browserPort = chosen
-    const helperPython = options.python || join(dirname(options.executable), 'python.exe')
-    // `python.exe` sits alongside boss.exe in the same scoped runtime.
-    if (!existsSync(helperPython)) throw unavailable()
-    const child: ReturnType<typeof spawn> = spawn(helperPython,
-      [assistant, 'browser', String(chosen), scanDir], { cwd: rootDir, windowsHide: true,
-        stdio: ['pipe', 'ignore', 'ignore'], env: cliEnvironment() })
-    browserProcess = child
-    const stdout = child.stdout
-    browserStarting = true
-    try {
-      await new Promise<void>((resolve, reject) => {
-        let text = '', done = false
-        const finish = (error?: Error) => { if (done) return; done = true; clearTimeout(timer); error ? reject(error) : resolve() }
-        const timer = setTimeout(() => finish(new Error('browser timeout')), 20000)
-        child.once('error', () => finish(new Error('browser start failed')))
-        child.once('close', () => finish(new Error('browser closed')))
-        stdout?.on('data', (chunk: Buffer) => {
-          text += chunk.toString('utf8')
-          if (text.includes('BOSS_BROWSER_READY')) finish()
-        })
-      })
-    } catch (error) {
-      await stopBrowser()
-      throw error
-    } finally { browserStarting = false }
-  }
   function commitLoginStaging(): boolean {
     if (!scanDir) return false
     if (!rootDir || !accountRef || !existsSync(scanDir)) throw unavailable()
     const credential = join(scanDir, 'auth', 'session.enc')
-    if (!existsSync(credential)) {
+    if (!existsSync(credential) || !lstatSync(credential).isFile() || lstatSync(credential).isSymbolicLink()) {
       removeLoginStaging(scanDir); scanDir = undefined; dir = undefined
       return false
     }
@@ -249,8 +187,7 @@ export function bossCliLoginChild(options: BossCliOptions, start: BossCliStart =
   }
   async function run(args: readonly string[], command: string, input?: Json): Promise<Json> {
     if (!dir || abandoned || stopped || inFlight) throw unavailable()
-    const active = start(options, dir, args, command, input, browserPort && (command === 'login' || command === 'hr.whoami')
-      ? `http://127.0.0.1:${browserPort}` : undefined)
+    const active = start(options, dir, args, command, input)
     inFlight = active
     void active.exited.then(() => { if (inFlight === active) inFlight = undefined })
     const result = await active.result
@@ -258,46 +195,23 @@ export function bossCliLoginChild(options: BossCliOptions, start: BossCliStart =
     return result
   }
   async function verify(): Promise<Identity> {
-    try {
-      const fresh = identityOf(await run(['hr', 'whoami', '--binding'], 'hr.whoami'))
-      if (expectedKey && expectedKey !== fresh.key) throw new ChannelLoginError(409, 'BOSS_CLI_ACCOUNT_MISMATCH', '当前招聘者或公司与原绑定不一致，未覆盖原账号')
-      return fresh
-    } catch (error) {
-      if (expectedKey && !scanStarted && error instanceof ChannelLoginError && error.code === 'BOSS_CLI_LOGIN_REQUIRED') return undefined as unknown as Identity
-      throw error
-    }
+    const fresh = identityOf(await run(['hr', 'whoami', '--binding'], 'hr.whoami'))
+    if (expectedKey && expectedKey !== fresh.key) throw new ChannelLoginError(409, 'BOSS_CLI_ACCOUNT_MISMATCH', '当前招聘者或公司与原绑定不一致，未覆盖原账号')
+    return fresh
   }
   async function authorize() {
     running = true
-    const isScanRequest = !scanStarted
     scanStarted = true
     try {
-      if (expectedKey && !isScanRequest) {
-        identity = undefined
+      if (expectedKey) {
         try { identity = await verify() } catch (error) {
           if (!(error instanceof ChannelLoginError) || !['BOSS_CLI_LOGIN_REQUIRED', 'BOSS_CLI_ACCOUNT_MISMATCH'].includes(error.code)) throw error
         }
-        if (identity) scanStarted = true
-        else if (!scanDir) openLoginStaging()
-        if (!identity && !stopped && !abandoned) {
-          const staging = scanDir
-          if (!staging) throw unavailable()
-          await startBrowser()
-          const prior = dir
-          dir = staging
-          try {
-            await run(['login', '--isolated-browser', '--timeout', '180'], 'login')
-            dir = prior
-            if (!stopped && !abandoned) identity = await verify()
-          } catch (error) { dir = prior; throw error }
-        }
-
-      } else if (!identity && !stopped && !abandoned) {
-        if (!scanDir) openLoginStaging()
-        const staging = scanDir
-        if (!staging) throw unavailable()
-        await startBrowser()
-        dir = staging
+      }
+      if (!identity && !stopped && !abandoned) {
+        openLoginStaging()
+        if (!scanDir) throw unavailable()
+        dir = scanDir
         await run(['login', '--isolated-browser', '--timeout', '180'], 'login')
         if (!stopped && !abandoned) identity = await verify()
       }
@@ -313,16 +227,15 @@ export function bossCliLoginChild(options: BossCliOptions, start: BossCliStart =
     async request(method, data = {}) {
       if (method === 'stop') {
         // A timed-out child may still be alive; do not release the database claim.
-        if (running || inFlight || browserStarting) { stopped = true; return { closed: false } }
+        if (running || inFlight) { stopped = true; return { closed: false } }
         stopped = true
-        if (await stopBrowser() === false) {
-          if (scanDir) removeLoginStaging(scanDir)
+        let captured = data.capture === true && !!identity
+        if (captured && scanDir) captured = commitLoginStaging()
+        else if (scanDir) {
+          removeLoginStaging(scanDir)
           scanDir = undefined
-          return { closed: false }
         }
-        if (identity) { if (!commitLoginStaging() && scanDir) { removeLoginStaging(scanDir); scanDir = undefined } }
-        else if (scanDir) { removeLoginStaging(scanDir); scanDir = undefined }
-        return { closed: true, ...(data.capture && identity ? { accountRef, bindingKey: identity.key } : {}) }
+        return { closed: true, ...(captured && identity ? { accountRef, bindingKey: identity.key } : {}) }
       }
       if (abandoned || stopped) throw unavailable()
       if (method === 'init') {

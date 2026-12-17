@@ -244,3 +244,34 @@ test('login API binds authenticated scope and validates gesture/sequence before 
     assert.deepEqual(events, ['start', 'read', 'act', 'stop'])
   } finally { login = undefined }
 })
+
+test('public gateway can show CLI binding state but cannot launch the host browser', async () => {
+  current = record()
+  let launches = 0
+  const view = { sessionId: otherId, state: 'verification_pending' as const, sequence: 1, expiresAt: '2026-12-03T00:10:00Z', frame: null }
+  login = {
+    cli: true,
+    async start() { launches++; return view },
+    async read() { throw new Error('unexpected read') },
+    async act() { throw new Error('unexpected act') },
+    async stop() { throw new Error('unexpected stop') },
+    async recover() { throw new Error('unexpected recovery') },
+    async close() {},
+  }
+  const path = `/${connectionId}/login`
+  const gateway = { 'x-forwarded-host': 'recruit.example.test', 'x-forwarded-proto': 'https' }
+  try {
+    const available = await (await request('/capabilities', 'GET', undefined, gateway)).json()
+    assert.equal(available.data.bossCliLogin, true)
+    assert.equal(available.data.loginEnabled, false)
+    const response = await request(path, 'POST', { expectedRevision: 1 }, gateway)
+    assert.equal(response.status, 403)
+    assert.equal((await response.json()).error.code, 'BOSS_CLI_LOCAL_DESKTOP_REQUIRED')
+    assert.equal((await request(`/${connectionId}/recover`, 'POST', { expectedRevision: 1, confirmed: true }, gateway)).status, 403)
+    assert.equal((await request(`/${connectionId}/logout`, 'POST', { expectedRevision: 1, confirmed: true }, gateway)).status, 403)
+    assert.equal((await request(path, 'POST', { expectedRevision: 1 }, { origin: 'https://other.example.test' })).status, 403)
+    assert.equal(launches, 0)
+    assert.equal((await request(path, 'POST', { expectedRevision: 1 }, { origin: 'http://127.0.0.1:5180', 'x-forwarded-host': '127.0.0.1:5180' })).status, 201)
+    assert.equal(launches, 1)
+  } finally { login = undefined }
+})

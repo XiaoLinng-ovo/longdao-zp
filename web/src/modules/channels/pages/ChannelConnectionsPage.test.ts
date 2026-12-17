@@ -61,6 +61,13 @@ describe('personal recruitment channel management', () => {
     expect(root.textContent).toContain('岗位发布与消息任务未启用')
     expect(api.listPersonalConnections).toHaveBeenCalledWith(undefined)
   })
+  it('shows the desktop requirement without offering host-browser login from a public entry', async () => {
+    api.getConnectionCapabilities.mockResolvedValue({ ...capabilities, bossCliLogin: true })
+    mount(); await flush()
+    expect(root.textContent).toContain('当前入口不支持桌面登录')
+    expect(namedButton('登录 上海招聘账号')).toBeNull()
+    expect(root.textContent).toContain('上海招聘账号')
+  })
   it('fails closed when management is disabled or capabilities cannot load', async () => {
     api.getConnectionCapabilities.mockResolvedValue({ ...capabilities, managementEnabled: false })
     mount(); await flush()
