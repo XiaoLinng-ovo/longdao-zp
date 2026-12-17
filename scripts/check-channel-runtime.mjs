@@ -1,6 +1,6 @@
 import { createDatabasePool } from '../apps/api/dist/src/db/connection.js'
 import { PlatformRuntimeSettingsStore, readSystemSetting } from '../apps/api/dist/src/admin/platform-runtime-settings.js'
-import { readChannelLoginConfig } from '../apps/api/dist/src/integrations/channels/automation/login-config.js'
+import { resolveChannelLoginConfig } from '../apps/api/dist/src/integrations/channels/automation/login-runtime-settings.js'
 import { preflightBossCli } from '../apps/api/dist/src/integrations/channels/automation/boss-cli-child.js'
 import { desktopLoginOptions } from '../apps/api/dist/src/integrations/channels/automation/desktop-login-child.js'
 import { preflightDesktop } from '../apps/api/dist/src/integrations/channels/automation/desktop-broker.js'
@@ -12,7 +12,7 @@ try {
     pool,
     readSetting: readSystemSetting,
     readIntegrations: database => new PlatformRuntimeSettingsStore(database).get('channel_integrations'),
-    readLoginConfig: readChannelLoginConfig,
+    readLoginConfig: (enabled, env) => resolveChannelLoginConfig(pool, enabled, env),
     desktopOptions: desktopLoginOptions,
     preflight: preflightDesktop,
     preflightCli: preflightBossCli,

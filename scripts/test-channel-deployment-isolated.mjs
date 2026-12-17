@@ -29,7 +29,8 @@ try {
   await pool.query("INSERT INTO public.organization_members(organization_id,user_id,role) VALUES($1,$2,'owner')", [organizationId, ownerUserId])
   const schema = (await pool.query('SELECT public.initialize_organization_schema($1) AS name', [organizationId])).rows[0].name
   const { ChannelFoundationStore } = await load('integrations/channels/automation/foundation-store')
-  const { createConfiguredChannelLogin } = await load('integrations/channels/automation/login-service')
+  const { createChannelLoginFromConfig, createConfiguredChannelLogin } = await load('integrations/channels/automation/login-service')
+  const { importChannelLoginConfig, resolveChannelLoginConfig } = await load('integrations/channels/automation/login-runtime-settings')
   const { createDesktopBroker } = await load('integrations/channels/automation/desktop-broker')
   const foundation = new ChannelFoundationStore(pool, organizationId, ownerUserId)
   const connection = await foundation.createConnection('boss', 'Deployment fixture')
@@ -90,7 +91,9 @@ try {
   await pool.query("UPDATE public.system_settings SET value='true'::jsonb WHERE key='runtime.channel_connection_management'")
   console.log('PASS doctor CLI reads PostgreSQL and encrypted provider settings, rejects wrong bearer and ignores legacy env switches')
   const save = async () => {
-    service = createConfiguredChannelLogin(pool, true)
+    service = process.env.CHANNEL_LOGIN_CONFIG_INSTANCE
+      ? createChannelLoginFromConfig(pool, await resolveChannelLoginConfig(pool, true))
+      : createConfiguredChannelLogin(pool, true)
     assert.ok(service)
     const current = await foundation.getConnection(connection.id)
     const view = await service.start(scope, current.revision)
@@ -112,13 +115,38 @@ try {
   await writeFile(keyring, JSON.stringify({ old: oldKey, current: newKey }), { mode: 0o600 })
   process.env.CHANNEL_CREDENTIAL_KEY_ID = 'current'
   await startBroker()
+  process.env.CHANNEL_LOGIN_CONFIG_INSTANCE = 'server-test'
+  const args = ['scripts/import-channel-login-config.mjs']
+  const execOptions = { cwd: root, env: process.env, windowsHide: true, timeout: 15000 }
+  const dry = JSON.parse((await execute(process.execPath, args, execOptions)).stdout)
+  assert.equal(dry.applied, false)
+  await assert.rejects(resolveChannelLoginConfig(pool, true), /CHANNEL_LOGIN_DB_CONFIG_MISSING/)
+  const imported = JSON.parse((await execute(process.execPath, [...args, '--apply'], execOptions)).stdout)
+  assert.equal(imported.applied, true)
+  const { value } = (await pool.query("SELECT value FROM public.system_settings WHERE key='platform_runtime:channel_login:server-test'")).rows[0]
+  assert.deepEqual(value.values, {})
+  assert.match(value.secrets_ciphertext, /^v1\./)
+  for (const secret of [token, oldKey, newKey, keyring]) assert.ok(!JSON.stringify(value).includes(secret))
+  assert.equal((await pool.query("SELECT count(*)::int AS count FROM public.platform_audit_logs WHERE action='admin.channel_login:server-test.update' AND actor_user_id IS NULL")).rows[0].count, 1)
+  await assert.rejects(resolveChannelLoginConfig(pool, true, { ...process.env, CHANNEL_LOGIN_CONFIG_INSTANCE: 'other-host' }), /CHANNEL_LOGIN_DB_CONFIG_MISSING/)
+  await assert.rejects(resolveChannelLoginConfig(pool, true, { ...process.env, AI_CONFIG_ENCRYPTION_KEY: randomBytes(32).toString('base64') }),
+    { code: 'PLATFORM_SETTINGS_DECRYPTION_FAILED' })
+  await new PlatformRuntimeSettingsStore(pool).update('channel_login:incomplete', { config: { CHANNEL_DESKTOP_TRANSPORT: 'remote' } }, ['config'], null)
+  await assert.rejects(resolveChannelLoginConfig(pool, true, { ...process.env, CHANNEL_LOGIN_CONFIG_INSTANCE: 'incomplete' }), /CHANNEL_LOGIN_DB_CONFIG_INVALID/)
+  assert.equal((await importChannelLoginConfig(pool, false)).transport, 'remote')
+  for (const field of ['CHANNEL_DESKTOP_TRANSPORT', 'CHANNEL_DESKTOP_ENDPOINT', 'CHANNEL_DESKTOP_TOKEN', 'CHANNEL_CREDENTIAL_KEY_ID', 'CHANNEL_CREDENTIAL_KEYS_JSON_FILE']) delete process.env[field]
+  process.env.CHANNEL_DESKTOP_ENDPOINT = 'invalid-env-value-must-not-be-read'
+  const fromDb = await doctor()
+  assert.equal(fromDb.result.configurationSource, 'postgresql')
+  assert.equal(fromDb.result.ready, true)
+  assert.equal(fromDb.result.publishingEnabled, false)
   const second = await save()
   assert.equal(restored[1], archive)
   assert.equal(second.keyId, 'current')
   assert.equal(second.revision, first.revision + 1)
   assert.equal((await pool.query('SELECT count(*)::int AS count FROM public.channel_login_runtime_claims')).rows[0].count, 0)
   console.log('PASS production configuration uses the shared login service through authenticated private RPC')
-  console.log('PASS isolated PostgreSQL saves encrypted state and restores it after API/executor recreation and key rotation')
+  console.log('PASS isolated PostgreSQL imports encrypted instance settings and restores pre-import state after executor recreation and key rotation')
   console.log('PASS saved state remains unverified and automation stays disabled; no real platform login was simulated as authenticated')
 } finally {
   try { await service?.close() }

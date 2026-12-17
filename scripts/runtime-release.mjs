@@ -99,7 +99,7 @@ export async function prepareRelease(root, destination, { pnpmCli, pnpmStore, pr
   for (const path of ['db/migrations', 'scripts']) {
     await mkdir(join(destination, path), { recursive: true })
     const names = path === 'scripts' ? ['runtime-config.mjs', 'runtime-log.mjs', 'runtime-role.mjs', 'runtime-doctor.mjs', 'runtime-origin-check.mjs', 'runtime-release.mjs', 'runtime-control.mjs', 'serve-web-production.mjs', 'check-company-schemas.mjs', 'company-data-model.mjs', 'company-data-maintenance.mjs', 'maintenance-company-data.mjs', 'runtime-probes.mjs', 'maintenance-migrations.mjs', 'migration-approval.mjs', 'runtime-recovery-audit.mjs', 'private-recovery-files.mjs', 'ai-configuration-maintenance.mjs', 'source-services.mjs'] : await readdir(join(root, path))
-    for (const name of path === 'scripts' ? [...names, 'check-channel-runtime.mjs'] : names) await cp(join(root, path, name), join(destination, path, name), { errorOnExist: true, force: false })
+    for (const name of path === 'scripts' ? [...names, 'check-channel-runtime.mjs', 'import-channel-login-config.mjs'] : names) await cp(join(root, path, name), join(destination, path, name), { errorOnExist: true, force: false })
     if (path === 'scripts') await cp(join(root, 'scripts/lib/channel-runtime-check.mjs'), join(destination, 'scripts/lib/channel-runtime-check.mjs'), { errorOnExist: true, force: false })
   }
   for (const name of ['company-conflict-repair.mjs','maintenance-five-decisions.mjs','recovery-snapshot.mjs'])

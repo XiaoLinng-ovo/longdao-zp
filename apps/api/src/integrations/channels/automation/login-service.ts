@@ -479,7 +479,10 @@ export class LocalChannelLoginService implements ChannelLoginService {
 }
 
 export function createConfiguredChannelLogin(pool: RepositoryPool, enabled: boolean): LocalChannelLoginService | undefined {
-  const config = readChannelLoginConfig(enabled)
+  return createChannelLoginFromConfig(pool, readChannelLoginConfig(enabled))
+}
+
+export function createChannelLoginFromConfig(pool: RepositoryPool, config: ReturnType<typeof readChannelLoginConfig>): LocalChannelLoginService | undefined {
   if (!config) return undefined
   try {
     const native = config.mode === 'native'

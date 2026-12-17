@@ -2,9 +2,24 @@ import { existsSync, mkdirSync, openSync, closeSync, readFileSync } from 'node:f
 import { spawn } from 'node:child_process'
 import { createConnection } from 'node:net'
 import { isAbsolute, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 
 export async function ensureNativeBoss(root, release, env) {
+  if (env.CHANNEL_LOGIN_CONFIG_INSTANCE !== undefined) {
+    const load = file => import(pathToFileURL(join(release, 'apps/api/dist/src', file + '.js')).href)
+    const { loadDatabaseConfig } = await load('db/config')
+    const { createDatabasePool } = await load('db/connection')
+    const { resolveChannelLoginConfig } = await load('integrations/channels/automation/login-runtime-settings')
+    const pool = createDatabasePool(loadDatabaseConfig(env))
+    try {
+      const config = await resolveChannelLoginConfig(pool, true, env)
+      for (const key of config?.keys.values() ?? []) key.fill(0)
+      if (config?.mode !== 'native') return
+      env = { ...env, BOSS_LOCAL_API_ENDPOINT: config.endpoint.origin, BOSS_LOCAL_API_TOKEN: config.token,
+        BOSS_LOCAL_API_TOKEN_FILE: undefined, CHANNEL_LOGIN_CAPACITY: String(config.capacity) }
+    } finally { await pool.end() }
+  } else if (env.CHANNEL_DESKTOP_TRANSPORT !== 'native') return
   const configured = env.BOSS_LOCAL_API_ENDPOINT ?? ''
   if (process.platform !== 'win32' || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/?$/.test(configured)) throw new Error('BOSS_NATIVE_LOOPBACK_REQUIRED')
   const url = new URL(configured), port = Number(url.port || 80)

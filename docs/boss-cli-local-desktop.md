@@ -33,6 +33,8 @@ pnpm --filter smartrecruit-pro-web build
 node --env-file=.env scripts/check-channel-runtime.mjs
 ```
 
+要把配置留在 PostgreSQL，先给这台电脑的 API 设置独立的 `CHANNEL_LOGIN_CONFIG_INSTANCE`（例如 `desktop-01`），保留原渠道密钥，在同一套本机环境执行 `node --env-file=.env scripts/import-channel-login-config.mjs` 预检，加 `--apply` 才会写入。再运行 Doctor，确认 `configurationSource=postgresql` 和 `ready=true`，然后重启 API。技术细节与回退见 [渠道登录数据库配置](channel-login-postgres-config.md)。
+
 在同一个桌面用户的两个终端分别运行 `node --env-file=.env apps/api/dist/src/index.js` 与 `node --env-file=.env scripts/serve-web-production.mjs`，用该电脑访问 `http://127.0.0.1:5180`。两个监听都只绑定回环；不要将本机端转发给公网，也不要公开浏览器调试端口。
 
 ## 保存、复用与验收

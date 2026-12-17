@@ -36,7 +36,8 @@ import { handleChannelPublicationRequest } from './integrations/channels/automat
 import { ChannelPublicationExecutionStore } from './integrations/channels/automation/publication-execution-store.js';
 import { ChannelPublicationExecutionService } from './integrations/channels/automation/publication-execution-service.js';
 import { handleChannelConnectionRequest, isLocalCliRequest } from './integrations/channels/automation/connection-routes.js';
-import { createConfiguredChannelLogin } from './integrations/channels/automation/login-service.js';
+import { createChannelLoginFromConfig, createConfiguredChannelLogin } from './integrations/channels/automation/login-service.js';
+import { resolveChannelLoginConfig, usesDatabaseChannelLogin } from './integrations/channels/automation/login-runtime-settings.js';
 import type { Pool } from 'pg';
 import { MemoryResumeImportStore, PostgresResumeImportStore, ResumeImportError, ResumeImportService } from './recruiting/resume-import.js';
 import type { AuthService } from './auth/auth-service.js';
@@ -98,7 +99,7 @@ function originIsStrict(): boolean {
   return process.env.NODE_ENV === 'production' || process.env.REQUIRE_CSRF === 'true'
 }
 
-export function createRouteMiddleware(pool: Pool, authService: AuthService): { middleware: Middleware; close(): Promise<void> } {
+export function createRouteMiddleware(pool: Pool, authService: AuthService) {
 const roleReviewQueue = new SemanticRoleQueue(pool);
 const recruitingService = new RecruitingService(undefined, undefined, undefined,
   process.env.NODE_ENV === 'test' ? undefined : new NormalizedRecruitingRepository(pool), undefined,
@@ -138,7 +139,9 @@ const dingTalkJobSync = new DingTalkJobSyncService(
   { platformBaseUrl: process.env.PLATFORM_BASE_URL || 'http://127.0.0.1:5174' },
 );
 const usePostgres = process.env.NODE_ENV !== 'test';
-const channelLogin = createConfiguredChannelLogin(pool, usePostgres);
+const databaseChannelLogin = usePostgres && usesDatabaseChannelLogin();
+let configuredChannelLogin = createConfiguredChannelLogin(pool, usePostgres && !databaseChannelLogin);
+let channelLoginInitialization: Promise<void> | undefined;
 const channelManagementEnabled = async () => usePostgres && await readSystemSetting<boolean>(pool, 'runtime.channel_connection_management', false);
 const channelPublicationEnabled = async () => usePostgres && await readSystemSetting<boolean>(pool, 'runtime.channel_publication_enabled', false);
 const emailDeliveries = usePostgres ? new OfferEmailDeliveryStore(pool) : undefined;
@@ -349,6 +352,7 @@ function sendList<T>(context: Parameters<Middleware>[0], items: T[]): void {
 const routeMiddleware: Middleware = async (context, next) => {
   const { method } = context.req;
   const path = context.url.pathname;
+  const channelLogin = configuredChannelLogin;
 
   if (path === '/api/v1/health') {
     if (method !== 'GET') throw new HttpError(405, 'METHOD_NOT_ALLOWED', '仅支持 GET 请求');
@@ -2192,8 +2196,12 @@ const routeMiddleware: Middleware = async (context, next) => {
   await next();
 };
 
-return { middleware: routeMiddleware, close: async () => {
-  const work = await Promise.allSettled([channelLogin?.close(), fullAudioTranscription.close(), fullInterviewAudio.close(), persistentFullAudio?.close(),
+return { middleware: routeMiddleware, initializeChannelLogin: async () => {
+  if (databaseChannelLogin) await (channelLoginInitialization ??= (async () => {
+    configuredChannelLogin = createChannelLoginFromConfig(pool, await resolveChannelLoginConfig(pool, true));
+  })());
+}, close: async () => {
+  const work = await Promise.allSettled([configuredChannelLogin?.close(), fullAudioTranscription.close(), fullInterviewAudio.close(), persistentFullAudio?.close(),
     questionPreparations.close(), questionSheets.close(), interviewSummaries.close()]);
   const resources = await Promise.allSettled([rawInterviewStorage.close?.(), recruitingService.close()]);
   const errors = [...work, ...resources].filter(result => result.status === 'rejected').map(result => result.reason);

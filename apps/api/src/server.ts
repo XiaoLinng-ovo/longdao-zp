@@ -24,6 +24,7 @@ import { PlatformRuntimeSettingsStore, readSystemSetting } from './admin/platfor
 import { sendSmtpMail } from './integrations/email/smtp.js'
 import { checkReleaseReadiness } from './db/release-readiness.js'
 import { createRouteMiddleware, notFoundMiddleware } from './routes.js'
+import { usesDatabaseChannelLogin } from './integrations/channels/automation/login-runtime-settings.js'
 import { startQuestionSheetPoll } from './interviews/question-sheet-service.js'
 import { createConfiguredQuestionPreparationService } from './interviews/question-preparation-runtime.js'
 import { startQuestionPreparationPoll } from './interviews/question-preparation-service.js'
@@ -46,6 +47,7 @@ interface AppOptions { paymentService?: PaymentService; poolFactory?: () => Pool
 export type HttpApp = ((req: IncomingMessage, res: ServerResponse) => void) & {
   pool: Pool
   authenticate(context: RequestContext): Promise<void>
+  initializeChannelLogin(): Promise<void>
   stopAccepting(): void
   close(): Promise<void>
   readonly shutdownBudget: ShutdownBudget
@@ -53,6 +55,11 @@ export type HttpApp = ((req: IncomingMessage, res: ServerResponse) => void) & {
 export type HttpServer = Server & { closeAsync(): Promise<void> }
 
 export function createApp(config: AppConfig = loadConfig(), options: AppOptions = {}): HttpApp {
+  if (process.env.NODE_ENV !== 'test' && usesDatabaseChannelLogin()) throw new Error('CHANNEL_LOGIN_DB_CONFIG_REQUIRES_START_SERVER')
+  return buildApp(config, options)
+}
+
+function buildApp(config: AppConfig, options: AppOptions): HttpApp {
   const budget = createShutdownBudget(config.shutdownTimeoutMs ?? 10000)
   return runWithRuntimeSignal(budget.signal, () => createScopedApp(config, options, budget))
 }
@@ -117,6 +124,7 @@ function createScopedApp(config: AppConfig, options: AppOptions, budget: Shutdow
   }
   return Object.assign(app, {
     pool, shutdownBudget: budget, authenticate: (context: RequestContext) => runWithRuntimeSignal(budget.signal, () => attachAuth(context, auth)),
+    initializeChannelLogin: () => runWithRuntimeSignal(budget.signal, routes.initializeChannelLogin),
     stopAccepting: () => { accepting = false },
     close: () => {
       accepting = false
@@ -128,8 +136,7 @@ function createScopedApp(config: AppConfig, options: AppOptions, budget: Shutdow
   })
 }
 
-function buildHttpServer(config: AppConfig, options: AppOptions = {}) {
-  const app = createApp(config, options)
+function buildHttpServer(app: HttpApp, config: AppConfig) {
   const server = createServer(app) as HttpServer
   app.shutdownBudget.signal.addEventListener('abort', () => server.closeAllConnections(), { once: true })
   let stopGateway: () => Promise<void>
@@ -172,7 +179,7 @@ function buildHttpServer(config: AppConfig, options: AppOptions = {}) {
 }
 
 export function createHttpServer(config: AppConfig = loadConfig(), options: AppOptions = {}): HttpServer {
-  return buildHttpServer(config, options).server
+  return buildHttpServer(createApp(config, options), config).server
 }
 
 async function startBackgroundServices(pool: Pool, stoppers: Array<() => Promise<void>>, options: AppOptions): Promise<void> {
@@ -227,9 +234,11 @@ async function startBackgroundServices(pool: Pool, stoppers: Array<() => Promise
 }
 
 export async function startServer(config: AppConfig = loadConfig(), options: AppOptions = {}): Promise<HttpServer> {
-  const { server, app, stoppers } = buildHttpServer(config, options)
+  const app = buildApp(config, options)
+  const { server, stoppers } = buildHttpServer(app, config)
   try {
     await (options.preflight ?? checkReleaseReadiness)(app.pool)
+    await app.initializeChannelLogin()
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => { server.off('listening', onListening); reject(error) }
       const onListening = () => { server.off('error', onError); resolve() }

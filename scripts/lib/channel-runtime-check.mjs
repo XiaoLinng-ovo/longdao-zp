@@ -13,9 +13,13 @@ export async function checkChannelRuntime({ pool, env = process.env, readSetting
 
   let config
   try {
-    config = readLoginConfig(true, env)
+    config = await readLoginConfig(true, env)
     if (!config) issues.push('CHANNEL_CREDENTIAL_KEYRING_MISSING')
-  } catch { issues.push('CHANNEL_EXECUTOR_CONFIGURATION_INVALID') }
+  } catch (error) {
+    if (error?.message === 'CHANNEL_LOGIN_DB_CONFIG_MISSING') issues.push('CHANNEL_LOGIN_DB_CONFIG_MISSING')
+    else if (error?.code === 'PLATFORM_SETTINGS_DECRYPTION_FAILED') issues.push('CHANNEL_LOGIN_DB_CONFIG_DECRYPTION_FAILED')
+    else issues.push('CHANNEL_EXECUTOR_CONFIGURATION_INVALID')
+  }
 
   if (!managementEnabled) issues.push('CHANNEL_CONNECTION_MANAGEMENT_DISABLED_IN_DATABASE')
   if (!bossEnabled) issues.push('BOSS_PROVIDER_DISABLED_IN_DATABASE')
@@ -49,6 +53,7 @@ export async function checkChannelRuntime({ pool, env = process.env, readSetting
       enabled: managementEnabled,
       ready,
       providerEnabled: bossEnabled,
+      configurationSource: env.CHANNEL_LOGIN_CONFIG_INSTANCE === undefined ? 'environment' : 'postgresql',
       transport: config?.mode ?? null,
       capacity: config?.capacity ?? null,
       credentialKeyIds: config ? [...config.keys.keys()] : [],

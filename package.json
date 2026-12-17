@@ -16,6 +16,7 @@
   "type": "module",
   "scripts": {
     "channel:doctor": "node scripts/check-channel-runtime.mjs",
+    "channel:config:import": "node scripts/import-channel-login-config.mjs",
     "channel:executor": "node apps/api/dist/src/integrations/channels/automation/desktop-broker.js",
     "channel:preflight": "npm --prefix apps/channel-worker run preflight",
     "test:channel-runtime": "npm --prefix apps/channel-worker test",

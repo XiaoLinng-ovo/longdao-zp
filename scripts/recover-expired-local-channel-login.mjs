@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { readRuntimeConfig } from './runtime-config.mjs'
 import { preparePrivateRecoveryDirectory, writePrivateRecoveryFile } from './private-recovery-files.mjs'
 import { loadDatabaseConfig } from '../apps/api/dist/src/db/config.js'
-import { readChannelLoginConfig } from '../apps/api/dist/src/integrations/channels/automation/login-config.js'
+import { resolveChannelLoginConfig } from '../apps/api/dist/src/integrations/channels/automation/login-runtime-settings.js'
 import { organizationSchemaName } from '../apps/api/dist/src/db/tenant-context.js'
 
 // Local-only operator recovery. Expiry alone is never proof that a browser stopped.
@@ -19,15 +19,16 @@ const env = readRuntimeConfig(root).env
 const { target, ...db } = loadDatabaseConfig(env)
 const databaseHost = db.connectionString ? new URL(db.connectionString).hostname : db.host
 assert(['127.0.0.1', 'localhost', '::1', '[::1]'].includes(databaseHost), 'This recovery procedure is local-only')
-const config = readChannelLoginConfig(true, env)
-assert(config?.endpoint?.origin === 'http://127.0.0.1:4010', 'Expected local private executor')
-for (const key of config.keys.values()) key.fill(0)
 const { Pool } = createRequire(join(root, 'apps/api/package.json'))('pg')
 const pool = new Pool({ ...db, max: 1 })
-const client = await pool.connect()
 const execute = promisify(execFile)
+let client
 let committed = false
 try {
+  const config = await resolveChannelLoginConfig(pool, true, env)
+  for (const key of config?.keys.values() ?? []) key.fill(0)
+  assert(config?.mode === 'remote' && config.endpoint?.origin === 'http://127.0.0.1:4010', 'Expected local private executor')
+  client = await pool.connect()
   await client.query('BEGIN')
   await client.query("SET LOCAL lock_timeout='5s'")
   await client.query('SELECT pg_advisory_xact_lock(782336,1)')
@@ -85,6 +86,6 @@ try {
     console.log(JSON.stringify({ recovered: true, status: expectedStatus, credentialsPreserved: true, audit }, null, 2))
   }
 } finally {
-  if (!committed) await client.query('ROLLBACK')
-  client.release(); await pool.end()
+  try { if (client && !committed) await client.query('ROLLBACK') }
+  finally { client?.release(); await pool.end() }
 }
